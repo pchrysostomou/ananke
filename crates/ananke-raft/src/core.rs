@@ -164,7 +164,7 @@ pub enum Variant {
     /// core as built before D-129. With its followers' latest answers echoing 0 the
     /// leader commits, keeps its office under check quorum, and no election can
     /// succeed (D-035), so nothing ever answers those reads or deposes the leader
-    /// that holds them. The node's bound on a replica's registered reads
+    /// that holds them. The simulator's bound on a replica's registered reads
     /// (`READS_OUTSTANDING`) is what catches it, on the directed run that holds a
     /// leader there with clients reading (`reseed::run_unconfirmable_reads`). The
     /// leader still traces the state: only the refusal and the drop are gone.

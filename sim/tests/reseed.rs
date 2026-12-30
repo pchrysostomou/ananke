@@ -36,6 +36,9 @@
 //! - a leader with both followers re-seeded refuses the reads it can never confirm and goes
 //!   on committing, and the leader as it was is caught by the read bound
 //!   (`reseed::run_unconfirmable_reads`, D-129);
+//! - a leader refuses the reads above its node's setting while the one follower that could
+//!   confirm them is silent, and goes on. The node that took them all is caught
+//!   (`reseed::run_reads_above_a_setting`, D-295);
 //! - issue #113's recipe, the shape with a second restart over the replicas its installs
 //!   filled, holds on the issue's seed 26 with no late job, and `RestartAppliesFromZero` is
 //!   caught there by its gap (`reseed::run_restarted_again`, PROPOSED D-126);
@@ -1296,4 +1299,73 @@ fn a_leader_after_a_restart_waits_where_nobody_could_settle_the_loss() {
          the wait",
         waits.len()
     );
+}
+
+/// A leader that holds as many reads as its setting allows refuses the next one, and its client hears that it may ask
+/// again (issue #448). One follower is quarantined and confirms no read, the other is gone for 4 s and counts as one
+/// that may only be slow, so every read waits for it. Writes go on all that time, no server says that it failed, and
+/// no more reads than the setting are left without an answer.
+///
+/// `ReadsWaitWithoutABound`, the node before D-295, keeps every read that comes, tells nobody anything, and traces
+/// for each above its setting that it has failed, while it leads on.
+// D-295
+#[test]
+fn a_leader_refuses_the_reads_above_its_setting_and_goes_on() {
+    const SETTING: usize = 10;
+    let run = HIGH_RATE_SHARE;
+    tier("a leader that refuses the reads above its setting", run);
+    for bounded in [true, false] {
+        let node = if bounded {
+            NodeVariants::correct()
+        } else {
+            NodeVariants::of(&[NodeVariant::ReadsWaitWithoutABound])
+        };
+        let results = sweep(run, |seed| {
+            let report = reseed::run_reads_above_a_setting(seed, node, SETTING);
+            let [begins, ends] = report.silence;
+            let of = |event: &TraceEvent| match event {
+                TraceEvent::RaftReadsFull { server, range, .. } if *server == report.leader => {
+                    (*range == reseed::READS_RANGE).then_some((1, 0))
+                }
+                TraceEvent::RaftServerFailed { server, .. } if *server == report.leader => {
+                    Some((0, 1))
+                }
+                _ => None,
+            };
+            let silent = report
+                .records
+                .get(begins.traced..ends.traced)
+                .unwrap_or(&[]);
+            let said = silent.iter().filter_map(|record| of(&record.event));
+            let (refused, failed) = said.fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
+            let told = ends.heard.not_leader - begins.heard.not_leader;
+            let left = report.left_unanswered();
+            let committed = ends.committed - begins.committed;
+            let figures = (report.outstanding(), refused, failed, told, left, committed);
+            let most = SETTING as u64;
+            let holds = if bounded {
+                figures.0 == most && refused > 0 && failed == 0 && told > 0 && left <= most
+            } else {
+                figures.0 > most && refused == 0 && failed > 0 && told == 0 && left > most
+            };
+            let judged = report.reached().and_then(|()| match report.check() {
+                Ok(()) if holds && bounded && committed > 0 => Ok(()),
+                Err(why) if holds && !bounded && committed > 0 && why.contains("over the 10") => {
+                    Ok(())
+                }
+                other => Err(format!(
+                    "seed {seed}, bounded {bounded}: {figures:?}, {other:?}"
+                )),
+            });
+            (judged, figures)
+        });
+        for (seed, (_, figures)) in results.iter().enumerate().take(5) {
+            println!(
+                "bounded {bounded}, result {seed}: most waited, refused, failed, told, left, \
+                 committed: {figures:?}"
+            );
+        }
+        let verdicts: Vec<Result<(), String>> = results.into_iter().map(|(v, _)| v).collect();
+        verdict(&verdicts).expect("the setting holds, and the node before it is caught");
+    }
 }

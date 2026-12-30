@@ -511,10 +511,11 @@ pub fn run_with(seed: u64, schedule: Schedule, variant: Variant) -> Report {
             incarnation,
             journal: Some(journal(variant)),
         };
-        env.spawn(
-            "echo",
-            echo::node(env.clone(), config, stats[n as usize].clone()),
-        );
+        let node = echo::node(env.clone(), config, stats[n as usize].clone());
+        // Why a node ended is for the program to say. The scenario judges what its stats hold.
+        env.spawn("echo", async move {
+            node.await;
+        });
     };
     for n in 0..NODES {
         spawn(&sim, n, 0);

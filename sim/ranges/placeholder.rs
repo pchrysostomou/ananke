@@ -457,10 +457,9 @@ impl Run {
 // D-168
 // D-216: the voters that check 13 compared.
 pub(super) fn sound(seed: u64, records: &[TraceRecord], taken_on: usize) -> Result<(), String> {
-    let failed = records.iter().find_map(|record| match &record.event {
-        TraceEvent::RaftServerFailed { server, reason } => Some((server, reason)),
-        _ => None,
-    });
+    // D-295
+    let judged = |record: &TraceRecord| crate::reads::failed(&record.event);
+    let failed = records.iter().find_map(judged);
     if let Some((server, reason)) = failed {
         return Err(format!("seed {seed}: server {server} stopped: {reason}"));
     }

@@ -15,6 +15,7 @@ authors.workspace = true
 path = "lib.rs"
 
 [dependencies]
+ananke-client = { path = "../crates/ananke-client" }
 ananke-env = { path = "../crates/ananke-env" }
 ananke-raft = { path = "../crates/ananke-raft" }
 ananke-server = { path = "../crates/ananke-server" }

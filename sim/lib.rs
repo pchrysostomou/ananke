@@ -33,6 +33,7 @@ use bytes::Bytes;
 
 pub mod answers;
 pub mod balance;
+pub mod client;
 pub mod collection;
 pub mod cores;
 pub mod echo;
@@ -54,6 +55,7 @@ mod profile;
 pub mod quorum;
 pub mod raft;
 pub mod ranges;
+pub mod reads;
 pub mod reseed;
 pub mod reseed_cut_short;
 pub mod resets;

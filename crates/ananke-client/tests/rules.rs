@@ -1,0 +1,391 @@
+//! What the client sends, and what it makes of the answers, against two servers that the test plays (D-300).
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ananke_client::{Client, ClientConfig, Failed, Reason, TRY, Variant};
+use ananke_env::sim::{Sim, SimConfig, SimEnv};
+use ananke_env::{Clock, Environment, Network, RangeState, Socket};
+use ananke_raft::apply::{Command, Outcome, user_key};
+use ananke_raft::client::{Reply, Response};
+use ananke_raft::types::ServerId;
+use ananke_shard::client::{MAX_KEY_LEN, RangedRequest, RangedResponse};
+use ananke_shard::descriptor::RangeDescriptor;
+use ananke_shard::range::RangeId;
+use bytes::Bytes;
+
+const META: u64 = 1;
+const RANGE: u64 = 2;
+const PATIENCE: Duration = Duration::from_secs(3);
+
+fn addr(id: u64) -> SocketAddr {
+    SocketAddr::from(([10, 0, 0, u8::try_from(id).expect("small")], 7_000))
+}
+
+/// Range `range` at `generation`, from the key `start` to the end of all texts.
+fn range(range: u64, generation: u64, start: &str) -> RangeDescriptor {
+    RangeDescriptor {
+        range: RangeId(range),
+        generation,
+        since: 0,
+        start: user_key(start.as_bytes()),
+        end: user_key(&[0xff]),
+        voters: vec![ServerId(1), ServerId(2)],
+        state: RangeState::Live,
+    }
+}
+
+/// The meta range, whose keys are no user's.
+fn meta() -> RangeDescriptor {
+    RangeDescriptor {
+        start: Bytes::new(),
+        end: user_key(b""),
+        ..range(META, 1, "")
+    }
+}
+
+fn found(descriptor: &RangeDescriptor) -> Option<Reply> {
+    Some(Reply::Outcome(Outcome::Value(Some(descriptor.encode()))))
+}
+
+const DONE: Option<Reply> = Some(Reply::Outcome(Outcome::Done));
+
+/// A put that arrived: the server, its number, and the range that it named.
+type Put = (u64, u64, u64);
+
+/// What a server says to a request, and after how long. `puts` has those that came before this one.
+type Says = fn(server: u64, asked: &RangedRequest, puts: &[Put]) -> (Duration, Option<Reply>);
+
+/// Who leads and where the key is, for a test that is about something else: server 1 leads both ranges.
+fn leads(server: u64, asked: &RangedRequest) -> Option<Reply> {
+    match &asked.request.command {
+        Command::DescribeRange if server != 1 => Some(Reply::NotLeader {
+            leader: Some(ServerId(1)),
+        }),
+        Command::DescribeRange if asked.range.get() == META => found(&meta()),
+        Command::DescribeRange | Command::Lookup { .. } => found(&range(RANGE, 1, "")),
+        _ => None,
+    }
+}
+
+fn at_once(reply: Option<Reply>) -> (Duration, Option<Reply>) {
+    (Duration::ZERO, reply)
+}
+
+async fn server(env: SimEnv, id: u64, says: Says, puts: Arc<Mutex<Vec<Put>>>) {
+    let sock = Arc::new(env.net().bind(addr(id)).await.expect("bound"));
+    loop {
+        let (from, bytes) = sock.recv().await.expect("a request");
+        let asked = RangedRequest::decode(bytes).expect("a request");
+        let (after, reply) = {
+            let mut puts = puts.lock().expect("no panic");
+            let said = says(id, &asked, &puts);
+            if matches!(asked.request.command, Command::Put { .. }) {
+                puts.push((id, asked.request.seq, asked.range.get()));
+            }
+            said
+        };
+        if let Some(reply) = reply {
+            let response = Response {
+                client: asked.request.client,
+                seq: asked.request.seq,
+                reply,
+            };
+            let range = asked.range;
+            let answer = RangedResponse { range, response }.encode();
+            // A late answer holds up no other.
+            let (sock, clock) = (sock.clone(), env.clone());
+            env.spawn("answer", async move {
+                clock.clock().sleep(after).await;
+                sock.send(from, answer).await.expect("sent");
+            });
+        }
+    }
+}
+
+/// Runs `ask` on a client of the two servers. What it gives, and the puts that arrived.
+fn run<T: Send + 'static, F: Future<Output = T> + Send + 'static>(
+    seed: u64,
+    variant: Variant,
+    says: Says,
+    ask: fn(Client<SimEnv>) -> F,
+) -> (T, Vec<Put>) {
+    run_on(SimConfig::new(seed), variant, says, ask)
+}
+
+/// The same on a network that `sim` describes.
+fn run_on<T: Send + 'static, F: Future<Output = T> + Send + 'static>(
+    sim: SimConfig,
+    variant: Variant,
+    says: Says,
+    ask: fn(Client<SimEnv>) -> F,
+) -> (T, Vec<Put>) {
+    let mut sim = Sim::new(sim);
+    let (puts, ended) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(None)));
+    for id in 1..=2 {
+        let node = sim.add_node();
+        let env = sim.env(node);
+        env.clone()
+            .spawn("server", server(env, id, says, puts.clone()));
+    }
+    let node = sim.add_node();
+    let (env, tell) = (sim.env(node), ended.clone());
+    env.clone().spawn("client", async move {
+        let servers = vec![(ServerId(1), addr(1)), (ServerId(2), addr(2))];
+        let config = ClientConfig {
+            patience: PATIENCE,
+            variant,
+            ..ClientConfig::new(addr(3), servers)
+        };
+        let client = Client::new(env, config).await.expect("a socket");
+        let got = ask(client).await;
+        *tell.lock().expect("no panic") = Some(got);
+    });
+    sim.run_for(2 * PATIENCE);
+    let got = ended.lock().expect("no panic").take();
+    let puts = puts.lock().expect("no panic").clone();
+    (got.expect("the operation ends within its patience"), puts)
+}
+
+async fn put(mut client: Client<SimEnv>) -> Result<(), Failed> {
+    client.put("k".into(), "v".into()).await
+}
+
+async fn get(mut client: Client<SimEnv>) -> Result<Option<Bytes>, Failed> {
+    client.get("k".into()).await
+}
+
+/// Seeds enough for either server to be the first that is asked.
+const SEEDS: std::ops::Range<u64> = 0..20;
+
+#[test]
+fn a_write_without_an_answer_is_sent_once() {
+    let says: Says = |server, asked, _| at_once(leads(server, asked));
+    for seed in SEEDS {
+        let (ended, puts) = run(seed, Variant::Correct, says, put);
+        assert_eq!((ended, puts.len()), (Err(Failed::Unknown), 1), "{puts:?}");
+        let (_, puts) = run(seed, Variant::WritesAgain, says, put);
+        assert!(puts.len() > 1, "the known-buggy client sends it again");
+    }
+}
+
+/// The server that led at first says that it does not. The write was not taken there, and goes to the other
+/// one under the number that it has.
+#[test]
+fn a_write_that_a_server_did_not_take_keeps_its_number() {
+    let says: Says = |server, asked, puts| {
+        let two = Reply::NotLeader {
+            leader: Some(ServerId(2)),
+        };
+        at_once(match &asked.request.command {
+            Command::Put { .. } if server == 1 => Some(two),
+            Command::Put { .. } => DONE,
+            Command::DescribeRange if !puts.is_empty() && asked.range.get() == RANGE => {
+                if server == 1 {
+                    Some(two)
+                } else {
+                    found(&range(RANGE, 1, ""))
+                }
+            }
+            _ => leads(server, asked),
+        })
+    };
+    for seed in SEEDS {
+        let (ended, puts) = run(seed, Variant::Correct, says, put);
+        assert_eq!(ended, Ok(()));
+        let [(1, first, RANGE), (2, second, RANGE)] = puts[..] else {
+            panic!("{puts:?}");
+        };
+        assert_eq!(first, second);
+    }
+}
+
+/// The range was split, and the key is in the right half. The refusal is final, so the write goes there under
+/// a new number.
+#[test]
+fn a_write_whose_key_has_moved_goes_on_under_a_new_number() {
+    let says: Says = |server, asked, puts| {
+        let (left, right) = (range(RANGE, 2, "x"), range(3, 2, ""));
+        at_once(match &asked.request.command {
+            Command::Put { .. } if asked.range.get() == RANGE => Some(Reply::RangeMismatch {
+                descriptors: vec![left.encode(), right.encode()],
+            }),
+            Command::Put { .. } => DONE,
+            Command::Lookup { .. } if !puts.is_empty() => found(&right),
+            Command::DescribeRange if server == 1 && asked.range.get() == 3 => found(&right),
+            _ => leads(server, asked),
+        })
+    };
+    for seed in SEEDS {
+        let (ended, puts) = run(seed, Variant::Correct, says, put);
+        assert_eq!(ended, Ok(()));
+        let [(1, first, RANGE), (1, second, 3)] = puts[..] else {
+            panic!("{puts:?}");
+        };
+        assert_ne!(first, second);
+    }
+}
+
+/// The refusal of a server without a replica says nothing of the write for good. The client sends it no more.
+#[test]
+fn a_write_that_can_still_happen_is_not_sent_again() {
+    let says: Says = |server, asked, _| {
+        at_once(match &asked.request.command {
+            Command::Put { .. } => Some(Reply::RangeMismatch {
+                descriptors: Vec::new(),
+            }),
+            _ => leads(server, asked),
+        })
+    };
+    for seed in SEEDS {
+        let (ended, puts) = run(seed, Variant::Correct, says, put);
+        assert_eq!((ended, puts.len()), (Err(Failed::Unknown), 1), "{puts:?}");
+    }
+}
+
+/// A server did not take the write, and from then on nobody answers. A copy of it could still be on its way.
+#[test]
+fn a_write_that_was_sent_and_then_finds_no_leader_is_unknown() {
+    let says: Says = |server, asked, puts| {
+        at_once(match &asked.request.command {
+            Command::Put { .. } => Some(Reply::NotLeader { leader: None }),
+            _ if !puts.is_empty() => None,
+            _ => leads(server, asked),
+        })
+    };
+    for seed in SEEDS {
+        let (ended, puts) = run(seed, Variant::Correct, says, put);
+        assert_eq!((ended, puts.len()), (Err(Failed::Unknown), 1), "{puts:?}");
+    }
+}
+
+/// The network brings each message twice, and the copy can come later. So a refusal of server 1 comes again
+/// while server 2 has the write, and it is not the answer of server 2.
+#[test]
+fn a_refusal_counts_only_from_the_server_that_has_the_write() {
+    let says: Says = |server, asked, puts| {
+        let two = Reply::NotLeader {
+            leader: Some(ServerId(2)),
+        };
+        match &asked.request.command {
+            Command::Put { .. } if server == 1 => at_once(Some(two)),
+            Command::Put { .. } => (TRY, DONE),
+            Command::DescribeRange if !puts.is_empty() && asked.range.get() == RANGE => {
+                at_once(if server == 1 {
+                    Some(two)
+                } else {
+                    found(&range(RANGE, 1, ""))
+                })
+            }
+            _ => at_once(leads(server, asked)),
+        }
+    };
+    for seed in SEEDS {
+        let mut sim = SimConfig::new(seed);
+        sim.net.p_duplicate = 1.0;
+        sim.net.delay_max = TRY / 5;
+        let (ended, puts) = run_on(sim, Variant::Correct, says, put);
+        // It is sent there once, and arrives twice.
+        let at_two = puts.iter().filter(|(server, ..)| *server == 2).count();
+        assert_eq!((ended, at_two), (Ok(()), 2), "seed {seed}: {puts:?}");
+    }
+}
+
+/// Server 1 is still named as the leader and is silent. A write is not sent to it, so it is not done.
+#[test]
+fn a_write_is_not_sent_where_nobody_leads() {
+    let says: Says = |server, asked, _| at_once(leads(server, asked).filter(|_| server != 1));
+    for seed in SEEDS {
+        let not_done = Err(Failed::NotDone(Reason::NoLeader));
+        assert_eq!(
+            run(seed, Variant::Correct, says, put),
+            (not_done, Vec::new())
+        );
+    }
+}
+
+/// The leader answers no read for a while. The client asks again, and gets the value within its patience.
+#[test]
+fn a_read_without_an_answer_is_asked_again() {
+    let says: Says = |server, asked, _| match &asked.request.command {
+        // The first number of an operation is its own, so each read has a higher one than the read before.
+        Command::Get { .. } if asked.request.seq < 8 => at_once(None),
+        Command::Get { .. } => at_once(Some(Reply::Outcome(Outcome::Value(Some("v".into()))))),
+        _ => at_once(leads(server, asked)),
+    };
+    for seed in SEEDS {
+        let (ended, _) = run(seed, Variant::Correct, says, get);
+        assert_eq!(ended, Ok(Some("v".into())));
+    }
+}
+
+/// Each value is the number of the read that it answers. The client has stopped waiting for the first read
+/// when its answer comes, and waits for a read of the next operation, whose answer this is not.
+#[test]
+fn an_answer_to_an_earlier_read_is_not_taken() {
+    async fn one(client: &mut Client<SimEnv>) -> u64 {
+        let value = client
+            .get("k".into())
+            .await
+            .expect("read")
+            .expect("a value");
+        let value = std::str::from_utf8(&value).expect("a text");
+        value.parse().expect("a number")
+    }
+    async fn twice(mut client: Client<SimEnv>) -> (u64, u64) {
+        let first = one(&mut client).await;
+        (first, one(&mut client).await)
+    }
+    let says: Says = |server, asked, _| match &asked.request.command {
+        // As above, a number below 8 is one of the first operation.
+        Command::Get { .. } => {
+            let seq = asked.request.seq;
+            let value = Outcome::Value(Some(seq.to_string().into()));
+            let after = if seq < 8 { 900 } else { 300 };
+            (Duration::from_millis(after), Some(Reply::Outcome(value)))
+        }
+        _ => at_once(leads(server, asked)),
+    };
+    for seed in SEEDS {
+        let ((first, second), _) = run(seed, Variant::Correct, says, twice);
+        // The second operation has a number, and its only read has the next one.
+        assert_eq!(second, first + 2, "seed {seed}: the second read's answer");
+    }
+}
+
+/// An answer that comes later than a read would wait is still the write's.
+#[test]
+fn a_write_waits_for_its_answer_as_long_as_its_patience_lasts() {
+    let says: Says = |server, asked, _| match &asked.request.command {
+        Command::Put { .. } => (3 * TRY, DONE),
+        _ => at_once(leads(server, asked)),
+    };
+    for seed in SEEDS {
+        let (ended, puts) = run(seed, Variant::Correct, says, put);
+        assert_eq!((ended, puts.len()), (Ok(()), 1));
+    }
+}
+
+#[test]
+fn what_no_node_takes_is_not_sent() {
+    async fn long(mut client: Client<SimEnv>) -> Result<(), Failed> {
+        let key = Bytes::from(vec![b'k'; MAX_KEY_LEN + 1]);
+        client.put(key, "v".into()).await
+    }
+    let says: Says = |server, asked, _| {
+        at_once(match &asked.request.command {
+            Command::Lookup { .. } => Some(Reply::Outcome(Outcome::Value(None))),
+            _ => leads(server, asked),
+        })
+    };
+    let not_done = |reason| (Err(Failed::NotDone(reason)), Vec::new());
+    assert_eq!(
+        run(1, Variant::Correct, says, long),
+        not_done(Reason::TooLarge)
+    );
+    assert_eq!(
+        run(1, Variant::Correct, says, put),
+        not_done(Reason::NoRange)
+    );
+}

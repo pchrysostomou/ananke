@@ -26,9 +26,13 @@ moirae-trace = "0.0.2"
 # The sweeps run their seeds in parallel (D-040): `sim/parallel.rs` is the one file
 # that may use it (scripts/check-direct-io.sh).
 rayon = "1"
+# The free space of a disk, in safe code (D-299). `tempfile` brings it already.
+rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
 siphasher = "1.0"
 tempfile = "3.27"
 tokio = { version = "1.53", default-features = false }
+# The file of a node (D-299): the parser alone, which gives each key and value with its place.
+toml = { version = "1", default-features = false, features = ["std", "parse"] }
 tracing = "0.1"
 
 # D-197: keep overflow checks and debug assertions in optimized simulation tests.

@@ -6,7 +6,7 @@
 use ananke_env::sim::{Sim, SimEnv, TraceRecord};
 use ananke_raft::core::Variant;
 
-use super::tests::{client_addr, led_host};
+use super::tests::{asked_of, client_addr, led_host};
 use super::*;
 use crate::node::NodeConfig;
 
@@ -210,33 +210,139 @@ fn reads_that_wait_for_their_turn_do_not_count_against_the_bound() {
     }
 }
 
-/// A node takes itself for failed at the first read above the number that it was configured with,
-/// and names that number.
-// D-289
+/// A node takes no more reads of a range than its setting allows to wait. The client of the next one
+/// hears at once that it may ask again, and the core hears nothing of that read. Once one of those
+/// that wait is gone, or is confirmed and waits for its turn alone, the next read is taken. The node
+/// never takes itself for failed.
+///
+/// `ReadsWaitWithoutABound`, the node before D-295, takes each read and tells nobody anything, and
+/// says for each that it has failed.
+// D-289, D-295
 #[test]
-fn the_bound_on_the_reads_that_wait_is_the_one_the_node_was_given() {
-    let (sim, mut host, _, own) = led_host();
-    host.reads_outstanding = 3;
-    let failed = || {
-        let reason = |record: &TraceRecord| match &record.event {
-            TraceEvent::RaftServerFailed { reason, .. } => Some(reason.clone()),
-            _ => None,
+fn a_read_above_the_nodes_setting_is_refused_and_the_node_goes_on() {
+    for bounded in [true, false] {
+        let (sim, mut host, core, own) = led_host();
+        host.reads_outstanding = 3;
+        if !bounded {
+            host.node = NodeVariants::of(&[NodeVariant::ReadsWaitWithoutABound]);
+        }
+        let ask = |seq| {
+            let key = Bytes::from_static(b"k1");
+            asked_of(&host, &core, own.range, seq, Command::Get { key })
         };
-        sim.trace().iter().filter_map(reason).collect::<Vec<_>>()
-    };
-    for outstanding in 0..=3 {
-        host.reads_are_bounded(own.range, outstanding, None);
+        let taken = (true, None);
+        let refused = (false, Some(Reply::NotLeader { leader: None }));
+        let above = if bounded { &refused } else { &taken };
+        for seq in 0..3 {
+            assert_eq!(ask(seq), taken, "read {seq}, {bounded}");
+        }
+        for seq in 3..5 {
+            assert_eq!(&ask(seq), above, "read {seq}, {bounded}");
+        }
+        let replica = host.replica(own.range).expect("it leads the range");
+        // The id is the read's place among those that were taken.
+        lock(&replica).reads.remove(0).expect("it waits");
+        assert_eq!(ask(5), taken, "one is gone, {bounded}");
+        assert_eq!(&ask(6), above, "as many wait as before, {bounded}");
+        lock(&replica).reads.confirm(1);
+        assert_eq!(ask(7), taken, "one is confirmed, {bounded}");
+        let mut told = (0, 0);
+        let mut most = 0;
+        for record in sim.trace() {
+            match &record.event {
+                TraceEvent::RaftServerFailed { reason, .. } => {
+                    assert!(reason.contains("registered reads, over the 3"), "{reason}");
+                    told.0 += 1;
+                }
+                TraceEvent::RaftReadsFull { range, waiting, .. } => {
+                    assert_eq!((*range, *waiting), (own.range.get(), 3));
+                    told.1 += 1;
+                }
+                TraceEvent::RaftReadsOutstanding { outstanding, .. } => most = *outstanding,
+                _ => {}
+            }
+        }
+        // Before D-295 five of the eight came to a node that had three already. Now three were
+        // refused, and no more than three waited at any time.
+        let expected = if bounded { ((0, 3), 3) } else { ((5, 0), 6) };
+        assert_eq!((told, most), expected, "{bounded}");
     }
-    assert_eq!(failed(), Vec::<String>::new());
-    host.reads_are_bounded(own.range, 4, None);
-    let said = failed();
-    assert!(
-        said.len() == 1
-            && said[0].starts_with(
-                "range 2 holds 4 registered reads, over the 3 its clients can have in flight"
-            ),
-        "{said:?}"
-    );
+}
+
+/// An install takes the place of a core that leads: its replica has won an office while the last chunk
+/// of an older leader's stream was being written. The reads that this core had not confirmed are
+/// refused then, each client once, as at the end of an office. When the replica leads again, it takes
+/// as many reads as its setting allows.
+///
+/// `ReadsOutliveTheirCore`, the node before D-295, tells nobody and keeps them registered. Nothing takes
+/// them back any more, so with as many as its setting allows it refuses every read of the range for good.
+///
+/// A core that does not lead holds no read. What is registered beside one was left behind before, and an
+/// install in its place takes none of it back, so that its number still names the fault.
+// D-295
+#[test]
+fn an_install_over_a_core_that_leads_gives_its_reads_up() {
+    for given_up in [true, false] {
+        let (_sim, mut host, core, own) = led_host();
+        host.reads_outstanding = 3;
+        if !given_up {
+            host.node = NodeVariants::of(&[NodeVariant::ReadsOutliveTheirCore]);
+        }
+        let ask = |seq| {
+            let key = Bytes::from_static(b"k1");
+            asked_of(&host, &core, own.range, seq, Command::Get { key })
+        };
+        let taken = (true, None);
+        for seq in 0..3 {
+            assert_eq!(ask(seq), taken, "read {seq}, {given_up}");
+        }
+        let switched = |last_index| SnapAnswer::Switched {
+            range: own.range,
+            at: Identity {
+                term: 2,
+                last_index,
+                last_term: 2,
+                take: 0,
+            },
+            config: Box::new(Configuration::of(&host.initial)),
+            descriptor: Some(Box::new(own.clone())),
+            before: Some(Box::new(own.clone())),
+            decided: host.env.decision(),
+        };
+        let work = host.local_core(&Local::Snapshot(switched(30)), &core);
+        let CoreWork::Restore(installed) = work else {
+            panic!("an install puts a core of its own there, {given_up}");
+        };
+        assert_eq!(installed.role(), Role::Follower, "{given_up}");
+        let mut told = Vec::new();
+        while let Some((to, bytes)) = host.answers.remove_first(|_| true) {
+            let answer = RangedResponse::decode(bytes).expect("the answer decodes");
+            assert_eq!((to, answer.range), (client_addr(), own.range));
+            told.push((answer.response.seq, answer.response.reply));
+        }
+        let refused = Reply::NotLeader { leader: None };
+        let expected: Vec<_> = (0..3).map(|seq| (seq, refused.clone())).collect();
+        let expected = if given_up { expected } else { Vec::new() };
+        assert_eq!(told, expected, "{given_up}");
+        // The core that led stands here for the replica's next office.
+        for seq in 3..6 {
+            let next = if given_up {
+                taken.clone()
+            } else {
+                (false, Some(refused.clone()))
+            };
+            assert_eq!(ask(seq), next, "read {seq}, {given_up}");
+        }
+        let above = (false, Some(refused));
+        assert_eq!(ask(6), above, "one above the setting, {given_up}");
+        // The next install finds a core that follows, with three reads beside it.
+        let work = host.local_core(&Local::Snapshot(switched(40)), &installed);
+        assert!(matches!(work, CoreWork::Restore(_)), "{given_up}");
+        let answer = host.answers.remove_first(|_| true);
+        assert!(answer.is_none(), "a follower's install, {given_up}");
+        let replica = host.replica(own.range).expect("it holds the range");
+        assert_eq!(lock(&replica).reads.unconfirmed(), 3, "{given_up}");
+    }
 }
 
 /// A confirmed read that stays registered after its turn counts against no bound, and nothing takes

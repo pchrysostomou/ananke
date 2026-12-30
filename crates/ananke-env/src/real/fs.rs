@@ -5,30 +5,81 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use tokio::runtime::Handle;
 
+use super::watch::Runs;
 use crate::{File, FileSystem, OpenOptions};
 
 /// The real filesystem. Every operation runs on tokio's blocking pool so it never
 /// stalls the async workers.
 #[derive(Clone, Debug)]
 pub struct RealFs {
-    handle: Handle,
+    runs: Runs,
 }
 
 impl RealFs {
-    pub(super) fn new(handle: Handle) -> Self {
-        Self { handle }
+    pub(super) fn new(runs: Runs) -> Self {
+        Self { runs }
+    }
+
+    /// One call to the disk about `path`, on the blocking pool.
+    fn call<T, F>(
+        &self,
+        what: &'static str,
+        path: &Path,
+        f: F,
+    ) -> impl Future<Output = io::Result<T>> + Send
+    where
+        T: Send + 'static,
+        F: FnOnce(&Path) -> io::Result<T> + Send + 'static,
+    {
+        let path: Arc<Path> = path.into();
+        let at = path.clone();
+        let runs = self.runs.clone();
+        async move { runs.blocking(what, &path, move || f(&at)).await }
     }
 }
 
-/// Runs `f` on the blocking pool. A panic inside `f` surfaces as an `io::Error`.
-async fn blocking<T, F>(handle: &Handle, f: F) -> io::Result<T>
-where
-    T: Send + 'static,
-    F: FnOnce() -> io::Result<T> + Send + 'static,
-{
-    handle.spawn_blocking(f).await.map_err(io::Error::other)?
+/// A lock that this process has on a file. It ends when this is dropped, and with the process, however that
+/// ends.
+#[derive(Debug)]
+pub struct Lock {
+    _file: std::fs::File,
+}
+
+/// What only a real disk has, so the [`FileSystem`] trait does not (D-299).
+impl RealFs {
+    /// Takes the lock on the file at `path`, which is made if it is missing. `None` where another process
+    /// has it.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be opened, or its file system has no locks.
+    pub fn lock(&self, path: &Path) -> impl Future<Output = io::Result<Option<Lock>>> + Send {
+        self.call("lock", path, |at| {
+            let file = std::fs::File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(at)?;
+            match file.try_lock() {
+                Ok(()) => Ok(Some(Lock { _file: file })),
+                Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+                Err(std::fs::TryLockError::Error(e)) => Err(e),
+            }
+        })
+    }
+
+    /// How many bytes this process can still write to the disk that holds `path`.
+    ///
+    /// # Errors
+    ///
+    /// The system does not say.
+    pub fn free(&self, path: &Path) -> impl Future<Output = io::Result<u64>> + Send {
+        self.call("free space", path, |at| {
+            let disk = rustix::fs::statvfs(at)?;
+            Ok(disk.f_bavail.saturating_mul(disk.f_frsize))
+        })
+    }
 }
 
 fn std_options(options: OpenOptions) -> std::fs::OpenOptions {
@@ -49,60 +100,43 @@ impl FileSystem for RealFs {
         path: &Path,
         options: OpenOptions,
     ) -> impl Future<Output = io::Result<RealFile>> + Send {
-        let path = path.to_path_buf();
-        let handle = self.handle.clone();
+        let opened = self.call("open", path, move |at| std_options(options).open(at));
+        let (path, runs) = (path.into(), self.runs.clone());
         async move {
-            let file = blocking(&handle, move || std_options(options).open(path)).await?;
-            Ok(RealFile {
-                file: Arc::new(file),
-                handle,
-            })
+            let file = Arc::new(opened.await?);
+            Ok(RealFile { file, path, runs })
         }
     }
 
     fn create_dir_all(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send {
-        let path = path.to_path_buf();
-        let handle = self.handle.clone();
-        async move { blocking(&handle, move || make_dirs(&path, sync_path)).await }
+        self.call("making", path, |at| make_dirs(at, sync_path))
     }
 
     fn read_dir(&self, path: &Path) -> impl Future<Output = io::Result<Vec<PathBuf>>> + Send {
-        let path = path.to_path_buf();
-        let handle = self.handle.clone();
-        async move {
-            blocking(&handle, move || {
-                let mut names = std::fs::read_dir(path)?
-                    .map(|entry| entry.map(|e| PathBuf::from(e.file_name())))
-                    .collect::<io::Result<Vec<_>>>()?;
-                names.sort();
-                Ok(names)
-            })
-            .await
-        }
+        self.call("listing", path, |at| {
+            let mut names = std::fs::read_dir(at)?
+                .map(|entry| entry.map(|e| PathBuf::from(e.file_name())))
+                .collect::<io::Result<Vec<_>>>()?;
+            names.sort();
+            Ok(names)
+        })
     }
 
     fn rename(&self, from: &Path, to: &Path) -> impl Future<Output = io::Result<()>> + Send {
-        let (from, to) = (from.to_path_buf(), to.to_path_buf());
-        let handle = self.handle.clone();
-        async move { blocking(&handle, move || std::fs::rename(from, to)).await }
+        let to = to.to_path_buf();
+        self.call("renaming", from, move |from| std::fs::rename(from, to))
     }
 
     fn remove_file(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send {
-        let path = path.to_path_buf();
-        let handle = self.handle.clone();
-        async move { blocking(&handle, move || std::fs::remove_file(path)).await }
+        self.call("removal", path, |at| std::fs::remove_file(at))
     }
 
     fn sync_dir(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send {
-        let path = path.to_path_buf();
-        let handle = self.handle.clone();
-        async move { blocking(&handle, move || sync_path(&path)).await }
+        self.call("sync", path, sync_path)
     }
 
     fn sync_left_behind(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send {
-        let path = path.to_path_buf();
-        let handle = self.handle.clone();
-        async move { blocking(&handle, move || make_durable(&path)).await }
+        self.call("sync", path, make_durable)
     }
 }
 
@@ -181,54 +215,55 @@ fn make_dirs(path: &Path, mut sync: impl FnMut(&Path) -> io::Result<()>) -> io::
 #[derive(Clone, Debug)]
 pub struct RealFile {
     file: Arc<std::fs::File>,
-    handle: Handle,
+    path: Arc<Path>,
+    runs: Runs,
+}
+
+impl RealFile {
+    /// One call to the disk about this file, on the blocking pool.
+    fn call<T, F>(&self, what: &'static str, f: F) -> impl Future<Output = io::Result<T>> + Send
+    where
+        T: Send + 'static,
+        F: FnOnce(&std::fs::File) -> io::Result<T> + Send + 'static,
+    {
+        let (file, path) = (self.file.clone(), self.path.clone());
+        let runs = self.runs.clone();
+        async move { runs.blocking(what, &path, move || f(&file)).await }
+    }
 }
 
 impl File for RealFile {
     fn read_at(&self, offset: u64, len: usize) -> impl Future<Output = io::Result<Bytes>> + Send {
-        let file = self.file.clone();
-        let handle = self.handle.clone();
-        async move {
-            blocking(&handle, move || {
-                let mut buf = vec![0u8; len];
-                let mut filled = 0;
-                while filled < len {
-                    match file.read_at(&mut buf[filled..], offset + filled as u64) {
-                        Ok(0) => break,
-                        Ok(n) => filled += n,
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                        Err(e) => return Err(e),
-                    }
+        self.call("read", move |file| {
+            let mut buf = vec![0u8; len];
+            let mut filled = 0;
+            while filled < len {
+                match file.read_at(&mut buf[filled..], offset + filled as u64) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
                 }
-                buf.truncate(filled);
-                Ok(Bytes::from(buf))
-            })
-            .await
-        }
+            }
+            buf.truncate(filled);
+            Ok(Bytes::from(buf))
+        })
     }
 
     fn write_at(&self, offset: u64, data: Bytes) -> impl Future<Output = io::Result<()>> + Send {
-        let file = self.file.clone();
-        let handle = self.handle.clone();
-        async move { blocking(&handle, move || file.write_all_at(&data, offset)).await }
+        self.call("write", move |file| file.write_all_at(&data, offset))
     }
 
     fn size(&self) -> impl Future<Output = io::Result<u64>> + Send {
-        let file = self.file.clone();
-        let handle = self.handle.clone();
-        async move { blocking(&handle, move || file.metadata().map(|m| m.len())).await }
+        self.call("size", |file| file.metadata().map(|m| m.len()))
     }
 
     fn set_size(&self, size: u64) -> impl Future<Output = io::Result<()>> + Send {
-        let file = self.file.clone();
-        let handle = self.handle.clone();
-        async move { blocking(&handle, move || file.set_len(size)).await }
+        self.call("cut", move |file| file.set_len(size))
     }
 
     fn sync(&self) -> impl Future<Output = io::Result<()>> + Send {
-        let file = self.file.clone();
-        let handle = self.handle.clone();
-        async move { blocking(&handle, move || file.sync_all()).await }
+        self.call("sync", std::fs::File::sync_all)
     }
 }
 

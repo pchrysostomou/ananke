@@ -52,7 +52,8 @@ use ananke_env::{
     RecoveredAs,
 };
 use ananke_env::{
-    Clock, Decision, Either, Environment, Instant, Network, Rng, Socket, TraceEvent, race,
+    Clock, Decision, Either, Environment, Instant, Network, Rng, Socket, TraceEvent, copy_of,
+    error_while, race,
 };
 use ananke_raft::apply::{Command, Outcome, SplitRefusal, apply_command, user_key, user_key_of};
 use ananke_raft::client::{Reply, Request, Response};
@@ -75,7 +76,7 @@ use bytes::Bytes;
 use self::merge::coordinate::Merges;
 pub use self::merge::coordinate::{merge_client, merge_tick_client};
 pub(crate) use self::merge::joins::JoinLookup;
-use crate::client::{CollectionRead, RangedRequest, RangedResponse, is_ranged};
+use crate::client::{CollectionRead, RangedRequest, RangedResponse, is_ranged, is_too_large};
 use crate::collection::{
     ASKS_AFTER, Candidate as RemovalCandidate, Collection, Mark, Marks, Observed, Queries,
     QuietRanges, RemovalProof, refusal,
@@ -236,12 +237,18 @@ pub struct ServerConfig {
     /// absence. A node that ships has `None`.
     // D-271
     pub merge_without: Option<crate::merge::Rule>,
-    /// How many reads of one range may wait on this node for their confirmation before it traces
-    /// that it has failed ([`READS_OUTSTANDING`]). It goes on all the same. The number has to be
-    /// more than the clients of a range can have in flight with it. With too low a one a node says
-    /// so under an honest load, and with too high a one it says nothing of a read that nobody will
-    /// ever answer.
-    // D-289, D-291
+    /// How many reads of one range may wait on this node for their confirmation. While as many wait
+    /// it refuses each further one as it comes, with `NotLeader` and no hint, which tells a client to
+    /// ask again later. A read counts from its coming until the core hands it back to be served. So one
+    /// counts too that a majority or the lease has confirmed and that waits for its entry to be applied,
+    /// and a leader in good order refuses reads where its applies lag far behind.
+    ///
+    /// The number counts reads and not their bytes: a node keeps up to that many for each range that it
+    /// leads, each with its key. It also says how soon a client hears of a leader that nobody confirms.
+    /// So it has to be more than the clients of a range have in flight with it under an honest load. Zero
+    /// refuses every read. The simulator gives its nodes no bound here, and holds what waited to its own
+    /// number instead ([`READS_OUTSTANDING`]).
+    // D-289, D-295
     pub reads_outstanding: usize,
     /// Whether a leader's lease may answer a client's read (RAFT.md §1). It governs reads alone. A
     /// server keeps its promise to its leader either way (D-215), since the leader may be one that
@@ -406,18 +413,58 @@ pub fn root_state_into(
             );
         }
     }
-    let spans: Vec<(RangeId, Bytes, Bytes)> = hosted
+    batch.put(system::digest_key(), digest_of(bootstrap, servers, hosted));
+}
+
+/// The digest of the bootstrap configuration as range 0 keeps it, over the `configured` ranges.
+fn digest_of(
+    bootstrap: &[ServerId],
+    servers: &[(ServerId, SocketAddr)],
+    configured: &[Range],
+) -> Bytes {
+    let spans: Vec<(RangeId, Bytes, Bytes)> = configured
         .iter()
         .map(|range| {
             let span = range.span();
             (range.id, span.start, span.end)
         })
         .collect();
-    batch.put(
-        system::digest_key(),
-        system::encode_digest(system::digest(bootstrap, servers, &spans)),
-    );
+    system::encode_digest(system::digest(bootstrap, servers, &spans))
 }
+
+/// Why a node does not start on a store that another configuration has founded: [`run`]'s error holds
+/// it.
+// D-299
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnotherCluster;
+
+impl std::fmt::Display for AnotherCluster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "the store was founded with another configuration of the cluster: its nodes, their \
+             addresses and the three that found it stay as they were at the first start",
+        )
+    }
+}
+
+impl std::error::Error for AnotherCluster {}
+
+/// The address that a node cannot listen on, with the reason: [`run`]'s error holds it.
+// D-299
+#[derive(Debug)]
+pub struct NoAddress {
+    listen: SocketAddr,
+    error: io::Error,
+}
+
+impl std::fmt::Display for NoAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { listen, error } = self;
+        write!(f, "the node cannot listen on {listen}: {error}")
+    }
+}
+
+impl std::error::Error for NoAddress {}
 
 /// Range 1's state at index 0 (SHARD.md §1, §2): a record per user range keyed by its
 /// end key. Returns what `MetaApplied { index: 0 }` names.
@@ -754,11 +801,13 @@ impl LeftRecords {
 }
 
 /// How many reads one replica may have registered and not yet answered or refused, where the load
-/// is clients like the simulator's. A node is given its number:
-/// [`ServerConfig::reads_outstanding`].
+/// is clients like the simulator's. The sweeps hold every replica to it, by the high-water mark
+/// that the node traces ([`TraceEvent::RaftReadsOutstanding`]). It is no setting for a node that
+/// serves other clients: that is [`ServerConfig::reads_outstanding`].
 ///
 /// A registration lives from the step that hands the read to the core until that
-/// core answers it (`read_ready`, `read_dropped`) or refuses it at the step, so what
+/// core answers it (`read_ready`, `read_dropped`) or refuses it at the step, or until an
+/// install or a removal takes the core away (`ServerHost::give_up_reads`), so what
 /// stands here at any moment is the reads the clients of this range have in flight
 /// with this replica — and, since a client's retry is registered again beside its
 /// first registration (issue #125), as many of them as its clients retried while the
@@ -800,8 +849,8 @@ impl LeftRecords {
 /// persist. But the loop answers each before it takes another event. It asserts so of its row
 /// ([`Node::raft`]), and the host of its registrations ([`Host::row_of_reads_ended`]). So none of
 /// them is a registration that nobody takes back.
-// PROPOSED(D-076): a replica's outstanding read registrations are bounded, and the
-// node fails when they are not.
+// PROPOSED(D-076): a replica's outstanding read registrations are bounded.
+// D-295: the sweeps say so, and no longer the node.
 // PROPOSED(D-086): re-measured with the stream arms on the node, by D-076's rule.
 // D-129: the bound stays; the leader refuses what it could never answer.
 // D-279: a confirmed read that waits for its turn does not count.
@@ -1498,17 +1547,19 @@ impl<E: Environment> ServerHost<E> {
         self.answer_later(range, to, request.client, request.seq, reply);
     }
 
-    /// Traces the node as failed when a replica holds more registered reads, not counting those
-    /// that are confirmed, than its clients can have in flight with it
-    /// ([`ServerConfig::reads_outstanding`]). It stops nothing (D-291).
+    /// Traces how many reads a replica holds registered, not counting those that are confirmed,
+    /// where it has never held as many.
     ///
-    /// Every scenario that runs this node runs this, on every seed: a registration
-    /// nothing will ever take back is a leak whatever answers it was waiting for,
-    /// and counting it where nobody reads the counter is the same as not seeing it
-    /// (D-076's review).
+    /// Every scenario that runs this node holds that number to what its clients can have in flight
+    /// ([`READS_OUTSTANDING`]), on every seed: a registration nothing will ever take back is a leak
+    /// whatever answers it was waiting for, and counting it where nobody reads the counter is the
+    /// same as not seeing it (D-076's review).
+    ///
+    /// The node before D-295 ([`NodeVariant::ReadsWaitWithoutABound`]) traced itself as failed here
+    /// above its setting, and went on.
     // PROPOSED(D-076): a replica's outstanding read registrations are bounded.
     // PROPOSED(D-086): the high-water mark is traced, so a tier reads its worst.
-    fn reads_are_bounded(&self, range: RangeId, outstanding: usize, high_water: Option<usize>) {
+    fn reads_are_counted(&self, range: RangeId, outstanding: usize, high_water: Option<usize>) {
         if let Some(high_water) = high_water {
             self.env.trace(TraceEvent::RaftReadsOutstanding {
                 server: self.id.0,
@@ -1516,7 +1567,9 @@ impl<E: Environment> ServerHost<E> {
                 outstanding: high_water as u64,
             });
         }
-        if outstanding > self.reads_outstanding {
+        if outstanding > self.reads_outstanding
+            && self.node.contains(NodeVariant::ReadsWaitWithoutABound)
+        {
             self.failed(format!(
                 "range {} holds {outstanding} registered reads, over the {} \
                  its clients can have in flight with it: nothing is answering or refusing them, \
@@ -1593,6 +1646,31 @@ impl<E: Environment> ServerHost<E> {
             });
             let descriptors = vec![by.encode()];
             self.answer_later(range, to, client, seq, Reply::RangeMismatch { descriptors });
+        }
+    }
+
+    /// Refuses the reads that `range`'s core held when an install replaced it, as that core does
+    /// with its reads at the end of its office. The core in its place knows none of them. So nothing
+    /// would ever take them back, and each would count against [`ServerConfig::reads_outstanding`] for
+    /// good.
+    ///
+    /// Only a core that led as the install took hold of its range has any. That takes a replica which
+    /// won an office while the last chunk of an older leader's stream was being written to its disk.
+    /// A read that is registered beside any other core was left behind before, and it stays: the sweeps
+    /// find such a fault by the number of the reads that wait ([`NodeVariant::RefusedReadLeft`]).
+    // D-295
+    fn give_up_reads(&self, range: RangeId, replaced: &Raft) {
+        let keeps_them = self.node.contains(NodeVariant::ReadsOutliveTheirCore);
+        if keeps_them || replaced.role() != Role::Leader {
+            return;
+        }
+        let Some(replica) = self.replica(range) else {
+            return;
+        };
+        let given_up = lock(&replica).reads.take(|_| true);
+        for WaitingRead { from, request, .. } in given_up {
+            let reply = Reply::NotLeader { leader: None };
+            self.answer_later(range, from, request.client, request.seq, reply);
         }
     }
 
@@ -2167,7 +2245,7 @@ impl<E: Environment> Host for ServerHost<E> {
     // D-294: an error of the flusher or of an apply ends the server.
     fn ends(&self, local: &Self::Local) -> Option<io::Error> {
         match local {
-            Local::Failed(error) => Some(io::Error::new(error.kind(), error.to_string())),
+            Local::Failed(error) => Some(copy_of(error)),
             _ => None,
         }
     }
@@ -2872,6 +2950,26 @@ impl<E: Environment> Host for ServerHost<E> {
                 );
                 None
             }
+            // A read above the node's setting is refused before the core or the map hears of it. The
+            // answer is the one that a read gets which the core gives up (`read_dropped`): the client
+            // knows that nothing was done, and asks again later, here or elsewhere.
+            // D-295
+            command
+                if command.is_read()
+                    && state.reads.unconfirmed() >= self.reads_outstanding
+                    && !self.node.contains(NodeVariant::ReadsWaitWithoutABound) =>
+            {
+                let waiting = state.reads.unconfirmed() as u64;
+                drop(state);
+                self.env.trace(TraceEvent::RaftReadsFull {
+                    server: self.id.0,
+                    range: range.get(),
+                    waiting,
+                });
+                let reply = Reply::NotLeader { leader: None };
+                self.answer_later(range, from, request.client, request.seq, reply);
+                None
+            }
             // A read: served by the lease, where that is on (D-296), or after a heartbeat
             // round, never through the log. A lookup is one (SHARD.md §1; D-098). A collector's
             // descriptor read
@@ -2891,7 +2989,7 @@ impl<E: Environment> Host for ServerHost<E> {
                 // Where the map is at its largest, so where a registration left
                 // behind by an earlier refusal shows.
                 let (outstanding, high_water) = state.reads_held();
-                self.reads_are_bounded(range, outstanding, high_water);
+                self.reads_are_counted(range, outstanding, high_water);
                 Some(Input::Read {
                     id,
                     now: now_nanos(&self.env),
@@ -3079,9 +3177,7 @@ impl<E: Environment> Host for ServerHost<E> {
         if let Some((range, result, reason)) = ended {
             let removed = match result {
                 Ok(removed) => *removed,
-                Err(error) => {
-                    return CoreWork::Failed(io::Error::new(error.kind(), error.to_string()));
-                }
+                Err(error) => return CoreWork::Failed(copy_of(error)),
             };
             if removed {
                 if let Some(replica) = lock(&self.replicas).remove(range) {
@@ -3255,7 +3351,10 @@ impl<E: Environment> Host for ServerHost<E> {
                     descriptor.as_deref(),
                     before.as_ref(),
                 ) {
-                    Some(installed) => CoreWork::Restore(Box::new(installed)),
+                    Some(installed) => {
+                        self.give_up_reads(*range, core);
+                        CoreWork::Restore(Box::new(installed))
+                    }
                     None => self.released(*range, *decided),
                 };
                 // The range's applied index is restated, in the store and in the `apply`
@@ -3722,7 +3821,7 @@ impl<E: Environment> Host for ServerHost<E> {
                 let (outstanding, high_water) = state.reads_held();
                 (lookup, taken, outstanding, high_water)
             };
-            self.reads_are_bounded(range, outstanding, high_water);
+            self.reads_are_counted(range, outstanding, high_water);
             if let Some((from, client, seq, node)) = lookup {
                 self.tell_address(range, from, client, seq, node).await?;
             }
@@ -5953,7 +6052,9 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
             .filter(|_| !range_variants.contains(RangeVariant::MetaReadAtEachApply)),
         ..engine
     };
-    let sock = Arc::new(env.net().bind(listen).await?);
+    let sock = env.net().bind(listen).await;
+    let sock = sock.map_err(|error| io::Error::new(error.kind(), NoAddress { listen, error }));
+    let sock = Arc::new(sock?);
     // The run's nonce (SHARD.md §5, Q17): drawn at every start from the node's own
     // generator, as a re-seed draws a store incarnation, and carried by every refill
     // this run sends, so that a grant to an earlier run is never adopted.
@@ -6009,6 +6110,18 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
                 if is_ranged(&bytes) {
                     if let Ok(ranged) = RangedRequest::decode(bytes.clone()) {
                         let (range, request) = (ranged.range, ranged.request);
+                        // Before anything else of the node sees it, so no replica has a record of it.
+                        // D-299
+                        if is_too_large(&request.command) {
+                            let response = Response {
+                                client: request.client,
+                                seq: request.seq,
+                                reply: Reply::Outcome(Outcome::Refused(SplitRefusal::TooLarge)),
+                            };
+                            let refusal = RangedResponse { range, response };
+                            let _ = sock.send(from, refusal.encode()).await;
+                            continue;
+                        }
                         // D-267
                         local.push(if once::is_write(&request.command) {
                             Local::Write {
@@ -6367,14 +6480,29 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
         let local = local.clone();
         move |error| local.push(Local::Failed(error))
     });
-    let bootstrapped_now = is_bootstrap
-        && !reseeded_now
-        && engine.dir == base_dir
-        && engine_of_node
+    let founds = is_bootstrap && !reseeded_now && engine.dir == base_dir;
+    let founded_with = if founds {
+        engine_of_node
             .get(&system::digest_key())
             .await
             .map_err(failed)?
-            .is_none();
+    } else {
+        None
+    };
+    // Three files that differ found three clusters, each on its own node, and an address that was
+    // changed in one of them later is one that range 0 does not have. A digest says only that they
+    // differ. A store that a re-seed made is not asked: it has none until range 0's stream is in.
+    // D-299
+    if let Some(digest) = &founded_with
+        && *digest != digest_of(&bootstrap, &servers, &bootstrap_ranges)
+    {
+        env.trace(TraceEvent::RaftServerFailed {
+            server,
+            reason: AnotherCluster.to_string(),
+        });
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, AnotherCluster));
+    }
+    let bootstrapped_now = founds && founded_with.is_none();
     // Its `MetaApplied { index: 0 }` is traced after the replicas' creations below,
     // so that check 16 finds every descriptor it names already in check 7's map
     // (SHARD.md §8; D-098).
@@ -7034,8 +7162,7 @@ async fn reseed<E: Environment>(
         // A fresh directory that refuses or fails is not something a second re-seed
         // can mend: the node stops, and says which of the two it was.
         Start::Refused(error) | Start::Failed(error) => {
-            let reason = format!("the re-seed's fresh engine: {error}");
-            return Err(io::Error::new(error.kind(), reason));
+            return Err(error_while("the re-seed's fresh engine", error));
         }
     };
 
