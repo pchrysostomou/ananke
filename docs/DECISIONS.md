@@ -54655,12 +54655,12 @@ program's. Every time is counted in election timeouts of the file.
 - *Checks:* linearizability of each key; the checks of the trace that the other sweeps ask; no write takes effect of
   which a client was told that it is not done; a log that is above four times its bounds, with something to cut, is cut
   in time; after the last fault each client has an answer within 40 timeouts, and then the three replicas are level
-  within 20. The longest of 1,000 seeds were 24.0 and 10.2 (run 52965633728).
-- *Each seed has an aim,* since faults that are drawn alone reach two things too seldom. On every third seed a node is
-  away until the two others have cut their logs past what it has, and not for a drawn time; one bound of the log is at
-  its least there. On another third the node that leads stands still until another has taken a write, and then a client
-  on its side of a split asks it for that key. The last third has only what is drawn. The run waits for what the trace
-  says, for 20 timeouts at the most.
+  within 20. The longest of 1,000 seeds were 24.0 and 10.2 (run 52965633728). What a start finds applied counts too,
+  since a crash can cut an apply's record (seed 3402 of run 52987277831).
+- *Each seed has an aim,* since faults drawn alone reach two things too seldom. On every third seed a node is away until
+  the two others have cut their logs past what it has; one bound of the log is at its least there. On another third the
+  node that leads stands still until another has taken a write, and then a client on its side of a split asks it for
+  that key. The last third has only what is drawn. The run waits at most 20 timeouts for what the trace says.
 
 **Why the aims.** Without them a copy was installed on 9 of 1,000 seeds (run 52957133456), and on 254 with them. Another
 node took a write behind a leader that stood still 476 times, and after that one operation was sent to the old leader,
