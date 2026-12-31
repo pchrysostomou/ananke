@@ -36,7 +36,8 @@ is there so that a group goes on.
 **A told store holds its fence.** S2 acknowledged its fence F to the leader of term W, so its log
 held F then. F is committed. By A below each leader of a later term has F and cuts nothing off
 before it, and one of an earlier term is refused. A start and an install keep what was acknowledged.
-So S2's log holds F whenever it votes or stands.
+So S2's log holds F whenever it votes or stands. And it votes for nobody in term W itself: F is an
+entry of W, and whoever stands in W has entries of lower terms alone.
 
 **A.** If a leader L of term T commits E, every leader N of a term T' > T has E in the log it stood
 with. **B.** A term has one leader. Both by induction on the term.
