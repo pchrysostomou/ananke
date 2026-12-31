@@ -8,21 +8,27 @@
 //!
 //! Three more courses stand for one thing each: a settled node that hears nobody ([`silent`]), one from which an install
 //! takes a right half ([`behind`]), and one to which some ranges do not come for a while ([`kept_away`]).
+//!
+//! In a fifth one a client asks a settled node whose machine stood still with its clock ([`stood_still`]).
 // D-320
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::pin::pin;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ananke_env::sim::TraceRecord;
-use ananke_env::{Environment, Instant, NodeId, TraceEvent};
+use ananke_env::sim::{SimEnv, TraceRecord};
+use ananke_env::{Clock, Either, Environment, Instant, Network, NodeId, TraceEvent, race};
 use ananke_raft::Command;
-use ananke_shard::identity::Variant;
+use ananke_shard::identity::head::{Here, Kind, ask};
+use ananke_shard::identity::{Named, Variant};
 use ananke_shard::system::FIRST_USER_RANGE;
 use bytes::Bytes;
 
 use super::{CLIENTS, FIRST, Late, Seen, Stage, staged};
 use crate::identity::{FOUNDING, founder};
-use crate::own::pick;
+use crate::own::{addr, client_addr, pick};
+use crate::tally;
 
 /// Longer than an answer of another node counts.
 const LONG: Duration = Duration::from_secs(15);
@@ -418,6 +424,110 @@ pub fn behind(seed: u64) -> Result<bool, String> {
         }
     }
     Ok(false)
+}
+
+/// The number of the question that the client of [`stood_still`] asks.
+const QUESTION: u64 = 320;
+
+/// In how many ranges node 3 is not settled by each of its answers to that question that nobody has looked at yet.
+type Answers = Arc<Mutex<Vec<Option<u32>>>>;
+
+/// Asks node 3 ten times a second who it is, each time by the same question, and keeps what it answers.
+async fn asks_on(env: SimEnv, answers: Answers) {
+    let sock = env.net().bind(client_addr(CLIENTS + 1)).await;
+    let sock = Named::client_of(env.clone(), sock.expect("a socket"), None);
+    loop {
+        let _ = sock.say(addr(FIRST), Kind::Ask, 0, &ask(QUESTION)).await;
+        let next = env.clock().now() + Duration::from_millis(100);
+        while let Either::Left(Ok(taken)) = {
+            let again = pin!(env.clock().sleep_until(next));
+            race(&env, pin!(sock.next()), again).await
+        } {
+            let here = taken.head.filter(|head| head.kind == Kind::Here);
+            let here = here.and_then(|_| Here::decode(&taken.body));
+            if let Some(here) = here.filter(|here| here.question == QUESTION) {
+                tally(&answers).push(here.unsettled);
+            }
+        }
+    }
+}
+
+/// What came of a run of [`stood_still`]. Each has reached the split, and node 1 has thrown it away.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stood {
+    /// How many answers node 3 gave to the client once it went on.
+    pub answers: usize,
+    /// How many of them had a number.
+    pub numbers: usize,
+    /// Whether the right half came to have a replica on node 3 that votes.
+    pub came: bool,
+}
+
+/// Node 3 is settled and does not hear node 2, and its machine stands still with its clock. The others split the user
+/// range and write on until the log of node 1 has thrown the split away, and node 2 goes for good. Only now does a
+/// client begin to ask node 3 by a question of its own. Seconds later the machine goes on, and what node 1 said before
+/// the split is fresh by its clock.
+///
+/// The right half has a replica on node 1 alone then. So this looks at that range itself: a replica of node 3 from
+/// before the split spans it, which the check of the trace lets pass. The nodes go by `rules`.
+///
+/// # Errors
+///
+/// What was not done in time, that no answer came, or that one says 0 while the right half has no replica on node 3
+/// that votes.
+pub fn stood_still(seed: u64, rules: Variant) -> Result<Stood, String> {
+    let mut stage = staged(seed, super::Course::Split, None, rules, CLIENTS, Some(FEW));
+    let answers = Answers::default();
+    let mut goes = || -> Result<u64, Late> {
+        let start = |seen: &Seen| seen.leaders.contains_key(&FIRST_USER_RANGE) && seen.all_vote();
+        stage.until("the start", start)?;
+        stage.loses_its_engine(FIRST, "the loss")?;
+        stage.until_settled("node 3 settles")?;
+        let (two, three) = (stage.nodes[1], stage.nodes[pick(FIRST - 1)]);
+        stage.sim.partition(&[three], &[two]);
+        stage.sim.run_for(LONG);
+        stage.seen.read(&stage.sim, &stage.nodes);
+        stage.until_settled("node 3 is still settled")?;
+
+        stage.sim.suspend(three);
+        stage.asks(super::split());
+        stage.until_done("the split", Seen::is_split)?;
+        stage.until("node 1 throws the split away", |seen| {
+            seen.thrown_away.contains(&(1, FIRST_USER_RANGE))
+        })?;
+        stage.goes_down(2);
+        let env = stage.sim.add_node();
+        let env = stage.sim.env(env);
+        env.clone().spawn("asks", asks_on(env, answers.clone()));
+        stage.sim.run_for(LONG);
+        stage.sim.resume(three);
+        stage.seen.right().ok_or("a right half")
+    };
+    let right = goes().map_err(|late| format!("seed {seed}: not in time: {late}"))?;
+
+    let mut stood = Stood::default();
+    let step = Duration::from_millis(10);
+    for _ in 0..LONG.as_millis() / step.as_millis() {
+        stage.sim.run_for(step);
+        stage.seen.read(&stage.sim, &stage.nodes);
+        let votes = stage.seen.votes_in(FIRST, right);
+        stood.came |= votes;
+        for said in std::mem::take(&mut *tally(&answers)) {
+            if said == Some(0) && !votes {
+                return Err(format!(
+                    "seed {seed}: node 3 says that it is settled, and range {right} has no replica there that votes"
+                ));
+            }
+            stood.answers += 1;
+            stood.numbers += usize::from(said.is_some());
+        }
+    }
+    if stood.answers == 0 {
+        return Err(format!("seed {seed}: node 3 went on and answered nothing"));
+    }
+    settled_where_it_says_so(&stage.sim.trace(), &stage.nodes)
+        .map_err(|why| format!("seed {seed}: {why}"))?;
+    Ok(stood)
 }
 
 impl Stage {

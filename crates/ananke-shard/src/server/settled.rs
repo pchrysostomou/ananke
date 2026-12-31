@@ -19,6 +19,12 @@
 //! **It does not know** before one of the others has answered since its start, once the last answer is too old, and
 //! from the beginning of an install until the next count, since an install can leave such a gap.
 //!
+//! **A number counts for the question that it answers.** A machine that stood still with its clock (D-296) takes an old
+//! answer for a fresh one. So whoever wants the number asks under a number of its own and repeats it, and gets
+//! "not known" until each answer that counts is one to a round that began after that question had come for the first
+//! time ([`Rests`]). A 0 says then: this node has asked the others after that question, and lacks nothing of what they
+//! named. No clock is part of that sentence.
+//!
 //! A node whose engine was never rebuilt runs none of this: no replica of it can wait, and a range that comes to it by
 //! an install votes at once (D-109).
 // D-320
@@ -38,6 +44,7 @@ use bytes::Bytes;
 
 use super::{Local, Queue, ROOT_RANGE, ServerHost, lock, meta_client};
 use crate::client::{RangedRequest, RangedResponse};
+use crate::identity::named::Rests;
 use crate::identity::{Named, Variant};
 use crate::install::Installing;
 use crate::range::RangeId;
@@ -46,8 +53,10 @@ use crate::summary::NodeSummary;
 
 /// How long lies between two questions to the same node, and between two counts at most.
 const ASKS: Duration = Duration::from_secs(2);
-/// How long after its question an answer counts. The node counts anew at that instant. `replace` waits twice as long for
-/// a silent node, so that whatever that one had a part in lies before each question that counts.
+/// How long after its question an answer counts. The node counts anew at that instant, and a number that rests on the
+/// answer goes out no more from then on, whether it has counted or not. It says when the node does not know, so that
+/// one that hears nobody does not go on with a number for good. That a number is new enough for whoever asks is no
+/// matter of this time, but of the round ([`Rests::round`]).
 const COUNTS_FOR: Duration = Duration::from_secs(5);
 
 /// The number under which the task asks. No other task of the node has it.
@@ -73,11 +82,19 @@ fn has_a_split_to_apply(core: &Raft) -> bool {
 /// From where to where a range goes.
 type Span = std::ops::Range<Bytes>;
 
+/// A round of questions to the others: its number, and when it began. An answer is one to the round of its question,
+/// however late it comes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Round {
+    number: u64,
+    at: Instant,
+}
+
 /// What the node counts by beside its own replicas.
 #[derive(Clone, Debug)]
 pub struct Placed {
-    /// The ranges that the others hold by their answers, and `None` while no answer counts.
-    there: Option<BTreeSet<RangeId>>,
+    /// The ranges that the others hold by their answers, with the oldest of these, and `None` while no answer counts.
+    there: Option<(BTreeSet<RangeId>, Rests)>,
     /// The spans of the user ranges by configuration. Splits and merges cut them anew and leave no gap.
     whole: Arc<[Span]>,
     /// Says whether an install is being made.
@@ -116,7 +133,7 @@ fn count(
     let lacks = if rules == Variant::RangeNotComeIsSettled {
         0
     } else {
-        let there = placed.there.as_ref()?;
+        let (there, _) = placed.there.as_ref()?;
         let gap = placed.whole.iter().any(|whole| has_a_gap(whole, spans));
         there.difference(held).count().max(usize::from(gap))
     };
@@ -135,7 +152,9 @@ impl<E: Environment> ServerHost<E> {
 
     /// Counts in how many ranges the node is not settled, and says it from now on.
     pub(super) fn settles(&self, cores: &Cores, placed: &Placed) {
-        self.sock.unsettled(self.counts(cores, placed));
+        let rests = placed.there.as_ref().map(|(_, rests)| *rests);
+        let counted = self.counts(cores, placed);
+        self.sock.unsettled(counted.map(|ranges| (ranges, rests)));
     }
 
     /// In how many ranges the node is not settled by what it has now.
@@ -178,15 +197,18 @@ pub(super) async fn asks<E: Environment>(
     nonce: u64,
 ) {
     let mut seq = nonce;
-    let mut asked: BTreeMap<u64, (SocketAddr, Instant)> = BTreeMap::new();
-    let mut known: BTreeMap<SocketAddr, (Instant, BTreeSet<RangeId>)> = BTreeMap::new();
+    let mut asked: BTreeMap<u64, (SocketAddr, Round)> = BTreeMap::new();
+    let mut known: BTreeMap<SocketAddr, (Round, BTreeSet<RangeId>)> = BTreeMap::new();
     sock.unsettled(None);
-    loop {
+    for number in 1.. {
         let now = env.clock().now();
-        asked.retain(|_, (_, at)| now.duration_since(*at) < COUNTS_FOR);
+        asked.retain(|_, (_, round)| now.duration_since(round.at) < COUNTS_FOR);
+        // Before the first packet of the round: what comes from here on waits for the next one.
+        sock.begins_round(number);
+        let round = Round { number, at: now };
         for other in &others {
             seq = seq.wrapping_add(1);
-            asked.insert(seq, (*other, now));
+            asked.insert(seq, (*other, round));
             let request = Request {
                 client: settled_client(id),
                 seq,
@@ -204,16 +226,21 @@ pub(super) async fn asks<E: Environment>(
         let next = now + ASKS;
         loop {
             let now = env.clock().now();
-            known.retain(|_, (at, _)| now.duration_since(*at) < COUNTS_FOR);
+            known.retain(|_, (round, _)| now.duration_since(round.at) < COUNTS_FOR);
+            // A number is as old as the oldest answer in it, whichever of the others gave that one.
+            let oldest = known.values().map(|(round, _)| *round).min();
+            let rests = oldest.map(|round| Rests {
+                round: round.number,
+                until: round.at + COUNTS_FOR,
+            });
             let ranges = known.values().flat_map(|(_, ranges)| ranges).copied();
-            let there = (!known.is_empty()).then(|| ranges.collect());
+            let there = rests.map(|rests| (ranges.collect(), rests));
             local.push(Local::Settles(Placed {
                 there,
                 whole: whole.clone(),
                 installing: installing.clone(),
             }));
-            let too_old = known.values().map(|(at, _)| *at + COUNTS_FOR).min();
-            let until = too_old.map_or(next, |too_old| too_old.min(next));
+            let until = rests.map_or(next, |rests| rests.until.min(next));
             let answer = pin!(answers.pop());
             let answer = match race(&env, answer, pin!(env.clock().sleep_until(until))).await {
                 Either::Left(Some(answer)) => answer.response,
@@ -222,13 +249,13 @@ pub(super) async fn asks<E: Environment>(
                 Either::Right(()) => break,
             };
             // Anything but a value is no answer.
-            if let Some((other, at)) = asked.remove(&answer.seq)
+            if let Some((other, round)) = asked.remove(&answer.seq)
                 && let Reply::Outcome(Outcome::Value(Some(bytes))) = answer.reply
                 && let Ok(said) = NodeSummary::decode(bytes)
-                && known.get(&other).is_none_or(|(last, _)| *last <= at)
+                && known.get(&other).is_none_or(|(last, _)| *last <= round)
             {
                 let ranges = said.replicas.iter().map(|replica| replica.range);
-                known.insert(other, (at, ranges.collect()));
+                known.insert(other, (round, ranges.collect()));
             }
         }
     }
@@ -238,8 +265,10 @@ pub(super) async fn asks<E: Environment>(
 mod tests {
     use std::sync::Mutex;
 
+    use ananke_env::Network;
     use ananke_env::sim::{Sim, SimConfig};
     use ananke_raft::RaftConfig;
+    use ananke_raft::client::Response;
     use ananke_raft::types::Configuration;
 
     use super::super::tests::install_host;
@@ -255,8 +284,12 @@ mod tests {
     }
 
     fn placed(there: Option<&[u64]>) -> Placed {
+        let rests = Rests {
+            round: 1,
+            until: Instant::ZERO,
+        };
         Placed {
-            there: there.map(ids),
+            there: there.map(|there| (ids(there), rests)),
             whole: Arc::from(vec![span("a", "z")]),
             installing: Installing::default(),
         }
@@ -371,6 +404,85 @@ mod tests {
         assert_eq!(number(), None, "during the install");
         drop(making);
         assert_eq!(number(), Some(0), "after it");
+    }
+
+    /// An answer that comes late is one to the round of its question, and counts for five seconds from that question on.
+    /// Beside an answer to a later round it makes the number as old as itself, whichever of the two others gave it.
+    #[test]
+    fn a_late_answer_counts_from_its_question_and_not_from_when_it_came() {
+        const ID: ServerId = ServerId(3);
+        let at = |node| SocketAddr::from(([10, 0, 0, node], 7000));
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node = sim.add_node_with_clock(0, 0);
+        let env = sim.env(node);
+        let (answers, local) = (Queue::new(), Queue::new());
+        let last = Arc::new(Mutex::new(None));
+        env.clone().spawn("settled", {
+            let (env, answers, local) = (env.clone(), answers.clone(), local.clone());
+            async move {
+                let sock = env.net().bind(at(3)).await.expect("a socket");
+                let sock = Arc::new(Named::plain(env.clone(), sock));
+                let (others, whole) = (vec![at(1), at(2)], Arc::from(vec![span("a", "z")]));
+                let installing = Installing::default();
+                asks(env, ID, sock, others, whole, installing, answers, local, 0).await;
+            }
+        });
+        env.clone().spawn("counts", {
+            let last = last.clone();
+            async move {
+                while let Some(Local::Settles(placed)) = local.pop().await {
+                    *lock(&last) = placed.there.map(|(_, rests)| rests);
+                }
+            }
+        });
+        let begun = env.clock().now();
+        // The rounds begin in the seconds 0, 2, 4 and so on, and each asks node 1 first: its question to node 1 has the
+        // number 1, 3, 5, and the one to node 2 has 2, 4, 6. So many milliseconds after the start an answer comes, or
+        // none does. Then the number rests on this round, and holds until so many milliseconds after the start.
+        for (millis, answers_to, expected) in [
+            (1_000, None, None),
+            (1_500, Some(2), Some((1, 5_000))),
+            (3_000, Some(3), Some((1, 5_000))),
+            (4_990, None, Some((1, 5_000))),
+            (5_010, None, Some((2, 7_000))),
+            (5_500, Some(4), Some((2, 7_000))),
+            (6_990, None, Some((2, 7_000))),
+            (7_010, None, None),
+            (8_900, Some(5), Some((3, 9_000))),
+            (9_010, None, None),
+        ] {
+            let until = begun + Duration::from_millis(millis);
+            sim.run_for(until.duration_since(env.clock().now()));
+            if let Some(seq) = answers_to {
+                let said = NodeSummary {
+                    reseeded: false,
+                    replicas: Vec::new(),
+                };
+                let value = Outcome::Value(Some(said.encode().expect("a frame takes it")));
+                answers.push(RangedResponse {
+                    range: ROOT_RANGE,
+                    response: Response {
+                        client: settled_client(ID),
+                        seq,
+                        reply: Reply::Outcome(value),
+                    },
+                });
+                sim.run_for(Duration::from_millis(1));
+            }
+            let rests: Option<Rests> = *lock(&last);
+            let round = rests.map(|rests| rests.round);
+            let holds = rests.map(|rests| rests.until.duration_since(begun).as_millis());
+            assert_eq!(
+                round,
+                expected.map(|(round, _)| round),
+                "the round that the number rests on, after {millis} ms"
+            );
+            assert_eq!(
+                holds,
+                expected.map(|(_, holds)| holds),
+                "until when the number holds, after {millis} ms"
+            );
+        }
     }
 
     /// A replica with a mark waits until it is told, and then until it has applied what its log held by then.

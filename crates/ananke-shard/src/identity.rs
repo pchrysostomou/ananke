@@ -288,6 +288,10 @@ pub enum Variant {
     /// Known-buggy: a rebuilt node that does not know in how many ranges it is not settled says 0.
     // D-320
     UnknownIsSettled,
+    /// Known-buggy: a rebuilt node answers whoever asks with the number that it has, and not only with one for which it
+    /// asked the others after that question.
+    // D-320
+    NumberAtHandAnswers,
 }
 
 impl Variant {

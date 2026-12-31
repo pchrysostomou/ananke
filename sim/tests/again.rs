@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use ananke_shard::identity::Variant;
 use ananke_shard::variant::NodeVariant;
-use ananke_sim::own::again::resized::settled::{self, Report as Settled};
+use ananke_sim::own::again::resized::settled::{self, Report as Settled, Stood};
 use ananke_sim::own::again::resized::{self, Course};
 use ananke_sim::own::again::{Report, run};
 use ananke_sim::{seeds, sweep, write_trace};
@@ -289,6 +289,34 @@ fn an_install_takes_back_that_a_node_is_settled() {
         taken_back > of / 4,
         "an install came to a settled node on {taken_back} seeds alone"
     );
+}
+
+/// A machine that stood still with its clock has an old answer that it takes for a fresh one. Whoever asks its node by a
+/// new question hears no 0 that rests on such an answer. A node that gives the number at hand says 0, and the right half
+/// of a split has one store in the whole cluster.
+#[test]
+fn a_settled_node_that_stood_still_gives_no_number_from_before_the_question() {
+    let stood = |rules| sweep(40, |seed| settled::stood_still(seed, rules));
+    let right = all_right(stood(Variant::Correct));
+    let on = |is: fn(&Stood) -> bool| right.iter().filter(|stood| is(stood)).count();
+    let (answered, number) = (on(|stood| stood.answers > 0), on(|stood| stood.numbers > 0));
+    println!(
+        "stood still: {} seeds split the range and threw the split away, node 3 answered behind that on {answered}, \
+         with a number on {number}, and the right half came to vote there on {}",
+        right.len(),
+        on(|stood| stood.came)
+    );
+    assert_eq!(answered, right.len(), "no answer behind the standstill");
+    assert!(number > right.len() / 2, "a number on {number} seeds alone");
+    let runs = stood(Variant::NumberAtHandAnswers);
+    let wrong = runs.iter().filter_map(|run| run.as_ref().err());
+    let caught = says_too_early(
+        "at hand",
+        wrong,
+        runs.len(),
+        "has no replica there that votes",
+    );
+    assert!(caught > runs.len() / 4, "caught on {caught} seeds alone");
 }
 
 /// A node without a client is settled by itself, and with more ranges too. The times are in the log of the run.

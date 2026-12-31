@@ -44,7 +44,7 @@
 //! each address and reason ([`TraceEvent::NodeDrops`]).
 // D-308, D-311, D-314, D-318
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroU64;
@@ -173,6 +173,21 @@ pub enum Verdict {
     Done,
 }
 
+/// How many questions who is there a node keeps. Whoever asks repeats its question each second, and few ask at a time.
+/// One that is forgotten is a new one when it comes again.
+// D-320
+const QUESTIONS: usize = 8;
+
+/// What a number of ranges in which a node is not settled rests on, where the others have answered for it.
+// D-320
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Rests {
+    /// The round in which this node asked for the oldest of these answers.
+    pub(crate) round: u64,
+    /// Until when the number holds.
+    pub(crate) until: Instant,
+}
+
 /// What a node knows of itself and of the others, and what it goes by with each packet.
 #[derive(Debug)]
 pub struct Book {
@@ -216,9 +231,16 @@ pub struct Book {
     /// How many stores this node's number has had by now, where another disk has its place.
     // D-318
     replaced: Option<u64>,
-    /// In how many ranges the node is not settled, as its server last said, and `None` while nobody knows.
+    /// In how many ranges the node is not settled, as its server last said, and `None` while nobody knows. A number that
+    /// rests on no answer is one of a node that needs none, and holds for each question.
     // D-320
-    unsettled: Option<u32>,
+    unsettled: Option<(u32, Option<Rests>)>,
+    /// The last round in which the node asked the others for that number.
+    // D-320
+    round: u64,
+    /// The last questions who is there, each with that round as it first came.
+    // D-320
+    came: VecDeque<(u64, u64)>,
     /// What the log last said of that number, and when.
     unsettled_line: Option<(Instant, u32)>,
     /// Whether the node has ended ([`Named::ends`]).
@@ -330,6 +352,8 @@ impl Book {
             said_two: BTreeSet::new(),
             replaced: None,
             unsettled: None,
+            round: 0,
+            came: VecDeque::new(),
             unsettled_line: None,
             ended: false,
         }
@@ -764,19 +788,48 @@ impl Book {
             reads: head::FORM,
             given_up: of != 0 && node.gave_up.contains(&of),
             founding: node.founding,
-            unsettled: self.unsettled,
+            unsettled: self.says(question, now),
             list,
         }
     }
 
-    /// Takes `ranges` as the number of the ranges in which the node is not settled. Gives it with whether the log
-    /// says it, where it is another one than before or the log has not said it yet and does now.
+    /// Keeps of `question` in which round of its own this node was as that one first came.
     // D-320
-    fn counts(&mut self, ranges: Option<u32>, now: Instant) -> Option<(Option<u32>, bool)> {
-        let unknown = (self.is.rules == Variant::UnknownIsSettled).then_some(0);
-        let ranges = ranges.or(unknown);
-        let changed = self.unsettled != ranges;
-        self.unsettled = ranges;
+    fn comes(&mut self, question: u64) {
+        let known = self.came.iter().position(|(number, _)| *number == question);
+        let first = known.and_then(|at| self.came.remove(at));
+        if self.came.len() >= QUESTIONS {
+            self.came.pop_front();
+        }
+        self.came.push_back(first.unwrap_or((question, self.round)));
+    }
+
+    /// In how many ranges the node is not settled, for whoever asks by `question`. A number that rests on answers counts
+    /// for that one only where this node asked for each of them after the question had come, and only as long as it
+    /// holds. So whoever hears a number knows that nothing in it is older than its question, whatever the clocks say.
+    // D-320
+    fn says(&self, question: u64, now: Instant) -> Option<u32> {
+        let (ranges, rests) = self.unsettled?;
+        let came = self.came.iter().find(|(number, _)| *number == question);
+        let came = came.map_or(self.round, |(_, round)| *round);
+        let at_hand = self.is.rules == Variant::NumberAtHandAnswers;
+        let counts = |rests: Rests| (rests.round > came || at_hand) && now < rests.until;
+        rests.is_none_or(counts).then_some(ranges)
+    }
+
+    /// Takes the number of the ranges in which the node is not settled, with what it rests on. Gives it with whether the
+    /// log says it, where it is another one than before or the log has not said it yet and does now.
+    // D-320
+    fn counts(
+        &mut self,
+        counted: Option<(u32, Option<Rests>)>,
+        now: Instant,
+    ) -> Option<(Option<u32>, bool)> {
+        let unknown = (self.is.rules == Variant::UnknownIsSettled).then_some((0, None));
+        let counted = counted.or(unknown);
+        let ranges = counted.map(|(ranges, _)| ranges);
+        let changed = self.unsettled.map(|(ranges, _)| ranges) != ranges;
+        self.unsettled = counted;
         let line = self.unsettled_line;
         let loud = ranges.is_some_and(|ranges| match line {
             None => true,
@@ -820,6 +873,7 @@ impl Book {
             if !member {
                 return Verdict::Take(at);
             }
+            self.comes(question);
             let here = self.here(question, head.cluster, now);
             // D-311: who asks is where the question comes from, as with every other packet.
             if head.cluster == cluster && self.is.rules != Variant::AskMovesNothing {
@@ -1054,21 +1108,30 @@ impl<E: Environment> Named<E> {
         self.wakes.pop().await;
     }
 
-    /// Says from now on that the node is not settled in `ranges` ranges, and `None` where it does not know
-    /// ([`Here::unsettled`]).
+    /// Says from now on in how many ranges the node is not settled, with what that rests on, and `None` where it does
+    /// not know ([`Here::unsettled`]).
     // D-320
-    pub(crate) fn unsettled(&self, ranges: Option<u32>) {
+    pub(crate) fn unsettled(&self, counted: Option<(u32, Option<Rests>)>) {
         let Speaks::Node(book) = &self.speaks else {
             return;
         };
         let (node, said) = {
             let mut book = lock(book);
             let now = self.env.clock().now();
-            (book.is.node.node, book.counts(ranges, now))
+            (book.is.node.node, book.counts(counted, now))
         };
         if let Some((ranges, loud)) = said {
             self.env
                 .trace(TraceEvent::NodeUnsettled { node, ranges, loud });
+        }
+    }
+
+    /// The node is about to ask the others for that number, in the round `round`. Each question that has come by now
+    /// waits for the answers to a later one.
+    // D-320
+    pub(crate) fn begins_round(&self, round: u64) {
+        if let Speaks::Node(book) = &self.speaks {
+            lock(book).round = round;
         }
     }
 
@@ -1082,11 +1145,11 @@ impl<E: Environment> Named<E> {
     }
 
     /// Says from now on that the node is settled, since its engine was never rebuilt. No replica of it can wait for
-    /// a word then. Nothing is traced: it was so from the start.
+    /// a word then, and it needs no answer for that. Nothing is traced: it was so from the start.
     // D-320
     pub(crate) fn never_rebuilt(&self) {
         if let Speaks::Node(book) = &self.speaks {
-            lock(book).unsettled = Some(0);
+            lock(book).unsettled = Some((0, None));
         }
     }
 

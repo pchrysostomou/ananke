@@ -1239,7 +1239,7 @@ fn a_node_says_in_how_many_ranges_it_is_not_settled() {
         };
         assert_eq!(said(&book), None, "nobody has counted");
         for (counted, expected) in [(Some(41), Some(41)), (None, unknown), (Some(0), Some(0))] {
-            book.counts(counted, Instant::ZERO);
+            book.counts(counted.map(|ranges| (ranges, None)), Instant::ZERO);
             assert_eq!(said(&book), expected, "{rules:?}, {counted:?}");
         }
     }
@@ -1268,6 +1268,134 @@ fn the_log_says_once_a_minute_in_how_many_ranges_a_node_is_not_settled() {
         (122, Some(2), loud(2)),
     ] {
         let now = Instant::ZERO + Duration::from_secs(second);
-        assert_eq!(book.counts(ranges, now), expected, "second {second}");
+        let counted = ranges.map(|ranges| (ranges, None));
+        assert_eq!(book.counts(counted, now), expected, "second {second}");
     }
+}
+
+/// Whoever asks `book` by `question` at `now` hears in how many ranges the node is not settled.
+// D-320
+fn hears_of(book: &mut Book, question: u64, now: Instant) -> Option<u32> {
+    let head = Head {
+        kind: Kind::Ask,
+        ..client(CLUSTER)
+    };
+    let answer = book.judge(place(9), &head, &ask(question), now);
+    let Verdict::Answer(Kind::Here, _, here) = answer else {
+        panic!("no answer: {answer:?}");
+    };
+    let here = Here::decode(&here).expect("it reads");
+    assert_eq!(here.question, question);
+    here.unsettled
+}
+
+/// A number counts for a question once every answer in it is one to a round that began after that question had come for
+/// the first time. A question that was forgotten is a new one, and so is each after a start.
+// D-320
+#[test]
+fn a_number_counts_for_a_question_only_where_the_others_were_asked_after_it() {
+    let now = Instant::ZERO;
+    let until = now + Duration::from_secs(60);
+    let rests = |round| Some((0, Some(Rests { round, until })));
+    let mut book = Book::new(is(Standing::Member, Variant::Correct), 5);
+    book.round = 2;
+    book.counts(rests(2), now);
+    assert_eq!(
+        hears_of(&mut book, 7, now),
+        None,
+        "it comes for the first time"
+    );
+    book.round = 3;
+    assert_eq!(
+        hears_of(&mut book, 7, now),
+        None,
+        "the others are asked, and nobody has counted"
+    );
+    // The answer is a late one to the round before, or the other node's is still that of the round before.
+    book.counts(rests(2), now);
+    assert_eq!(
+        hears_of(&mut book, 7, now),
+        None,
+        "an answer to the round before"
+    );
+    book.counts(rests(3), now);
+    assert_eq!(
+        hears_of(&mut book, 7, now),
+        Some(0),
+        "all were asked behind it"
+    );
+    assert_eq!(
+        hears_of(&mut book, 8, now),
+        None,
+        "another question comes behind that round"
+    );
+
+    // Eight questions are kept, those that came last.
+    let come = |book: &mut Book, others: std::ops::Range<u64>| {
+        for other in others {
+            assert_eq!(hears_of(book, other, now), None, "question {other}");
+        }
+    };
+    come(&mut book, 11..17);
+    assert_eq!(
+        hears_of(&mut book, 7, now),
+        Some(0),
+        "it is kept beside seven others"
+    );
+    come(&mut book, 21..28);
+    assert_eq!(
+        hears_of(&mut book, 7, now),
+        Some(0),
+        "it came again before the last seven"
+    );
+    come(&mut book, 31..39);
+    assert_eq!(
+        hears_of(&mut book, 7, now),
+        None,
+        "it was forgotten, and is a new one"
+    );
+
+    // The node starts anew. It knows no question of before, and one that comes before its first round counts from there.
+    let mut book = Book::new(is(Standing::Member, Variant::Correct), 5);
+    assert_eq!(
+        hears_of(&mut book, 7, now),
+        None,
+        "nobody has counted since the start"
+    );
+    book.round = 1;
+    book.counts(rests(1), now);
+    assert_eq!(
+        hears_of(&mut book, 7, now),
+        Some(0),
+        "the first round after the start"
+    );
+
+    // A node whose engine was never rebuilt needs no answer. Whoever asks for the first time hears its number at once.
+    book.counts(Some((0, None)), now);
+    assert_eq!(
+        hears_of(&mut book, 9, now),
+        Some(0),
+        "a number that rests on no answer"
+    );
+}
+
+/// A number ends with the five seconds of the oldest answer in it, where the server has not counted anew by then too.
+// D-320
+#[test]
+fn a_number_is_not_given_any_more_once_its_oldest_answer_is_too_old() {
+    let at = |millis| Instant::ZERO + Duration::from_millis(millis);
+    let mut book = Book::new(is(Standing::Member, Variant::Correct), 5);
+    assert_eq!(hears_of(&mut book, 7, at(0)), None);
+    let rests = Rests {
+        round: 1,
+        until: at(5_000),
+    };
+    book.round = 1;
+    book.counts(Some((0, Some(rests))), at(100));
+    assert_eq!(hears_of(&mut book, 7, at(4_999)), Some(0), "it holds");
+    assert_eq!(
+        hears_of(&mut book, 7, at(5_000)),
+        None,
+        "its five seconds are over"
+    );
 }

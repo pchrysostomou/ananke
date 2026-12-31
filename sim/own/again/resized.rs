@@ -161,6 +161,12 @@ struct Seen {
     /// In how many ranges the first node says that it is not settled.
     // D-320
     unsettled: Option<u32>,
+    /// Where the last split of a range lies in the log of a node that has applied it, by the node and the range.
+    // D-320
+    split_at: BTreeMap<(u64, u64), u64>,
+    /// The nodes and ranges whose log has thrown that split away.
+    // D-320
+    thrown_away: BTreeSet<(u64, u64)>,
 }
 
 impl Seen {
@@ -206,11 +212,24 @@ impl Seen {
                     let latest = self.generations.entry(*range).or_default();
                     *latest = (*latest).max(*generation);
                 }
-                TraceEvent::RangeSplit { right, .. } => {
+                TraceEvent::RangeSplit {
+                    range,
+                    right,
+                    index,
+                    ..
+                } => {
+                    self.split_at.insert((on, *range), *index);
+                    self.thrown_away.remove(&(on, *range));
                     if !self.splits.contains(right) {
                         self.splits.push(*right);
                     }
                     self.found += usize::from(self.held.contains(&(on, *right)));
+                }
+                TraceEvent::RaftCompacted { range, through, .. } => {
+                    let split = self.split_at.get(&(on, *range));
+                    if split.is_some_and(|split| split <= through) {
+                        self.thrown_away.insert((on, *range));
+                    }
                 }
                 TraceEvent::RangeCreated {
                     range,
