@@ -28,6 +28,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::pin::pin;
 use std::time::Duration;
 
@@ -84,6 +85,10 @@ pub struct ClientConfig {
     /// packets with a head, and a node of before only those without one ([`Named`]).
     // D-308
     pub named: bool,
+    /// The number of the nodes' cluster, for a client whose nodes know who they are. Its first packet names
+    /// it, and a node of another cluster does nothing. `None` goes by the cluster of the first answer.
+    // D-311
+    pub cluster: Option<NonZeroU64>,
     /// [`Variant::Correct`], but in a test.
     pub variant: Variant,
 }
@@ -97,6 +102,7 @@ impl ClientConfig {
             servers,
             patience: PATIENCE,
             named: false,
+            cluster: None,
             variant: Variant::Correct,
         }
     }
@@ -148,8 +154,8 @@ impl fmt::Display for Failed {
                 "not done: the node that was asked is in no cluster yet. `ananke-server init` founds one",
             ),
             Reason::AnotherCluster => f.write_str(
-                "not done: a node belongs to another cluster than the node that answered first. Look at the \
-                 addresses",
+                "not done: a node belongs to another cluster than the node that answered first, or \
+                 than the one of --cluster. Look at the addresses",
             ),
             Reason::NoRange => f.write_str("not done: the cluster has no range for this key"),
             Reason::TooLarge => write!(
@@ -205,6 +211,7 @@ impl<E: Environment> Client<E> {
             servers,
             patience,
             named,
+            cluster,
             variant,
         } = config;
         if servers.is_empty() {
@@ -213,7 +220,7 @@ impl<E: Environment> Client<E> {
         }
         let sock = env.net().bind(bind).await?;
         let sock = if named {
-            Named::client(env.clone(), sock)
+            Named::client_of(env.clone(), sock, cluster)
         } else {
             Named::plain(env.clone(), sock)
         };

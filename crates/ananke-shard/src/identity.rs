@@ -23,6 +23,7 @@ pub mod disk;
 pub mod file;
 pub mod founding;
 pub mod head;
+mod keep;
 pub mod named;
 pub mod step;
 pub mod wire;
@@ -37,13 +38,15 @@ pub use wire::Wire;
 use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddr;
+use std::pin::pin;
+use std::sync::Arc;
 
-use ananke_env::Environment;
+use ananke_env::{Either, Environment, race};
 use ananke_raft::store::MarkerVariant;
 use ananke_raft::types::ServerId;
 use ananke_storage::WriteBatch;
 
-use crate::server::{ServerConfig, every_range, initial_state};
+use crate::server::{ServerConfig, bind, every_range, initial_state};
 
 /// Who a node is, as its server and its socket need it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,10 +130,13 @@ impl Identity {
 /// that ends some time after its socket is dropped, so the address can still be taken then, and what comes
 /// between the two binds is lost.
 ///
+/// Beside the server runs the one task that writes `NODE` from here on, and it asks the others where they
+/// are (`identity::keep`). The node ends with the first of the two that ends, and its socket with it.
+///
 /// # Errors
 ///
-/// Those of [`crate::server::run`] and of [`Identity::new`].
-// D-308, D-310
+/// Those of [`crate::server::run`] and of [`Identity::new`], and an [`End`] where `NODE` cannot be written.
+// D-308, D-310, D-311
 pub async fn run<E: Environment>(
     env: E,
     mut config: ServerConfig,
@@ -147,13 +153,33 @@ pub async fn run<E: Environment>(
     for (id, at) in &mut config.servers {
         *at = inside(id.0, *at);
     }
-    if let Some(bound) = &bound {
-        bound.becomes(identity.clone());
-    }
+    let sock = match bound {
+        Some(bound) => {
+            bound.becomes(identity.clone());
+            bound
+        }
+        None => {
+            let sock = bind(&env, identity.listen).await?;
+            Named::node(env.clone(), sock, identity.clone())
+        }
+    };
+    let sock = Arc::new(sock);
+    let disk = Disk::new(env.clone(), config.engine.clone(), None, rules);
+    let keeps = pin!(keep::keep(&env, &sock, &disk));
     config.identity = Some(identity);
     // D-312: a vote, its answer and the word name the store that they are for.
     config.raft.names_stores = true;
-    crate::server::run_at(env, config, bound).await
+    let server = pin!(crate::server::run_at(
+        env.clone(),
+        config,
+        Some(sock.clone())
+    ));
+    let ended = match race(&env, server, keeps).await {
+        Either::Left(ended) => ended,
+        Either::Right(why) => Err(io::Error::other(why)),
+    };
+    sock.ends();
+    ended
 }
 
 /// Which rules a node goes by. The first is right. Each of the others leaves one out, for a test
@@ -213,6 +239,18 @@ pub enum Variant {
     AddressInTheFirstState,
     /// Known-buggy: a node that is no member yet gives a client's request to whoever reads.
     JoiningTakesClients,
+    /// Known-buggy: `NODE` keeps the addresses of the founding, as before D-311.
+    // D-311
+    PlaceNotKept,
+    /// Known-buggy: a late packet of an earlier start says where a node is now.
+    // D-311
+    LatePacketMovesAt,
+    /// Known-buggy: a question does not say where the node is that asks, as before D-311.
+    // D-311
+    AskMovesNothing,
+    /// Known-buggy: a node goes on sending to where another one is than it thinks, as before D-311.
+    // D-311
+    WrongOneStays,
 }
 
 impl Variant {

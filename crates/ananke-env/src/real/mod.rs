@@ -169,6 +169,9 @@ impl RealEnv {
         for line in due {
             tracing::info!(target: "ananke::trace", "{line}");
         }
+        if let Some(words) = log::words(&event) {
+            at_its_level!(level, target: "ananke::trace", "{words}");
+        }
         at_its_level!(level, target: "ananke::trace", ?event);
     }
 }
