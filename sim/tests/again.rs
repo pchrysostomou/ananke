@@ -285,7 +285,10 @@ fn an_install_takes_back_that_a_node_is_settled() {
     let of = taken_back.len();
     let taken_back = taken_back.into_iter().filter(|taken| *taken).count();
     println!("behind: an install took it back on {taken_back} of {of} seeds");
-    assert!(taken_back > 0, "no install came while the node was settled");
+    assert!(
+        taken_back > of / 4,
+        "an install came to a settled node on {taken_back} seeds alone"
+    );
 }
 
 /// A node without a client is settled by itself, and with more ranges too. The times are in the log of the run.
