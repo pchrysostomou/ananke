@@ -54673,8 +54673,8 @@ node had up to 66 entries to apply, each behind a sync of the disk, and the reco
 them, as D-301 has it. So the check is the one of `sim/copies.rs`, by what the node did, and both sweeps read one rule
 (`copies::Did`). One number is left: the server looks at its logs in each tick, so it has two ticks of the file to ask
 for that record, 20 ms at the least. A log was due on 251 of 1,000 seeds and was cut in time each time (run
-52974106584). After a copy, and after a node stood still, it is due once the server goes on (a test with a trace made by
-hand).
+52980770269). After a copy, and after a node stood still, it is due once the server goes on. A trace made by hand shows
+both, with two plants (run 52981832692).
 
 **The known-broken ways** that the sweep has to catch, on the same 200 seeds in every tier (run 52974106584). Only the
 seeds that came to the thing count, and only a run that is red with the words of the check that is meant for it.
