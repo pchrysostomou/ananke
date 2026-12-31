@@ -579,7 +579,7 @@ impl<E: Environment> Rebalancer<E> {
         };
         memory.moves.correct(&mut tables.ranges, &described);
         let behind = behind(&answers, &tables.ranges);
-        let mut view = View::of(&tables.nodes, &tables.ranges, &answers);
+        let mut view = View::of(&tables.nodes, &tables.ranges, &answers, self.settings.heals);
         let sees = memory.sees(&view, &answers, now);
         memory.settle(&mut view, &answers, now, limit);
         let due = memory

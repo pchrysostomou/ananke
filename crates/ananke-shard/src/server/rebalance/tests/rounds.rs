@@ -75,7 +75,7 @@ fn whole_round(
     let described = given.map(|held| (held.range, held.clone())).collect();
     memory.moves.correct(&mut ranges, &described);
     let behind = behind(answers, &ranges);
-    let mut view = View::of(nodes, &ranges, answers);
+    let mut view = View::of(nodes, &ranges, answers, false);
     memory.sees(&view, answers, now);
     memory.settle(&mut view, answers, now, LIMIT);
     let known = (&described, &behind);

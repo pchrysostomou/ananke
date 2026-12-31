@@ -18,6 +18,7 @@
 // D-246
 // D-269: the two ends of a change, and the generation.
 
+use std::collections::BTreeSet;
 use std::io;
 
 use ananke_env::{MAX_FRAME_LEN, RangeState};
@@ -124,8 +125,11 @@ impl ReplicaSummary {
 /// and is not named. A learner is one: that it does not vote is for meta to say.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NodeSummary {
-    /// Whether a re-seed built the node's engine, in this run or before it
-    /// ([`NodeView::reseeded`](crate::rebalance::NodeView::reseeded)).
+    /// Whether a re-seed built the node's engine, in this run or before it. It says so for as long as it has that
+    /// engine. Which replicas it had before, it does not know, so it cannot say when it has all of them back: it names
+    /// those that are there, and of each whether it waits for its word ([`ReplicaSummary::quarantined`]). Whoever knows
+    /// meta's voters sees the rest ([`NodeView::reseeded`](crate::rebalance::NodeView::reseeded)).
+    // D-316: the flag alone does not say that a node is well again.
     pub reseeded: bool,
     /// Its replicas, by ascending range id.
     pub replicas: Vec<ReplicaSummary>,
@@ -182,9 +186,6 @@ impl NodeSummary {
     ///
     /// `described` is the word of the node's tables for a range, and `None` where they have the
     /// replica no more. Its state is deleted then, and its core is about to go.
-    ///
-    /// Where a store that was built after a loss votes again, its node says that it was rebuilt only while one of the
-    /// replicas that it names has not been told so ([`NodeSummary::heals`]).
     pub(crate) fn read(
         cores: &Cores,
         reseeded: bool,
@@ -217,11 +218,13 @@ impl NodeSummary {
         }
     }
 
-    /// The same of a node whose rebuilt stores vote again, one by one as their leaders tell them.
+    /// Whether the node, which votes on `votes_on` by meta's word, has all of these replicas and none that waits for its
+    /// word. A range that it does not name has not come back to it since the loss.
     // D-316: a rebuilt node is not emptied where its stores vote again.
-    pub(crate) fn heals(mut self) -> Self {
-        self.reseeded &= self.replicas.iter().any(|replica| replica.quarantined);
-        self
+    pub(crate) fn has_all_back(&self, votes_on: impl IntoIterator<Item = RangeId>) -> bool {
+        let named: BTreeSet<RangeId> = self.replicas.iter().map(|it| it.range).collect();
+        let waits = self.replicas.iter().any(|it| it.quarantined);
+        !waits && votes_on.into_iter().all(|range| named.contains(&range))
     }
 
     /// The bytes. `None` for more than a frame holds, which is [`MOST_REPLICAS`] replicas with no
@@ -726,11 +729,12 @@ mod tests {
         }
     }
 
-    /// Where a store that was built after a loss votes again, its node says that it was rebuilt until the last of its
-    /// replicas has been told, and a told replica says that it votes.
+    /// Where a store that was built after a loss votes again, each replica says whether it waits for its word, and the
+    /// node goes on saying that its engine was rebuilt. It is well once it names each range that it votes on and none
+    /// of its replicas waits: here it votes on ranges 2 and 3, and then on range 4 too, which has not come back.
     // D-316
     #[test]
-    fn a_rebuilt_node_says_so_until_its_last_replica_is_told() {
+    fn a_rebuilt_node_says_so_and_of_each_replica_whether_it_is_told() {
         let voters = [ME, OTHER, ServerId(3)];
         let says = |told: [bool; 2]| {
             let mut cores = Cores::new(NodeVariants::correct());
@@ -762,11 +766,17 @@ mod tests {
             let live = |_| live_at_7(&voters);
             let summary = NodeSummary::read(&cores, true, RangeVariants::correct(), live);
             let each: Vec<bool> = summary.replicas.iter().map(|it| it.quarantined).collect();
-            (each, summary.reseeded, summary.heals().reseeded)
+            let back = [&[2, 3][..], &[2, 3, 4]]
+                .map(|votes_on| summary.has_all_back(votes_on.iter().copied().map(RangeId)));
+            (each, summary.reseeded, back)
         };
-        assert_eq!(says([false, false]), (vec![true, true], true, true));
-        assert_eq!(says([true, false]), (vec![false, true], true, true));
-        assert_eq!(says([true, true]), (vec![false, false], true, false));
+        let no = [false, false];
+        assert_eq!(says([false, false]), (vec![true, true], true, no));
+        assert_eq!(says([true, false]), (vec![false, true], true, no));
+        assert_eq!(
+            says([true, true]),
+            (vec![false, false], true, [true, false])
+        );
     }
 
     /// A replica whose state is deleted is named no more, though its core is still there. One

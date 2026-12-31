@@ -1750,15 +1750,10 @@ impl<E: Environment> ServerHost<E> {
             .map(|(range, held)| (*range, Described::from(held)))
             .collect();
         let held: BTreeSet<_> = lock(&self.stores).keys().copied().collect();
-        let summary = NodeSummary::read(cores, self.on_a_reseed, self.range_variants, |range| {
+        NodeSummary::read(cores, self.on_a_reseed, self.range_variants, |range| {
             let held = held.contains(&range);
             held.then(|| described.remove(&range).unwrap_or_default())
-        });
-        // D-316: a rebuilt node is not emptied where its stores vote again.
-        if self.raft.votes_again() {
-            return summary.heals();
-        }
-        summary
+        })
     }
 
     /// Queues one answer for the node's `answers` task.
