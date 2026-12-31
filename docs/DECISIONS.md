@@ -55159,9 +55159,9 @@ more (D-231, D-317). So it tries every order that the code allows and more. It h
 | 5 servers, 2 terms, 3 entries, 2 losses | 31,321,768 | 234.6 s | 1,757 MB |
 
 The last three run from 1,000 seeds on. The first runs at the gate, and not at CI's 100 seeds, whose shard builds
-without optimization: the gate runs it on the same head. The whole binary took 16 s at 20 seeds and 327 s at 1,000 in
-the sweep profile, and 27 s at 100 and 269 s at 20 without optimization (run 53048226333, before the cores were in it;
-with them 20 s at 20 seeds).
+without optimization: the gate runs it on the same head. The whole binary takes 14 s at 20 seeds and 281 s at 1,000 in
+the sweep profile, and 41 s at 100 seeds without optimization (run 53050526687). Without optimization and at 20 seeds,
+as the night's run of that build has it, it took 269 s before the cores were in it (run 53048226333).
 
 **Shown red** (run 53049482276, beside a green control). In the model: a marked store that votes, the fence asked where
 the rule leaves it out, and a reduction that never loses a store. In the core: a marked store that votes, a rebuilt
