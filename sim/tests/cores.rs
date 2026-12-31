@@ -30,7 +30,7 @@ use std::ops::Range;
 
 use ananke_raft::core::{Variant, Variants};
 use ananke_sim::cores::schedules::{
-    AGAIN, Ends, LATE, Runs, SHARED, TWICE, WORLDS, World, ends, replay, run,
+    AGAIN, BARE, Ends, LATE, Runs, SHARED, TWICE, WORLDS, World, ends, replay, run,
 };
 use ananke_sim::{seeds, sweep, verdict};
 
@@ -477,4 +477,68 @@ fn each_vote_that_comes_back_too_early_is_caught() {
         }
     }
     assert!(quiet.is_empty(), "no schedule catches {quiet:?}");
+}
+
+/// A server that lost its store answers without one for a while, or a voter is silent for long, and a change takes it out or
+/// keeps it (D-317). None of these schedules breaks the group, and after each everybody hears everybody again and the group
+/// goes on, also where such a server still has no store. The leader that asks nobody whom a change keeps stops groups for
+/// good. Beside it is asserted that changes did meet such servers: joint entries went in that take one out and that keep one,
+/// and changes were given up for one that is silent or has no store. The last is asked of the groups of three voters alone:
+/// a change to two of them needs both, and with five the others are a majority more often.
+// D-317: a change goes in once those that vote have taken an entry newer than it.
+#[test]
+fn a_change_beside_a_server_without_a_store_never_stops_a_group() {
+    let asks_nobody = Variants::of(&[Variant::AsksNobodyWhoStays]);
+    for (variants, cap) in [
+        (Variants::default(), AGAIN_CAP),
+        (asks_nobody, HIGH_RATE_SHARE),
+    ] {
+        let run = seeds().min(cap);
+        println!(
+            "cores: ANANKE_SEEDS={} ran {run} (the cap is {cap}, D-317), {SCHEDULES_AGAIN} schedules each in both worlds",
+            seeds()
+        );
+        let results = sweep(run, |seed| {
+            let numbers = seed * SCHEDULES_AGAIN..(seed + 1) * SCHEDULES_AGAIN;
+            BARE.map(|world| ends(world, variants, numbers.clone()))
+        });
+        let mut stopped = 0;
+        for (at, world) in BARE.iter().enumerate() {
+            let (mut runs, mut wrong, mut went_on) = (Runs::default(), Vec::new(), 0);
+            for ends in results.iter().map(|worlds| &worlds[at]) {
+                runs.add(ends.runs.clone());
+                wrong.extend(ends.wrong.iter().cloned());
+                went_on += ends.went_on;
+            }
+            let sum = runs.tally;
+            println!(
+                "{}, {variants:?}: {went_on} groups went on, {} stood still, {} broken; {sum:?}",
+                world.name,
+                wrong.len(),
+                runs.broken.len()
+            );
+            stopped += wrong.len();
+            if variants != Variants::default() {
+                continue;
+            }
+            if let Some((number, why)) = runs.broken.first().or(wrong.first()) {
+                println!("{}", replay(*world, variants, *number));
+                panic!("{}, schedule {number}: {why}", world.name);
+            }
+            assert_eq!(went_on, sum.schedules, "{}", world.name);
+            let needs_a_silent_one = at == 0;
+            assert!(
+                sum.kept_bare > sum.schedules / 100
+                    && sum.let_go > sum.schedules / 200
+                    && sum.went_past > sum.schedules / 30
+                    && (sum.given_up > sum.schedules / 1_000 || !needs_a_silent_one),
+                "{}: the schedules no longer do what they are for: {sum:?}",
+                world.name
+            );
+        }
+        assert!(
+            stopped > 0 || variants == Variants::default(),
+            "no group stood still where the leader asks nobody who stays"
+        );
+    }
 }

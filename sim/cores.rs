@@ -171,6 +171,17 @@ struct Group {
     /// How many answers without the mark a leader took from a store after it had heard the mark of the next one.
     // D-315
     overheard: u64,
+    /// The servers that answer without a store, each with the time of its last answer.
+    bare: BTreeMap<u64, u64>,
+    /// The voters of the last change that each server took as a leader.
+    // D-317
+    wanted: BTreeMap<u64, Vec<ServerId>>,
+    /// How many joint entries took a server out that answers without a store, how many kept one, and how many changes were
+    /// given up for a voter in force.
+    // D-317
+    let_go: u64,
+    went_past: u64,
+    given_up: u64,
     /// Counts the starts and the rebuilt stores, which gives each a number of its own.
     numbers: u64,
     /// A server that crashes before its next batch is durable.
@@ -210,6 +221,11 @@ impl Group {
             hasty: None,
             early: None,
             overheard: 0,
+            bare: BTreeMap::new(),
+            wanted: BTreeMap::new(),
+            let_go: 0,
+            went_past: 0,
+            given_up: 0,
             clock: 1_000_000_000,
             stands: false,
             stamped: BTreeMap::new(),
@@ -314,6 +330,17 @@ impl Group {
         self.restart(id);
     }
 
+    /// The store of `id` is lost, and the server answers without one until it gets the next.
+    fn without_a_store(&mut self, id: u64) {
+        self.lose(id);
+        self.bare.insert(id, 0);
+    }
+
+    fn gets_a_store(&mut self, id: u64) {
+        self.bare.remove(&id);
+        self.restart(id);
+    }
+
     fn trace(&mut self, id: u64, event: TraceEvent) {
         self.events.push(event);
         self.tracers.push(id);
@@ -374,6 +401,7 @@ impl Group {
                 }
                 Output::Trace(event) => {
                     self.look_at_a_joint_entry(id, &event);
+                    self.note_a_change(id, &event);
                     self.trace(id, event);
                 }
                 Output::Snapshot(SnapshotAction::Take | SnapshotAction::Record) => {}
@@ -462,6 +490,32 @@ impl Group {
         *compared = (*compared).max(through);
     }
 
+    /// Keeps which voters `id` was asked for, and counts what became of a change that met a server without a store or a
+    /// silent one.
+    // D-317
+    fn note_a_change(&mut self, id: u64, event: &TraceEvent) {
+        match event {
+            TraceEvent::RaftChangeAccepted { voters, .. } => {
+                self.wanted.insert(id, ids(voters));
+            }
+            TraceEvent::RaftChangeGivenUp { silent, .. } => {
+                let voters = &self.core(id).membership().voters;
+                self.given_up += u64::from(voters.contains(&ServerId(*silent)));
+            }
+            TraceEvent::RaftConfig {
+                old,
+                new,
+                joint: true,
+                ..
+            } if self.leads(id) => {
+                let bare = |server: &&u64| self.bare.contains_key(server);
+                self.let_go += u64::from(old.iter().filter(bare).any(|id| !new.contains(id)));
+                self.went_past += u64::from(new.iter().any(|id| self.bare.contains_key(id)));
+            }
+            _ => {}
+        }
+    }
+
     /// A leader appends no joint entry while a fence of its own is not committed: from then on
     /// that fence would need a majority of the new voters too (RAFT.md §1, D-231). Nor does the
     /// entry bring in a store that gave this leader the mark and has not been told since: a
@@ -536,6 +590,34 @@ impl Group {
     }
 
     fn deliver(&mut self, from: u64, to: u64, message: Message) {
+        // The loop of a re-seed that has no store yet answers an append so, and nothing else (`node.rs`). It answers one
+        // for each moment here, since the leader asks again at once.
+        if let Some(last) = self.bare.get_mut(&to) {
+            if let Message::AppendEntries {
+                term, prev_index, ..
+            }
+            | Message::SettledAppend {
+                term, prev_index, ..
+            } = message
+                && *last < self.clock
+            {
+                *last = self.clock;
+                let answer = Message::AppendEntriesResponse {
+                    term,
+                    success: false,
+                    prev_index,
+                    match_index: 0,
+                    hint: 1,
+                    echo: 0,
+                    local: self.clock,
+                    incarnation: 0,
+                    refused: true,
+                    reseeded: true,
+                };
+                self.wire.push((to, from, answer));
+            }
+            return;
+        }
         // D-312
         let mine = self.stores[&to].incarnation;
         let Some(message) = message.heard_by(self.core(to).config(), || mine) else {

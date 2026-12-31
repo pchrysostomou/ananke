@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ananke_env::TraceEvent;
 use ananke_raft::core::{Input, Variant, Variants};
 use ananke_raft::message::Message;
+use ananke_raft::types::ServerId;
 
 use super::super::{Group, WINDOW, ids};
 use super::{HEARTBEAT, TICK, election};
@@ -19,6 +20,12 @@ fn first_proposal() -> Variants {
         Variant::WordBeforeTheStoreHoldsItsFence,
         Variant::OneFenceForAServer,
     ])
+}
+
+/// The leader that does not ask whether a joint entry can do without the servers that have no vote.
+// D-317
+fn asks_nobody() -> Variants {
+    Variants::of(&[Variant::AsksNobodyWhoStays])
 }
 
 fn is_yes(message: &Message) -> bool {
@@ -124,6 +131,16 @@ impl Group {
         }
     }
 
+    /// Leader 1 is asked for these voters. Server `id` takes the entry of that change, and its answer stays under way.
+    fn takes_and_answers_late(&mut self, id: u64, voters: &[u64]) -> Vec<(u64, u64, Message)> {
+        self.step(1, Input::Change(ids(voters)));
+        self.settle_where(|from, to, _| (from, to) == (1, id));
+        let late = self.hold(id, 1);
+        let (has, last) = (self.core(id).last_index(), self.core(1).last_index());
+        assert!(has == last && !late.is_empty(), "{}", self.show());
+        late
+    }
+
     /// The terms that two servers have led.
     fn led_twice(&self) -> Vec<u64> {
         let mut leaders: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
@@ -149,6 +166,15 @@ impl Group {
             assert!(self.comes_back(all), "{}", self.show());
             self.verdict().unwrap();
         }
+    }
+
+    /// The servers whose silence ended a change, in the order of the trace.
+    fn given_up(&self) -> Vec<u64> {
+        let of = |event: &TraceEvent| match event {
+            TraceEvent::RaftChangeGivenUp { silent, .. } => Some(*silent),
+            _ => None,
+        };
+        self.events.iter().filter_map(of).collect()
     }
 
     fn has_a_joint_entry(&self, id: u64) -> bool {
@@ -284,29 +310,37 @@ fn a_late_answer_of_a_lost_store_lets_no_change_past_its_open_fence() {
     group.verdict().unwrap();
 }
 
-/// A new leader has not heard yet that server 2 lost its store. A change waits until it has: a store of which it knows
-/// nothing is not one that needs no fence.
+/// A new leader has not heard yet that server 2 lost its store and answers without one. A change that keeps server 2 waits
+/// until it has: a store of which it knows nothing is not one that needs no fence. Meanwhile server 4 loses its store as well,
+/// and the old voters settle that. With the joint entry in force the fence of server 4 would need server 2.
 #[test]
 fn a_change_waits_for_a_follower_that_a_new_leader_has_not_heard() {
     let counts = Variants::of(&[Variant::UnknownStoreCounts]);
+    let (all, to) = ([1, 2, 3, 4], [1, 2, 4]);
     for (variants, broken) in [(counts, true), (Variants::default(), false)] {
-        let mut group = Group::again(&[1, 2, 3], &[], variants);
-        group.lose(2);
-        assert!(group.wins(3, &[1, 3]), "{}", group.show());
+        let mut group = Group::again(&[1, 2, 3], &[4], variants);
+        group.without_a_store(2);
+        assert!(group.wins(1, &[1, 3]), "{}", group.show());
         // A leader takes a change only once it has committed an entry of its term.
-        group.beat(3, &[1, 3]);
-        assert!(group.has_committed_all(3), "{}", group.show());
-        group.step(3, Input::Change(ids(&[2, 3])));
+        group.beat(1, &[1, 3]);
+        assert!(group.has_committed_all(1), "{}", group.show());
+        group.step(1, Input::Change(ids(&to)));
+        // The answers of server 2 are late, and it is not silent for two election timeouts yet.
+        group.pass(&[1, 3, 4], WINDOW);
         assert_eq!(
-            group.has_a_joint_entry(3),
+            group.has_a_joint_entry(1) || group.has_changed_to(1, &to),
             broken,
             "a joint entry went in before server 2 was heard, or a broken leader waited\n{}",
             group.show()
         );
-        let on = group.goes_on(3, &[1, 2, 3]) || group.comes_back(&[1, 2, 3]);
+        group.lose(4);
+        group.beat(1, &[1, 3, 4]);
+        group.pass(&all, 2 * WINDOW);
+        group.gets_a_store(2);
+        let on = group.goes_on(1, &all) || group.comes_back(&all);
         assert_eq!(on, !broken, "{}", group.show());
         assert!(
-            broken || group.has_changed_to(3, &[2, 3]) || !group.leads(3),
+            broken || group.has_changed_to(1, &to) || !group.leads(1),
             "{}",
             group.show()
         );
@@ -333,4 +367,423 @@ fn a_server_that_is_gone_does_not_hold_up_its_own_removal() {
         );
         group.verdict().unwrap();
     }
+}
+
+/// Server 2 answers without a store, and the change that takes it out goes in all the same (D-317).
+#[test]
+fn a_server_without_a_store_does_not_hold_up_its_own_removal() {
+    let all = [1, 2, 3, 4];
+    let mut group = Group::again(&[1, 2, 3], &[4], Variants::default());
+    group.without_a_store(2);
+    group.pass(&all, 2 * WINDOW);
+    group.step(1, Input::Change(ids(&[1, 3, 4])));
+    group.pass(&all, 20 * WINDOW);
+    assert!(
+        group.has_changed_to(1, &[1, 3, 4]),
+        "the change that takes server 2 out waits for its store\n{}",
+        group.show()
+    );
+    assert!(group.goes_on(1, &all), "{}", group.show());
+    group.verdict().unwrap();
+}
+
+/// Server 2 answers without a store, and a change to fewer voters keeps it (D-317). With the joint entry in force the fence of
+/// its next store needs a majority of the new voters without it, and there is none. So the entry waits for that store.
+#[test]
+fn a_change_waits_for_a_voter_without_a_store_that_it_needs() {
+    for (variants, broken) in [(asks_nobody(), true), (Variants::default(), false)] {
+        let (all, to) = ([1, 2, 3, 4], [1, 2]);
+        let mut group = Group::again(&[1, 2, 3], &[4], variants);
+        group.without_a_store(2);
+        group.pass(&all, 2 * WINDOW);
+        group.step(1, Input::Change(ids(&to)));
+        group.pass(&all, 6 * WINDOW);
+        let early = group.has_a_joint_entry(1) || group.has_changed_to(1, &to);
+        group.gets_a_store(2);
+        let on = group.goes_on(1, &all) || group.comes_back(&all);
+        let words = "a change to fewer voters stopped the group";
+        assert_eq!(on, !broken, "{words}, {variants:?}\n{}", group.show());
+        assert_eq!(early, broken, "{}", group.show());
+        assert!(broken || group.has_changed_to(1, &to), "{}", group.show());
+        assert!(broken || group.verdict().is_ok(), "{:?}", group.verdict());
+    }
+}
+
+/// Server 2 answers without a store, and a move from server 3 to server 4 keeps it (D-317). The others are a majority of the
+/// old voters and of the new ones, so the change waits for nobody, and they commit the fence of server 2's next store. Then
+/// server 4 loses its store as well, and that loss is settled with server 2.
+#[test]
+fn a_change_goes_in_beside_a_voter_without_a_store_that_it_can_do_without() {
+    let (all, to) = ([1, 2, 3, 4], [1, 2, 4]);
+    let mut group = Group::again(&[1, 2, 3], &[4], Variants::default());
+    group.without_a_store(2);
+    group.pass(&all, 2 * WINDOW);
+    group.step(1, Input::Change(ids(&to)));
+    group.pass(&all, 6 * WINDOW);
+    assert!(
+        group.has_changed_to(1, &to),
+        "a move waits for a voter without a store, and the others are a majority of both sets\n{}",
+        group.show()
+    );
+    group.gets_a_store(2);
+    group.pass(&all, 2 * WINDOW);
+    group.lose(4);
+    assert!(group.goes_on(1, &all), "{}", group.show());
+    group.verdict().unwrap();
+}
+
+/// Of five voters server 5 is gone, and server 3 answers without a store and never gets one. The change that replaces server 5
+/// keeps server 3 and goes in (D-317). While it waited every other change was refused, also one that takes server 3 out.
+#[test]
+fn a_server_that_is_gone_is_replaced_beside_one_without_a_store() {
+    let to = [1, 2, 3, 4, 6];
+    let mut group = Group::again(&[1, 2, 3, 4, 5], &[6], Variants::default());
+    group.drop_all_of(5);
+    group.without_a_store(3);
+    group.pass(&to, 3 * WINDOW);
+    group.step(1, Input::Change(ids(&to)));
+    group.pass(&to, 6 * WINDOW);
+    assert!(
+        group.has_changed_to(1, &to),
+        "the change that replaces server 5 waits for server 3, which has no store\n{}",
+        group.show()
+    );
+    assert!(group.goes_on(1, &to), "{}", group.show());
+    group.verdict().unwrap();
+}
+
+/// Server 2 takes the entry that a change to 1 and 2 waits for, and its answer is late (D-317). It loses its store and answers
+/// without one, and then the late answer comes. The leader has heard of the loss by then, so that answer counts for nothing:
+/// with the joint entry in force nobody could commit the fence of server 2's next store. The leader can have heard of the loss
+/// from the install of another store too, and then of a late install of the lost one, which says the number of the late answer.
+#[test]
+fn a_late_answer_of_a_lost_store_brings_no_joint_entry_in() {
+    let all = [1, 2, 3];
+    for (late, installs) in [(false, false), (true, false), (true, true)] {
+        let mut group = Group::again(&all, &[], Variants::default());
+        let (to, incarnation) = (ServerId(2), group.stores[&2].incarnation);
+        let index = group.core(1).commit();
+        let answer = group.takes_and_answers_late(2, &[1, 2]);
+        group.without_a_store(2);
+        if installs {
+            for incarnation in [incarnation + 1, incarnation] {
+                let installed = Input::SnapshotInstalled {
+                    to,
+                    index,
+                    incarnation,
+                };
+                group.step(1, installed);
+            }
+        } else {
+            group.beat(1, &all);
+        }
+        group.arrives(&answer, |_, _, _| late);
+        let early = group.has_a_joint_entry(1);
+        group.gets_a_store(2);
+        assert!(
+            group.goes_on(1, &all) || group.comes_back(&all),
+            "an answer from before a loss that the leader had heard of stopped the group, the answer came: {late}, \
+             behind an install: {installs}\n{}",
+            group.show()
+        );
+        assert!(!early, "{}", group.show());
+        assert!(group.has_changed_to(1, &[1, 2]), "{}", group.show());
+        group.verdict().unwrap();
+    }
+}
+
+/// The same, and server 2 has its next store when the late answer comes. The fence of that store is committed, and its word is
+/// under way (D-317). Leader 1 restarts before the word arrives, and server 2 votes for nobody without it. With a joint entry
+/// to 1 and 2 in its log leader 1 could not be elected again. If it goes on instead, the change goes in once server 2 has the
+/// word and has taken the entry that leader 1 appended after the late answer, though nobody writes.
+#[test]
+fn a_late_answer_of_a_lost_store_does_not_vote_for_the_next_one() {
+    let all = [1, 2, 3];
+    for (late, restarts) in [(false, true), (true, true), (true, false)] {
+        let mut group = Group::again(&all, &[], Variants::default());
+        let answer = group.takes_and_answers_late(2, &[1, 2]);
+        group.lose(2);
+        group.beat(1, &[1, 2]);
+        assert_eq!(group.fences(), 1, "{}", group.show());
+        group.settle(&[1, 3]);
+        assert!(group.has_committed_all(1), "{}", group.show());
+        group.arrives(&answer, |_, _, _| late);
+        let early = group.has_a_joint_entry(1);
+        if !restarts {
+            group.pass(&all, 2 * WINDOW);
+            assert!(
+                group.has_changed_to(1, &[1, 2]),
+                "a change waits for an entry that nobody appends\n{}",
+                group.show()
+            );
+            continue;
+        }
+        group.wire.clear();
+        group.restart(1);
+        assert!(
+            group.comes_back(&all),
+            "an answer of the lost store counted for the next one and stopped the group, the answer came: {late}\n{}",
+            group.show()
+        );
+        assert!(!early, "{}", group.show());
+        group.verdict().unwrap();
+    }
+}
+
+/// Server 2 has been silent for longer than two election timeouts, and a change to fewer voters keeps it (D-317). The joint
+/// entry waits until it is heard again: it could not be committed before, and server 2 may have lost its store.
+#[test]
+fn a_change_waits_for_a_silent_voter_that_it_cannot_do_without() {
+    for (lost, variants, on) in [
+        (true, asks_nobody(), false),
+        (false, asks_nobody(), true),
+        (true, Variants::default(), true),
+        (false, Variants::default(), true),
+    ] {
+        let mut group = Group::again(&[1, 2, 3], &[], variants);
+        group.drop_all_of(2);
+        group.pass(&[1, 3], 3 * WINDOW);
+        group.step(1, Input::Change(ids(&[1, 2])));
+        group.pass(&[1, 3], 3 * WINDOW);
+        let early = group.has_a_joint_entry(1);
+        if lost {
+            group.lose(2);
+        } else {
+            group.restart(2);
+        }
+        let all = [1, 2, 3];
+        let goes = group.goes_on(1, &all) || group.comes_back(&all);
+        assert_eq!(
+            goes,
+            on,
+            "a change that keeps a silent voter stopped the group, or a broken leader did not, its store lost: {lost}, \
+             {variants:?}\n{}",
+            group.show()
+        );
+        let broken = variants != Variants::default();
+        assert_eq!(early, broken, "{}", group.show());
+        assert!(
+            broken || group.has_changed_to(1, &[1, 2]),
+            "{}",
+            group.show()
+        );
+        assert!(!on || group.verdict().is_ok(), "{:?}", group.verdict());
+    }
+}
+
+/// Server 3 loses its store and answers without one, and before leader 1 hears of it, it is asked for the voters 2 and 3
+/// (D-317). The last answer of server 3 was good and is a moment old. The joint entry waits for one that is newer than the
+/// request.
+#[test]
+fn a_change_waits_for_answers_that_are_newer_than_its_request() {
+    let all = [1, 2, 3];
+    let mut group = Group::again(&all, &[], Variants::default());
+    group.without_a_store(3);
+    group.step(1, Input::Change(ids(&[2, 3])));
+    group.pass(&all, 6 * WINDOW);
+    let early = group.has_a_joint_entry(1);
+    group.gets_a_store(3);
+    assert!(
+        group.goes_on(1, &all) || group.comes_back(&all),
+        "a change counted on an answer older than its request and stopped the group\n{}",
+        group.show()
+    );
+    assert!(!early, "{}", group.show());
+    assert!(group.has_changed_to(2, &[2, 3]), "{}", group.show());
+    group.verdict().unwrap();
+}
+
+/// Server 2 has its next store and has taken all of the log, and a change to 1 and 2 waits for its fence (D-317). Server 3
+/// acknowledges the fence, and leader 1 restarts before its word reaches server 2, which votes for nobody without it. So the
+/// joint entry waits until server 2 has the word: the commit alone is not enough.
+#[test]
+fn a_change_waits_until_a_voter_that_it_needs_has_the_word() {
+    let all = [1, 2, 3];
+    let mut group = Group::again(&all, &[], Variants::default());
+    group.lose(2);
+    group.beat(1, &[1, 2]);
+    group.step(1, Input::Change(ids(&[1, 2])));
+    let last = group.core(1).last_index();
+    group.settle(&[1, 2]);
+    assert_eq!(group.core(2).last_index(), last, "{}", group.show());
+    assert!(group.core(1).commit() < last, "{}", group.show());
+    group.settle(&[1, 3]);
+    assert!(group.core(1).commit() >= last, "{}", group.show());
+    let early = group.has_a_joint_entry(1);
+    group.wire.clear();
+    group.restart(1);
+    assert!(
+        group.comes_back(&all),
+        "a change counted on a store that had not been told and stopped the group\n{}",
+        group.show()
+    );
+    assert!(!early, "{}", group.show());
+    group.verdict().unwrap();
+}
+
+/// Server 2 has taken the entry that a change to 2 and 4 waits for, and falls silent while server 4 still catches up (D-317).
+/// Once server 4 has, the joint entry waits for server 2: it may have lost its store since, and here it has.
+#[test]
+fn a_change_waits_for_a_voter_that_fell_silent_after_it_took_the_entry() {
+    let all = [1, 2, 3, 4];
+    let mut group = Group::again(&[1, 2, 3], &[4], Variants::default());
+    group.step(1, Input::Change(ids(&[2, 4])));
+    group.settle(&[1, 2, 3]);
+    assert!(group.has_committed_all(1), "{}", group.show());
+    group.drop_all_of(2);
+    group.pass(&[1, 3], 3 * WINDOW);
+    group.lose(2);
+    group.pass(&[1, 3, 4], WINDOW);
+    let early = group.has_a_joint_entry(1);
+    assert!(
+        group.goes_on(1, &all) || group.comes_back(&all),
+        "a change counted on a voter that had fallen silent and stopped the group\n{}",
+        group.show()
+    );
+    assert!(!early, "{}", group.show());
+    assert!(group.has_changed_to(4, &[2, 4]), "{}", group.show());
+    group.verdict().unwrap();
+}
+
+/// The servers 4 and 5 that a change brings in have taken its entry, and of the voters in force only leader 1 has (D-317).
+/// The joint entry cannot be committed yet, and waits for one of them.
+#[test]
+fn a_change_waits_for_a_majority_of_the_voters_in_force() {
+    let mut group = Group::again(&[1, 2, 3], &[4, 5], Variants::default());
+    group.step(1, Input::Change(ids(&[1, 4, 5])));
+    group.settle(&[1, 4, 5]);
+    for id in [4, 5] {
+        let (has, last) = (group.core(id).last_index(), group.core(1).last_index());
+        assert_eq!(has, last, "{}", group.show());
+    }
+    assert!(
+        !group.has_a_joint_entry(1),
+        "a change went in before a majority of the voters in force had taken its entry\n{}",
+        group.show()
+    );
+    group.settle(&[1, 2, 3, 4, 5]);
+    assert!(group.has_changed_to(1, &[1, 4, 5]), "{}", group.show());
+    group.verdict().unwrap();
+}
+
+/// A change that adds nobody waits for a majority to take its entry (D-317), and for nothing else: their answers bring the
+/// joint entry in, and no heartbeat has to come first.
+#[test]
+fn the_answers_that_a_change_waits_for_bring_it_in() {
+    let mut group = Group::again(&[1, 2, 3], &[], Variants::default());
+    group.step(1, Input::Change(ids(&[1, 2])));
+    assert!(!group.has_a_joint_entry(1), "{}", group.show());
+    group.settle(&[1, 2, 3]);
+    assert!(
+        group.has_changed_to(1, &[1, 2]),
+        "the answers that a change waited for did not bring it in\n{}",
+        group.show()
+    );
+    group.verdict().unwrap();
+}
+
+/// Servers 4 and 5 of five are gone. The change that replaces server 4 keeps server 5, and goes in: the others are a majority
+/// of the old voters and of the new ones (D-317). Else each of the two would hold up the replacement of the other.
+#[test]
+fn of_two_servers_that_are_gone_each_can_be_replaced() {
+    let mut group = Group::again(&[1, 2, 3, 4, 5], &[6], Variants::default());
+    for gone in [4, 5] {
+        group.drop_all_of(gone);
+    }
+    let up = [1, 2, 3, 6];
+    group.pass(&up, 3 * WINDOW);
+    group.step(1, Input::Change(ids(&[1, 2, 3, 5, 6])));
+    group.pass(&up, 6 * WINDOW);
+    assert!(
+        group.has_changed_to(1, &[1, 2, 3, 5, 6]),
+        "the change that replaces server 4 waits for server 5\n{}",
+        group.show()
+    );
+    group.verdict().unwrap();
+}
+
+/// A change to fewer voters keeps server 2, which is gone. While it waits every other change is refused, also the one that
+/// replaces server 2. After ten maximum election timeouts it is given up (D-317), and that one goes in. Or server 2 is back
+/// by then, and the leader counts it as before.
+#[test]
+fn a_change_that_needs_a_silent_voter_is_given_up() {
+    for back in [false, true] {
+        let mut group = Group::again(&[1, 2, 3], &[4], Variants::default());
+        group.drop_all_of(2);
+        let up = [1, 3, 4];
+        group.pass(&up, 3 * WINDOW);
+        group.step(1, Input::Change(ids(&[1, 2])));
+        group.pass(&up, 19 * WINDOW);
+        group.step(1, Input::Change(ids(&[1, 3, 4])));
+        assert_eq!(group.given_up(), [], "too early\n{}", group.show());
+        group.pass(&up, 2 * WINDOW);
+        assert_eq!(
+            group.given_up(),
+            [2],
+            "the change waits for a server that is gone\n{}",
+            group.show()
+        );
+        assert!(!group.core(1).changing(), "{}", group.show());
+        if back {
+            group.restart(2);
+            assert!(group.goes_on(1, &[1, 2, 3, 4]), "{}", group.show());
+        } else {
+            group.step(1, Input::Change(ids(&[1, 3, 4])));
+            group.pass(&up, 6 * WINDOW);
+            assert!(group.has_changed_to(1, &[1, 3, 4]), "{}", group.show());
+        }
+        group.verdict().unwrap();
+    }
+}
+
+/// Server 5 is gone and stays a voter, server 3 stays too and answers without a store, and the change puts server 6 in server
+/// 4's place. It waits for server 6, which has no store either, for longer than ten maximum election timeouts, and is not
+/// given up for server 5 or server 3: the others are a majority of the new voters (D-317). Once server 6 has a store the
+/// change goes in, and server 3 has none still.
+#[test]
+fn a_change_that_can_do_without_a_silent_voter_is_not_given_up() {
+    let to = [1, 2, 3, 5, 6];
+    let mut group = Group::again(&[1, 2, 3, 4, 5], &[6], Variants::default());
+    group.drop_all_of(5);
+    group.without_a_store(3);
+    group.without_a_store(6);
+    let up = [1, 2, 3, 4, 6];
+    group.pass(&up, 3 * WINDOW);
+    group.step(1, Input::Change(ids(&to)));
+    group.pass(&up, 30 * WINDOW);
+    assert_eq!(
+        group.given_up(),
+        [],
+        "the change can do without the servers 3 and 5\n{}",
+        group.show()
+    );
+    assert!(!group.has_a_joint_entry(1), "{}", group.show());
+    group.gets_a_store(6);
+    group.pass(&up, 6 * WINDOW);
+    assert!(group.has_changed_to(1, &to), "{}", group.show());
+    group.verdict().unwrap();
+}
+
+/// A change to fewer voters needs server 2, which answers without a store and never gets one (D-317). Ten maximum election
+/// timeouts after the request it is given up, and not a tick before. Then the change that takes server 2 out goes in.
+#[test]
+fn a_change_that_needs_a_server_without_a_store_is_given_up() {
+    let all = [1, 2, 3, 4];
+    let mut group = Group::again(&[1, 2, 3], &[4], Variants::default());
+    group.without_a_store(2);
+    group.pass(&all, 3 * WINDOW);
+    group.step(1, Input::Change(ids(&[1, 2])));
+    group.pass(&all, 20 * WINDOW - 1);
+    assert_eq!(group.given_up(), [], "too early\n{}", group.show());
+    group.pass(&all, 1);
+    assert_eq!(
+        group.given_up(),
+        [2],
+        "the change waits for a server that has no store\n{}",
+        group.show()
+    );
+    group.step(1, Input::Change(ids(&[1, 3, 4])));
+    group.pass(&all, 6 * WINDOW);
+    assert!(group.has_changed_to(1, &[1, 3, 4]), "{}", group.show());
+    group.verdict().unwrap();
 }
