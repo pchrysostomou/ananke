@@ -54845,7 +54845,7 @@ of a group's three stores have been rebuilt, nobody can win an election. When ma
 - *A change of the voters waits* for each open fence of a follower, also for that of a store it has lost since, and for
   a follower that does not count. The second holds for two minimum election timeouts of its silence, also where a new
   leader has not heard it yet. So a dead server does not hold up its own removal. *Open:* one that answers without a
-  store does, until it is stopped (run 52993933422). No write is at risk by it.
+  store does, until it has one or is stopped (run 52993933422). No write is at risk by it.
 - *The word is a frame of its own* (kind 15). Where the rule holds, the older one (14, D-312) is not taken, and a store
   that was told by that one is told anew: an older leader says it at the commit of the fence alone.
 - *The switch.* The rule holds only where a host sets `RaftConfig::rebuilt_stores_vote` beside `names_stores`.
@@ -54857,8 +54857,7 @@ on the disk and in a copy, the refusal of an empty store and what a start traces
 
 **What it amends.** D-035: "never" ends with the word. D-212: a fence for each store, and the word waits until the store
 holds it. D-231: its second rule asks for every open fence, and for a follower that does not count. D-109: a placeholder
-has the number 0, so its fence comes with its store. D-130: a right half still takes its parent's mark, and its word
-comes later.
+has the number 0, so its fence comes with its store. D-130: a right half still takes its parent's mark.
 
 **Turned down.** *The rule that #457 proposed first,* a fence for each server and the word at its commit. It elects two
 leaders in one term with a server that was taken out, with one store lost twice, and with two lost stores of five. Under
@@ -54874,7 +54873,8 @@ check asked for both sets. Now it forgets the configuration with the store (run 
   word with its own committed fence behind it (run 52986010958). 42,202 leaders needed the votes of such stores, and 311
   late answers of a lost store came after the next one's. The group went on after each (run 52984150512).
 - *They leave out* snapshots, compaction, splits and placeholders: an install on a told store has directed tests alone.
-  They lose a store only while at most a minority is silent. Without that limit 500,000 held too (run 52993933422).
+  They lose a store only while at most a minority is silent. Without that limit 500,000 were as safe, and the 105,596
+  groups that ended without a majority of votes stood still (run 52993933422).
 - *Broken ways.* Of these 500,000 schedules 48,146 catch the word before the commit, 25,461 one fence for a server and
   1,047 the word before the store holds its fence (run 52984150512). None catches a store that forgets its promise at a
   start: beside no lease that held was there a later leader. The directed test shows the stale read (run 52987488509).
