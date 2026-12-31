@@ -126,6 +126,9 @@ pub enum Message {
     SettledAppend {
         /// The store whose loss is settled: the number that the leader has heard from this follower.
         store: Incarnation,
+        /// Whether the leader says too that this store holds the fence itself (D-315), so that it may vote. A leader
+        /// that goes by the rule before looks only whether the fence is committed.
+        holds: bool,
         /// As in an AppendEntries, like the five after it.
         term: Term,
         /// See above.
@@ -433,7 +436,7 @@ impl Message {
     /// This append with the word that a loss is settled, for the store `store` alone. Any other message is what
     /// it was.
     // D-312
-    pub(crate) fn for_store(self, store: Incarnation) -> Self {
+    pub(crate) fn for_store(self, store: Incarnation, holds: bool) -> Self {
         match self {
             Message::AppendEntries {
                 term,
@@ -445,6 +448,7 @@ impl Message {
                 settled: true,
             } => Message::SettledAppend {
                 store,
+                holds,
                 term,
                 prev_index,
                 prev_term,
@@ -517,9 +521,11 @@ impl Message {
             Message::AppendEntries { settled: true, .. } if config.names_stores => {
                 Some(self.with_the_word(false))
             }
-            Message::SettledAppend { store, .. } => {
+            Message::SettledAppend { store, holds, .. } => {
                 let mine = has(Variant::WordForAnotherStoreTaken) || *store == Incarnation(mine());
-                Some(self.with_the_word(mine))
+                // D-315: where the word gives the vote back, one that says less is not taken.
+                let enough = *holds || !config.votes_again();
+                Some(self.with_the_word(mine && enough))
             }
             _ => Some(self),
         }
@@ -534,7 +540,9 @@ impl Message {
             // D-312: the bodies of the kinds 3, 4 and 10, and the number of a store behind them.
             Message::RequestVote { asker: Some(_), .. } => 12,
             Message::RequestVoteResponse { asker: Some(_), .. } => 13,
-            Message::SettledAppend { .. } => 14,
+            Message::SettledAppend { holds: false, .. } => 14,
+            // D-315: the same body, from a leader that knows that this store holds its fence.
+            Message::SettledAppend { holds: true, .. } => 15,
             Message::AppendEntries { settled: false, .. } => 5,
             // D-212: the same body as kind 5, from a leader that has settled the receiver's
             // loss.
@@ -949,14 +957,15 @@ impl Frame {
                     }
                 }
             }
-            5 | 10 | 14 => {
+            5 | 10 | 14 | 15 => {
                 let prev_index = u64_field(&mut bytes)?;
                 let prev_term = u64_field(&mut bytes)?;
                 let commit = u64_field(&mut bytes)?;
                 let sent = u64_field(&mut bytes)?;
                 let entries = get_entries(&mut bytes)?;
-                if tag == 14 {
+                if tag >= 14 {
                     Message::SettledAppend {
+                        holds: tag == 15,
                         store: Incarnation(u64_field(&mut bytes)?),
                         term,
                         prev_index,
@@ -1224,8 +1233,11 @@ pub fn studio(payload: &[u8]) -> Json {
                     fields.push(("settled", Json::Bool(true)));
                 }
                 // D-312
-                Message::SettledAppend { store, .. } => {
+                Message::SettledAppend { store, holds, .. } => {
                     fields.push(("settled", Json::Bool(true)));
+                    if *holds {
+                        fields.push(("holds", Json::Bool(true)));
+                    }
                     fields.push(("store", int(store.0)));
                 }
                 _ => {}

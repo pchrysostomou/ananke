@@ -43,7 +43,8 @@ leader within the timeout", is what a leader uses to step down when it loses con
 a majority (check quorum), so a leader on the wrong side of a partition stops serving. A
 server on a store a re-seed rebuilt grants no pre-vote and no vote for the rest of its
 life on that store, since the state it lost may have held a vote in a term it cannot know
-(D-035, §3).
+(D-035, §3). Under `rebuilt_stores_vote` it is silent only until its leader has told it that it
+holds its own committed fence (D-315, below).
 
 **Persistence discipline (paper Figure 2, thesis §3.8).** Current term, the vote and
 the log are durable before any message that depends on them is sent. In ananke that is
@@ -123,7 +124,41 @@ later leader needs a fence for that store. The follower stays quarantined: the w
 that the lost vote is harmless and not what it was. The word belongs to the store. A
 restart keeps it and so does an install into that store, and the next store that a re-seed
 builds starts without it. A leader remembers no fence beyond its term, and none for a server
-that a change of the voters brings back. Until the fence is committed, and while no majority
+that a change of the voters brings back.
+
+*A rebuilt store votes again* where a host sets `rebuilt_stores_vote` beside `names_stores`
+(D-315); without both nothing of this paragraph holds. The leader then says the word only once
+the fence is committed **and** that store holds it (`matched`), in an append of its own kind
+that says so. The store that takes it traces `RaftVotesAgain` and is a store like any other from
+then on: it votes, stands, confirms and promises, and it keeps that over a start and over an
+install. At a start it owes the longest promise, as each voter does (D-215). Both halves are
+needed. A candidate that the lost store voted for lacks the fence, so a majority that holds the
+fence refuses it; and one that lacks what was committed before the loss is refused by the store
+itself only when that store holds the fence. Such a store may have voted before it is lost too,
+so each store of a follower has a fence of its own, by its number. A follower that answers with
+the number 0 has no store yet and gets no fence. A follower counts for commit and for check
+quorum if its last answer in this term had no mark or if the fence of the store that it answers
+from is committed; one of which the leader knows neither does not count. A change of the voters
+waits for every open fence, whichever store of the follower it is for, and for a follower that
+does not count, unless that one has been silent for twice the minimum election timeout or answers
+without a store: a server that is gone, or has no store, does not hold up the change that takes
+it out. What such a change waits for is below (D-317). So a leader whose follower has just
+lost a store that voted loses its office if no other majority answers it.
+
+*The word keeps an index* (D-316): the one at which the store's own log ended as the word came. It is
+stored in the batch of the word, and it does not lie before the fence, since the store holds that by
+then. A start and an install into the store hand both back, and a later word never lowers the index. A
+word with no index on the disk is none: the store gives its mark again and is told anew. A start and an
+install also say the word once more in the trace (`RaftVotesAgain` with `restored`), because a crash can
+keep the first one out of the trace when it is on the disk already.
+
+*The right half of a split* on such a store takes the store's mark (SHARD.md §5, D-130) unless the split's
+entry lies behind that index. An entry behind it lies behind the fence too, so it was made after the loss,
+and no store of this server had a vote in the right half before. A word alone does not say so: a split can
+be in the log before the word comes and apply after it. A right half with a mark gets a fence and a word of
+its own, in its own log.
+
+The rest of this section holds under both rules. Until the fence is committed, and while no majority
 can form without the follower, its leader commits nothing. So a group of three whose third
 server is away waits for that server: the lost vote and that server's could together have
 elected somebody (D-212).
@@ -241,8 +276,8 @@ pre-vote, a candidate that reached a real election already has a majority that h
 heard. A vote request marked as a leadership transfer (thesis §3.10) is the one
 exception, since the leader asked for it: `TimeoutNow` makes the target campaign at
 once without a pre-vote, and the sweep uses it to hand leadership to the server with
-the slowest clock, the only way such a server ever leads. A server on a re-seeded store
-makes no promise (D-035): its responses echo zero, and the leader counts such a
+the slowest clock, the only way such a server ever leads. A server on a re-seeded store that
+does not vote again (D-315) makes no promise (D-035): its responses echo zero, and the leader counts such a
 response for nothing in the lease or a read-index round, since that server grants votes
 to nobody and a vote majority need not cross it. A leader whose followers' latest answers
 leave it no majority refuses the reads no lease covers (above, D-129).
@@ -273,8 +308,8 @@ timeout, by its own ticks from its start, it ignores vote requests and refuses p
 as if it had just heard its leader. The marked request of a hand-over passes, as it passes
 any promise. A core that takes the place of another one in a running process, as after an
 install, is a start too. Three kinds of server have promised nothing and do not wait: one
-in term 0, which no leader has reached; one on a re-seeded store; and the right half that
-a split has just made, which has never run.
+in term 0, which no leader has reached; one on a re-seeded store that does not vote again;
+and the right half that a split has just made, which has never run.
 
 No answer lifts a promise. A follower within its promise ignores a response in a later
 term. It answers what the server sent in an earlier term, as a candidate or a leader, and
@@ -364,9 +399,10 @@ streamed to it has got further than before. So a server that is slow but answers
 two cases only. Its answers to appends are lost while a stream that started over covers the
 same ground for ten timeouts. Or it takes longer than that to switch to a snapshot that it has
 whole. One that answers and never catches up keeps its change. Silence of a voter in force ends
-no change. With the change go the learners and what the leader knew of them, a stream to one of them
-ends, and a late answer counts for nobody. The configuration in force is what it was, and the
-change's no-op stays in the log. The operator asks again if it wants the change still.
+a change in one case alone (D-317, below). With the change go the learners and what the leader
+knew of them, a stream to one of them ends, and a late answer counts for nobody. The
+configuration in force is what it was, and the change's no-op stays in the log. The operator asks
+again if it wants the change still.
 
 *A server that its configuration leaves out (D-213).* It stands for election all the
 same, until it knows that the group can do without it (thesis §4.2.2). After a change
@@ -417,6 +453,29 @@ starts the catch-up over, but it ends no round. An answer with store number 0 sa
 server has no store. A store that the leader hears for the first time after a 0 takes nothing
 back, and one that it has heard before does. One order is left open (D-231, "Which form of
 rule 3").
+
+*Whose answers a change waits for (D-317).* Where stores that were rebuilt after a loss vote
+again (D-315), the joint entry waits for one thing more. A majority of the voters in force and
+one of the new voters must have taken an entry that the leader appended as it took the change,
+give no mark in their last answer, and have been heard within twice the minimum election timeout.
+The leader counts itself where it is a voter. So a change that adds nobody gets such a no-op too.
+A voter that answers from another store than before, or without one, has to have taken an entry
+that the leader appended after that answer: the fence of its next store, or else one more no-op.
+An answer of the lost store can come after the leader has heard of the loss, and it can cover all
+that the leader had appended until then. For a server that the change adds D-231 has the same.
+An older answer can be older than the loss of the store that gave it, of which the leader has not
+heard. A store behind its committed fence counts for its leader and does not vote before it has
+the word: if the leader restarts between the two, the new voters may have no majority that votes.
+
+A follower that answers without a store holds no change up, whether it goes or stays, and nor does
+a silent one: else each of two servers that are gone would hold up the replacement of the other. The
+majorities above are without it, so they commit the fence of its next store too, in both sets.
+Where the others are no majority of the new voters, the change waits for that voter, and the wait
+has an end: ten maximum election timeouts after the last answer that it gave without the mark, or
+after the acceptance, the leader gives the change up, as for a server that it adds (D-245). Then the
+change that takes that voter out can go in. A voter whose next store takes longer than that to be
+fed ends the change as well, although it answers all the while, which a new server that is being
+fed does not. Nothing is lost by it, and the operator asks again.
 
 **Snapshots (thesis §5, SPEC §3).** A snapshot is an `Engine::checkpoint` of the state
 machine's store at an applied index, with the index, term and configuration at that
@@ -738,6 +797,7 @@ nodes in the scenario that drives it, and a core's events carry the range its
 | `RaftReseeded` | a server starts on a store a re-seed rebuilt (D-035) | — |
 | `RaftFenced` | a leader puts a fence behind a follower's loss: it appends a no-op at `index` in the same step and counts the follower in no majority before that is committed (§1, D-212). Once for a follower in a leader's term, and once more for a server that a change of the voters brings back | `term`, `follower`, `index` |
 | `RaftReseedSettled` | a rebuilt store took its leader's word that its loss is settled, and the word is durable (§1, D-212). At most once for a store | `term`: that leader's |
+| `RaftVotesAgain` | that word said too that the store holds its own committed fence, so it votes from now on (§1, D-315). A start whose store keeps the word, and an install into one, say it again (D-316) | `term`: that leader's, or the store's own where `restored`, `last_index` |
 | `RaftAdopted` | a server adopted a completed install at its start (D-041) | — |
 | `RaftProgressReset` | a leader forgot a follower's progress on a new store incarnation (D-042) | `follower`, `incarnation` |
 | `RaftSnapshotStreams` | a leader opened a snapshot stream (D-043) | `to`, `streams` |
@@ -1021,7 +1081,7 @@ this section describes and which the entry decides (Stage A item 6, Q5 and Q40).
 |---|---|
 | `0 / g / 0 / hard` | current term, vote |
 | `0 / g / 0 / applied` | the applied index |
-| `0 / g / 0 / reseeded` | present on a store whose history a re-seed rebuilt, carried by every later install on it: the quarantine (§3, D-035). `1`, or `2` once a leader has told the store that its loss is settled (§1, D-212); only the presence says quarantined |
+| `0 / g / 0 / reseeded` | present on a store whose history a re-seed rebuilt, carried by every later install on it: the quarantine (§3, D-035). `1`, or `2` once a leader has told the store that its loss is settled (§1, D-212), or `3` and an index in 8 bytes once one has told it that it holds its fence too and votes again (D-315, D-316): where stores vote again, a `2` and a `3` without an index read as not told; only the presence says quarantined |
 | `0 / g / 0 / incarnation` | the store incarnation (§1, D-042) |
 | `0 / g / 1 / <index: u64 BE>` | the entry: term, payload |
 | `0 / g / 2 / config` | the latest configuration entry's index and content |
@@ -1158,7 +1218,8 @@ term is not below the stream's: SHARD.md §5, D-211); its answer that
 the snapshot is installed carries that incarnation, and the server starts again on the
 adopted store: the adoption, the marker, the open and a new incarnation. A crash before
 the staged `CURRENT` is written leaves the lost mark, and the next start refuses again.
-On the rebuilt store the server is quarantined for good (D-035): it replicates and
+On the rebuilt store the server is quarantined for good (D-035), or until it votes again where
+the group's stores do (§1, D-315). As long as it is, it replicates and
 applies, and counts for commit majorities behind its fence, but grants no vote and no
 pre-vote, never campaigns and makes no lease promise, across any number of restarts and
 any later install on that history, since the state it lost may have included a vote. So it
@@ -1198,7 +1259,8 @@ kind 5, so no frame of a group without a re-seed changes (D-212). Under `names_s
 program that runs real nodes sets, a `RequestVote` ends with the number of the store that asks
 (kind 12), the server stamps it like an answer's, and the `RequestVoteResponse` gives it back,
 a placeholder's too (kind 13): the asker counts no answer with another number and none without
-one. The append with the word ends with the number of the store that it is for (kind 14). Each
+one. The append with the word ends with the number of the store that it is for (kind 14, or 15
+where the word says too that this store holds its fence and votes again, D-315). Each
 is the frame of before and 8 bytes; a pre-vote names no store (D-312). The wire form is one frame:
 `kind: u8 | from: u64 | term: u64 | fields` (D-053). A fixed-width field is written
 bare, and a variable-length one, a file name or a chunk's data, after its `u32` length;

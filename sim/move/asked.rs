@@ -348,7 +348,7 @@ fn viewed(
     let answers = last
         .iter()
         .map(|(node, told)| (ServerId(*node), told.says.clone()));
-    let view = View::of(&nodes.collect(), meta, &answers.collect());
+    let view = View::of(&nodes.collect(), meta, &answers.collect(), false);
     for (node, told) in last {
         let is = view.nodes.get(&ServerId(*node));
         let reseeded = words.reseeded(*node, told.told).0;

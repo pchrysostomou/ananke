@@ -186,6 +186,7 @@ async fn replica(
         config: None,
         compact_to: None,
         settled: false,
+        votes_again: None,
     };
     store.persist(&log).await.expect("a persist");
     server_over(env, id, &held, store, local).await

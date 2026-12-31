@@ -18,6 +18,7 @@
 // D-246
 // D-269: the two ends of a change, and the generation.
 
+use std::collections::BTreeSet;
 use std::io;
 
 use ananke_env::{MAX_FRAME_LEN, RangeState};
@@ -79,7 +80,8 @@ pub struct ReplicaSummary {
     /// Whether it leads its range. It says so of itself, by its own role, and not of the leader
     /// that it last heard of.
     pub leads: bool,
-    /// Whether it is quarantined: a re-seed built its store, and it never votes (D-035).
+    /// Whether it is quarantined: a re-seed built its store, and it never votes (D-035), or not before its leader has
+    /// told it that it votes again (D-316).
     pub quarantined: bool,
     /// Whether a change of voters is under way as this replica knows it: until it has applied the
     /// change's last configuration. [`Raft::changing`](ananke_raft::Raft::changing) ends with the
@@ -123,8 +125,11 @@ impl ReplicaSummary {
 /// and is not named. A learner is one: that it does not vote is for meta to say.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NodeSummary {
-    /// Whether a re-seed built the node's engine, in this run or before it
-    /// ([`NodeView::reseeded`](crate::rebalance::NodeView::reseeded)).
+    /// Whether a re-seed built the node's engine, in this run or before it. It says so for as long as it has that
+    /// engine. Which replicas it had before, it does not know, so it cannot say when it has all of them back: it names
+    /// those that are there, and of each whether it waits for its word ([`ReplicaSummary::quarantined`]). Whoever knows
+    /// meta's voters sees the rest ([`NodeView::reseeded`](crate::rebalance::NodeView::reseeded)).
+    // D-316: the flag alone does not say that a node is well again.
     pub reseeded: bool,
     /// Its replicas, by ascending range id.
     pub replicas: Vec<ReplicaSummary>,
@@ -200,7 +205,7 @@ impl NodeSummary {
                 term: core.term(),
                 generation: if unsaid { 0 } else { generation },
                 leads: core.role() == Role::Leader,
-                quarantined: core.quarantined(),
+                quarantined: core.quarantined() && !core.votes_again(),
                 changing: core.changing() || !by_commit && core.membership_index() > core.applied(),
                 swaps: swapped(core, &voters),
                 handing_over: core.handing_over(),
@@ -211,6 +216,15 @@ impl NodeSummary {
             reseeded,
             replicas: replicas.collect(),
         }
+    }
+
+    /// Whether the node, which votes on `votes_on` by meta's word, has all of these replicas and none that waits for its
+    /// word. A range that it does not name has not come back to it since the loss.
+    // D-316: a rebuilt node is not emptied where its stores vote again.
+    pub(crate) fn has_all_back(&self, votes_on: impl IntoIterator<Item = RangeId>) -> bool {
+        let named: BTreeSet<RangeId> = self.replicas.iter().map(|it| it.range).collect();
+        let waits = self.replicas.iter().any(|it| it.quarantined);
+        !waits && votes_on.into_iter().all(|range| named.contains(&range))
     }
 
     /// The bytes. `None` for more than a frame holds, which is [`MOST_REPLICAS`] replicas with no
@@ -713,6 +727,56 @@ mod tests {
             let said_by = said(&core(RangeId(2), &voters, quarantined), live_at_7(&voters));
             assert_eq!(said_by.expect("held").quarantined, quarantined);
         }
+    }
+
+    /// Where a store that was built after a loss votes again, each replica says whether it waits for its word, and the
+    /// node goes on saying that its engine was rebuilt. It is well once it names each range that it votes on and none
+    /// of its replicas waits: here it votes on ranges 2 and 3, and then on range 4 too, which has not come back.
+    // D-316
+    #[test]
+    fn a_rebuilt_node_says_so_and_of_each_replica_whether_it_is_told() {
+        let voters = [ME, OTHER, ServerId(3)];
+        let says = |told: [bool; 2]| {
+            let mut cores = Cores::new(NodeVariants::correct());
+            for (told, range) in told.into_iter().zip([2, 3]) {
+                let config = RaftConfig {
+                    range,
+                    names_stores: true,
+                    rebuilt_stores_vote: true,
+                    ..RaftConfig::default()
+                };
+                let mut core = Raft::restore_compacted(
+                    ME,
+                    Configuration::of(&voters),
+                    config,
+                    7,
+                    1,
+                    None,
+                    0,
+                    0,
+                    None,
+                    Vec::new(),
+                    true,
+                );
+                if told {
+                    core.vote_again(5);
+                }
+                cores.insert(RangeId(range), core);
+            }
+            let live = |_| live_at_7(&voters);
+            let summary = NodeSummary::read(&cores, true, RangeVariants::correct(), live);
+            let each: Vec<bool> = summary.replicas.iter().map(|it| it.quarantined).collect();
+            let back = [&[2, 3][..], &[2, 3, 4]]
+                .map(|votes_on| summary.has_all_back(votes_on.iter().copied().map(RangeId)));
+            (each, summary.reseeded, back)
+        };
+        let no = [false, false];
+        assert_eq!(says([false, false]), (vec![true, true], true, no));
+        assert_eq!(says([true, false]), (vec![false, true], true, no));
+        assert_eq!(
+            says([true, true]),
+            (vec![false, false], true, [true, false])
+        );
     }
 
     /// A replica whose state is deleted is named no more, though its core is still there. One

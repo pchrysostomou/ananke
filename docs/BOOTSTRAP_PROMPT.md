@@ -104,7 +104,7 @@ _Update this section at the end of every session._
 `ananke-env`, `ananke-storage`, `ananke-raft` and `ananke-shard` are on crates.io. RELEASES.md
 has the notes, with what is known to be open, and the tests of `ananke-storage` have the store
 that this release wrote. With the tag, the crates and the devlog Phase 3 is done as D-011
-wants it.
+wants it. `ananke-storage` 0.2.0 was withdrawn from crates.io on the same day, for #468.
 
 **2026-12-31, the nodes of the program find each other, and the newer list wins (D-311 to
 D-314).** A node keeps where it heard the others last and asks for them at each start, so one

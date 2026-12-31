@@ -12,6 +12,8 @@
 //! seeds of its own ([`Aim`]), where the run waits for what the trace says and not for a drawn time.
 // D-313
 
+pub mod again;
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -259,9 +261,61 @@ struct Stage {
     /// By node: where its log of the users' range ended at the most, and through where it is cut.
     ends: BTreeMap<u64, u64>,
     cuts: BTreeMap<u64, u64>,
+    level: Level,
+    reached: BTreeMap<&'static str, u64>,
+}
+
+/// How far the trace says that each range is committed, and that each replica has applied it.
+#[derive(Default)]
+struct Level {
     committed: BTreeMap<u64, u64>,
     applied: BTreeMap<(u64, u64), u64>,
-    reached: BTreeMap<&'static str, u64>,
+}
+
+impl Level {
+    fn read(&mut self, event: &TraceEvent) {
+        match event {
+            TraceEvent::RaftCommit { range, index, .. } => {
+                let most = self.committed.entry(*range).or_default();
+                *most = (*most).max(*index);
+            }
+            TraceEvent::RaftApply {
+                server,
+                range,
+                index,
+                ..
+            }
+            | TraceEvent::RaftSnapshot {
+                server,
+                range,
+                last_index: index,
+                taken: false,
+                ..
+            } => {
+                let most = self.applied.entry((*server, *range)).or_default();
+                *most = (*most).max(*index);
+            }
+            // The record of an apply comes after its write, and a crash between the two leaves a replica
+            // that has applied it and no record of that. So what a start finds on the disk counts, whether
+            // it is more or less.
+            TraceEvent::RaftRecovered {
+                server,
+                range,
+                applied,
+                ..
+            } => {
+                self.applied.insert((*server, *range), *applied);
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether each replica has applied all that is committed.
+    fn is_even(&self) -> bool {
+        let has = |id, range, index| self.applied.get(&(id, range)) == Some(index);
+        let mut ranges = self.committed.iter();
+        ranges.all(|(range, index)| (1..=NODES).all(|id| has(id, *range, index)))
+    }
 }
 
 impl Stage {
@@ -325,6 +379,7 @@ impl Stage {
 
     /// Reads what one record says of a log.
     fn log(&mut self, event: &TraceEvent) {
+        self.level.read(event);
         match event {
             TraceEvent::RaftAppend {
                 server,
@@ -341,26 +396,6 @@ impl Stage {
                 through,
             } if *range == FIRST_USER_RANGE => {
                 self.cuts.insert(*server, *through);
-            }
-            TraceEvent::RaftCommit { range, index, .. } => {
-                let most = self.committed.entry(*range).or_default();
-                *most = (*most).max(*index);
-            }
-            TraceEvent::RaftApply {
-                server,
-                range,
-                index,
-                ..
-            }
-            | TraceEvent::RaftSnapshot {
-                server,
-                range,
-                last_index: index,
-                taken: false,
-                ..
-            } => {
-                let most = self.applied.entry((*server, *range)).or_default();
-                *most = (*most).max(*index);
             }
             _ => {}
         }
@@ -639,8 +674,7 @@ pub fn run(seed: u64, setup: Setup) -> Report {
         awaited: None,
         ends: BTreeMap::new(),
         cuts: BTreeMap::new(),
-        committed: BTreeMap::new(),
-        applied: BTreeMap::new(),
+        level: Level::default(),
         reached: BTreeMap::new(),
         rng,
         sim,
@@ -664,10 +698,7 @@ pub fn run(seed: u64, setup: Setup) -> Report {
     });
     tally(&shared).stop = true;
     let level = stage.until(LEVELS, |stage| {
-        let has = |id, range, index| stage.applied.get(&(id, range)) == Some(index);
-        let mut ranges = stage.committed.iter();
-        tally(&shared).ended == CLIENTS
-            && ranges.all(|(range, index)| (1..=NODES).all(|id| has(id, *range, index)))
+        tally(&shared).ended == CLIENTS && stage.level.is_even()
     });
     let (run, records) = (stage.sim.run_header(), stage.sim.trace());
     let tick = Duration::from_nanos(stage.configs[0].raft.tick_nanos);
@@ -1100,6 +1131,8 @@ impl Report {
 
 #[cfg(test)]
 mod tests {
+    use ananke_env::RecoveredAs;
+
     use super::*;
 
     fn append(index: u64) -> TraceEvent {
@@ -1197,5 +1230,62 @@ mod tests {
             let late = trace(stops, seventh, cut + 10).late;
             assert_eq!(late, [(1, FIRST_USER_RANGE)], "too late after {stops:?}");
         }
+    }
+
+    /// Three nodes have applied seven of the eight entries of one range, and then nodes 1 and 3 the eighth.
+    /// Whether they are level after `last`, which is of node 2.
+    fn level_after(last: &[TraceEvent]) -> bool {
+        let range = FIRST_USER_RANGE;
+        let mut level = Level::default();
+        let first = (1..=NODES).map(|server| applied(server, range, 7));
+        let eighth = [commit(8), applied(1, range, 8), applied(3, range, 8)];
+        for event in first.chain(eighth).chain(last.iter().cloned()) {
+            level.read(&event);
+        }
+        level.is_even()
+    }
+
+    fn applied(server: u64, range: u64, index: u64) -> TraceEvent {
+        TraceEvent::RaftApply {
+            server,
+            range,
+            index,
+            entry_term: 1,
+            hash: 0,
+            key: None,
+            effect: ApplyEffect::Applied,
+        }
+    }
+
+    /// The start of node 2 that finds `applied` on its disk.
+    fn starts_with(applied: u64) -> TraceEvent {
+        TraceEvent::RaftRecovered {
+            server: 2,
+            range: FIRST_USER_RANGE,
+            term: 1,
+            applied,
+            last_index: 8,
+            incarnation: 1,
+            state: RecoveredAs::Neither,
+        }
+    }
+
+    /// A crash can leave a replica that has applied an entry, and no record of that. Its start says it. One of
+    /// ten thousand seeds came to that, and was red for it.
+    #[test]
+    fn a_replica_is_level_by_what_its_start_finds() {
+        assert!(!level_after(&[]), "node 2 has not applied the eighth");
+        assert!(level_after(&[applied(2, FIRST_USER_RANGE, 8)]), "it has");
+        assert!(level_after(&[starts_with(8)]), "its disk had it already");
+    }
+
+    /// What a replica had applied before a crash and has not on its disk after it does not count.
+    #[test]
+    fn a_replica_that_starts_with_less_is_not_level_until_it_has_applied_it_again() {
+        let eighth = applied(2, FIRST_USER_RANGE, 8);
+        let mut last = vec![eighth.clone(), starts_with(5)];
+        assert!(!level_after(&last), "its disk has five");
+        last.push(eighth);
+        assert!(level_after(&last), "it has applied the rest again");
     }
 }

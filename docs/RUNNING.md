@@ -69,6 +69,13 @@ too low (`ulimit -n`), or a disk that has gone read-only while the node ran.
 lost, and the node has given it up. The warning says why. Put the cause right and start the node again: the others fill it, so
 keep them running.
 
+**A node that was filled votes again.** At first it takes what the others write and has no vote, so of three nodes both others
+have to run. Once it has caught up, the leader of each range tells it that it votes again there, and its log says so:
+`RaftVotesAgain`, with the number of the range. Wait for one such line for each range of which its log has said
+`RaftReseeded`, 0, 1 and 2 among them. That goes for a range too that a split makes on the node meanwhile: if the log says
+`RaftReseeded` of it, its own line comes later. If not, it votes at once, and no line says so. Once the last of these lines
+is there, another node may be away. Nobody has to do anything for it.
+
 **If several nodes end so at the same time,** look for one cause that they share. Nothing is lost by that, unless a log has
 `RaftRefused`. Do not empty a directory and do not start a node on a new one: put the cause right first.
 

@@ -2924,6 +2924,7 @@ fn replica_of(event: &TraceEvent) -> Option<u64> {
         // D-212: a re-seeded follower counts behind a fence.
         | TraceEvent::RaftFenced { server, .. }
         | TraceEvent::RaftReseedSettled { server, .. }
+        | TraceEvent::RaftVotesAgain { server, .. }
         | TraceEvent::RaftSnapshotDeleted { server, .. }
         | TraceEvent::RaftSnapshotReused { server, .. }
         | TraceEvent::RaftSnapshotStreams { server, .. }
@@ -3724,6 +3725,7 @@ pub fn range_of(event: &TraceEvent) -> Option<u64> {
         // D-212: a re-seeded follower counts behind a fence.
         | TraceEvent::RaftFenced { range, .. }
         | TraceEvent::RaftReseedSettled { range, .. }
+        | TraceEvent::RaftVotesAgain { range, .. }
         | TraceEvent::RaftSnapshotDeleted { range, .. }
         | TraceEvent::RaftSnapshotReused { range, .. }
         | TraceEvent::RaftSnapshotStreams { range, .. }

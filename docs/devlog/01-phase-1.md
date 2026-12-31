@@ -1,6 +1,7 @@
 # Phase 1: a storage engine the simulator kept catching
 
-_September 2026. Tagged v0.2.0; `ananke-storage` 0.2.0 on crates.io._
+_September 2026. Tagged v0.2.0; `ananke-storage` 0.2.0 on crates.io, and withdrawn there on
+31 December 2026 (#468)._
 
 ## What Phase 1 built
 

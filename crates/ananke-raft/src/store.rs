@@ -24,7 +24,7 @@
 //! |---|---|
 //! | `0 / g / 0 / hard` | `term: u64 \| vote: u64 (u64::MAX for none)` |
 //! | `0 / g / 0 / applied` | `applied: u64` |
-//! | `0 / g / 0 / reseeded` | present on a store a re-seed rebuilt (RAFT.md §3): `1`, or `2` once a leader has told the store that its loss is settled (D-212) |
+//! | `0 / g / 0 / reseeded` | present on a store a re-seed rebuilt (RAFT.md §3): `1`, `3` once it votes again (D-315), or `2` once a leader has told the store that its loss is settled (D-212) |
 //! | `0 / g / 0 / incarnation` | `incarnation: u64`: 1 for a store started fresh, a fresh value on every store a re-seed rebuilt |
 //! | `0 / g / 1 / <index: u64 BE>` | `term: u64 \| payload` |
 //! | `0 / g / 2 / config` | `index: u64 \| configuration` |
@@ -125,6 +125,9 @@ pub const PURPOSE_OPEN_SPLITS: u64 = 6;
 // D-267
 pub const PURPOSE_MERGED: u64 = 7;
 const NO_VOTE: u64 = u64::MAX;
+
+/// What [`RaftStore`] holds in place of an index where no word has come that the store votes again.
+const NOT_TOLD: Index = u64::MAX;
 
 /// A key under `tenant` and `table`, SPEC §2.6's encoding.
 #[must_use]
@@ -1084,6 +1087,10 @@ pub struct Recovered {
     /// quarantined.
     // D-212: a re-seeded follower counts behind a fence.
     pub settled: bool,
+    /// Whether that word said too that this store holds its committed fence, so that it votes (D-315): the server
+    /// restores its core with [`Raft::vote_again`](crate::core::Raft::vote_again). It is the index that the store
+    /// keeps with the word (D-316).
+    pub votes_again: Option<Index>,
 }
 
 /// What the quarantine flag's key holds (D-035): the store was rebuilt by a re-seed, and
@@ -1091,8 +1098,32 @@ pub struct Recovered {
 /// of the key says that the store is quarantined, so a build that knows no word reads the
 /// same quarantine from either value, and the store's format has no new version.
 // D-212: a re-seeded follower counts behind a fence.
-pub(crate) fn quarantine_value(settled: bool) -> Bytes {
-    Bytes::from_static(if settled { &[2] } else { &[1] })
+///
+/// 3 says that the store holds its fence too and votes again (D-315). A 2 was said without that, by the rule before,
+/// and gives no vote. A build that does not know the 3 reads "not settled", which costs its leader one entry.
+///
+/// Behind the 3 stands the index at which the log ended when the word came, in 8 bytes (D-316).
+pub(crate) fn quarantine_value(settled: bool, votes_again: Option<Index>) -> Bytes {
+    match (settled, votes_again) {
+        (true, Some(told_at)) => {
+            let mut out = BytesMut::with_capacity(9);
+            out.put_u8(3);
+            out.put_u64_le(told_at);
+            out.freeze()
+        }
+        (true, None) => Bytes::from_static(&[2]),
+        (false, _) => Bytes::from_static(&[1]),
+    }
+}
+
+/// The index behind the word that a store votes again. A word without one is no word: the store gives its mark again
+/// and is told anew.
+// D-316: the word keeps an index.
+fn decode_votes_again(value: &Bytes) -> Option<Index> {
+    let (&[3], told_at) = value.split_first_chunk::<1>()? else {
+        return None;
+    };
+    Some(Index::from_le_bytes(told_at.try_into().ok()?))
 }
 
 /// What the quarantine flag's key says of a store that holds it: whether its loss is
@@ -1100,7 +1131,7 @@ pub(crate) fn quarantine_value(settled: bool) -> Bytes {
 /// mark, which costs its next leader one entry; the other mistake would cost a commit.
 // D-212: a re-seeded follower counts behind a fence.
 fn decode_settled(value: &Bytes) -> bool {
-    *value == quarantine_value(true)
+    *value == quarantine_value(true, None) || decode_votes_again(value).is_some()
 }
 
 pub(crate) fn encode_snapshot_record(record: &SnapshotRecord) -> Bytes {
@@ -1177,6 +1208,9 @@ pub struct RaftStore<E: Environment> {
     /// quarantine has the schedule it had before the rule that reads it (D-130).
     // D-130: a right half made on a quarantined parent takes the quarantine.
     quarantined: bool,
+    /// The index that the store keeps with the word that it votes again, and [`NOT_TOLD`] without one.
+    // D-316: the word keeps an index.
+    told_at: AtomicU64,
 }
 
 impl<E: Environment> RaftStore<E> {
@@ -1261,6 +1295,7 @@ impl<E: Environment> RaftStore<E> {
         let quarantined = quarantine.is_some();
         // D-212: a re-seeded follower counts behind a fence.
         let settled = quarantine.as_ref().is_some_and(decode_settled);
+        let votes_again = quarantine.as_ref().and_then(decode_votes_again);
         // The incarnation number: a fresh store starts at the first and writes
         // it here, synced, so every store carries the key explicitly; an
         // installed store carries the one its repair wrote.
@@ -1332,12 +1367,14 @@ impl<E: Environment> RaftStore<E> {
                 applied: AtomicU64::new(applied),
                 incarnation,
                 quarantined,
+                told_at: AtomicU64::new(votes_again.unwrap_or(NOT_TOLD)),
             },
             Recovered {
                 log,
                 snapshot: record,
                 quarantined,
                 settled,
+                votes_again,
             },
         ))
     }
@@ -1591,7 +1628,7 @@ impl<E: Environment> RaftStore<E> {
     // PROPOSED(D-081): the mark's durability is the variant's one difference (D-067).
     pub async fn mark_reseeded(&mut self, incarnation: u64, sync: bool) -> io::Result<()> {
         let mut batch = WriteBatch::new();
-        batch.put(self.prefix.quarantine_key(), quarantine_value(false));
+        batch.put(self.prefix.quarantine_key(), quarantine_value(false, None));
         batch.put(
             self.prefix.incarnation_key(),
             encode_incarnation(incarnation),
@@ -1602,6 +1639,7 @@ impl<E: Environment> RaftStore<E> {
         // carry the number now on the disk, not the 1 a fresh store opened at.
         self.incarnation = incarnation;
         self.quarantined = true;
+        self.told_at.store(NOT_TOLD, Ordering::Release);
         Ok(())
     }
 
@@ -1611,6 +1649,14 @@ impl<E: Environment> RaftStore<E> {
     #[must_use]
     pub fn quarantined(&self) -> bool {
         self.quarantined
+    }
+
+    /// The index that this store keeps with the word that it votes again, as
+    /// [`Raft::told_at`](crate::core::Raft::told_at) has it: none before that word is durable. No read of the engine.
+    // D-316: the word keeps an index.
+    #[must_use]
+    pub fn told_at(&self) -> Option<Index> {
+        Some(self.told_at.load(Ordering::Acquire)).filter(|&index| index != NOT_TOLD)
     }
 
     /// Reads the snapshot record back, if the store holds one.
@@ -1675,8 +1721,13 @@ impl<E: Environment> RaftStore<E> {
             batch.put(self.prefix.config_key(), encode_config(*index, config));
         }
         // D-212: a re-seeded follower counts behind a fence.
+        // D-316: the word keeps an index, and a later word never lowers it.
+        let told_at = persist.votes_again.max(self.told_at());
         if persist.settled {
-            batch.put(self.prefix.quarantine_key(), quarantine_value(true));
+            batch.put(
+                self.prefix.quarantine_key(),
+                quarantine_value(true, told_at),
+            );
         }
         if batch.is_empty() {
             return Ok(());
@@ -1685,6 +1736,10 @@ impl<E: Environment> RaftStore<E> {
         if hard_changed {
             self.term.store(persist.term, Ordering::Release);
             self.vote.store(vote, Ordering::Release);
+        }
+        if persist.settled {
+            let told_at = told_at.unwrap_or(NOT_TOLD);
+            self.told_at.store(told_at, Ordering::Release);
         }
         self.first_index.store(first_index, Ordering::Release);
         self.last_index.store(last_index, Ordering::Release);
@@ -1909,7 +1964,7 @@ pub fn split_state_into(
     batch: &mut WriteBatch,
 ) {
     if quarantined {
-        batch.put(prefix.quarantine_key(), quarantine_value(false));
+        batch.put(prefix.quarantine_key(), quarantine_value(false, None));
     }
     batch.put(prefix.hard_key(), encode_hard(hard.0, hard.1));
     batch.put(prefix.applied_key(), encode_applied(index));

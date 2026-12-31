@@ -279,6 +279,7 @@ fn machine() -> (Sim, NodeId) {
                     config: None,
                     compact_to: None,
                     settled: false,
+                    votes_again: None,
                 };
                 store.persist(&persist).await.expect("a persist");
                 if index <= APPLIED {
@@ -506,6 +507,7 @@ fn a_node_that_knows_who_it_is_founds_nothing_where_its_first_state_is_gone() {
             config: None,
             compact_to: None,
             settled: false,
+            votes_again: None,
         };
         store.persist(&vote).await.expect("a persist");
     });

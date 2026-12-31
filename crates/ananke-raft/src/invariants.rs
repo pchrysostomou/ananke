@@ -768,8 +768,10 @@ struct Accepted {
 /// **A change that is given up.** The leader can give a change up before its joint entry
 /// (`RaftChangeGivenUp`, D-245). The check holds the leader to its word. The change that it
 /// gives up is the one it accepted and has open. No round of it counts for a later joint entry,
-/// which needs an acceptance of its own. And the leader takes no answer of the silent server
-/// any more, until it accepts a change that names it again.
+/// which needs an acceptance of its own. The silent server is one that the change asked for. And
+/// the leader takes no answer any more of any server that the change was to add, silent or not,
+/// until it accepts a change that names it again. A voter in force that the change was to keep
+/// (D-317) stays a follower, and its answers count.
 // D-164
 // D-216: the log is the learner's under that leader, since the change began. The question of
 // D-164, which is the strict one, is asked beside it.
@@ -783,7 +785,7 @@ struct IncomingVoters {
     /// Per leader.
     // D-216
     changes: Map<(Group, u64), Accepted>,
-    /// Per leader, the term it leads in and the servers whose silence ended a change of it.
+    /// Per leader, the term it leads in and the servers that a change was to add which it gave up.
     // D-245: a change whose new server is silent is given up.
     dropped: Map<(Group, u64), (Term, Set<u64>)>,
     /// Per replica.
@@ -894,7 +896,8 @@ impl IncomingVoters {
         }
     }
 
-    /// `leader` gives up the change to `voters` in `term`, for the silence of `silent`.
+    /// `leader` gives up the change to `voters` in `term`, for the silence of `silent`. It has the voters `in_force`, and the
+    /// others of the change were its learners. It forgets all of these.
     // D-245: a change whose new server is silent is given up.
     fn given_up(
         &mut self,
@@ -902,6 +905,7 @@ impl IncomingVoters {
         term: Term,
         voters: &[u64],
         silent: u64,
+        in_force: &[u64],
     ) -> Result<(), String> {
         let open = self.changes.remove(&(group, leader));
         if !open.is_some_and(|change| change.term == term && change.voters == voters) {
@@ -909,12 +913,21 @@ impl IncomingVoters {
                 "incoming voters: leader {leader} gave up a change of group {group} to {voters:?} in term {term} that it had not accepted"
             ));
         }
+        // D-317: a wait for a silent voter has an end.
+        if !voters.contains(&silent) {
+            return Err(format!(
+                "incoming voters: leader {leader} gave up a change of group {group} to {voters:?} in term {term} for the silence of {silent}, which is none of them"
+            ));
+        }
         let (of, dropped) = self.dropped.entry((group, leader)).or_default();
         if *of != term {
             *of = term;
             dropped.clear();
         }
-        dropped.insert(silent);
+        // Where the trace does not say who is in force, the silent one alone is known to be a learner.
+        let is_known = in_force.contains(&leader);
+        let added = |id: &&u64| !in_force.contains(id) && (is_known || **id == silent);
+        dropped.extend(voters.iter().filter(added).copied());
         Ok(())
     }
 
@@ -966,6 +979,7 @@ impl IncomingVoters {
         traced: Traced<'_>,
         leaders: &Map<(Group, u64), Term>,
         logs: &Logs,
+        in_force: &[u64],
     ) -> Result<(), String> {
         self.follow(traced);
         if let TraceEvent::RaftMatchStarted {
@@ -993,7 +1007,7 @@ impl IncomingVoters {
                 term,
             } => {
                 if let Some(leader) = traced.node {
-                    self.given_up((*range, leader), *term, voters, *silent)?;
+                    self.given_up((*range, leader), *term, voters, *silent, in_force)?;
                 }
             }
             TraceEvent::RaftChangeAccepted {
@@ -1305,9 +1319,10 @@ impl Checker {
         let traced = traced.into();
         self.replay(traced);
         self.track_leader(traced.event);
+        let in_force = self.in_force_at_a_give_up(traced);
         if self.verdicts.incoming_voters.is_none()
             && let Some(incoming) = &mut self.incoming
-            && let Err(why) = incoming.push(traced, &self.is_leader, &self.logs)
+            && let Err(why) = incoming.push(traced, &self.is_leader, &self.logs, &in_force)
         {
             self.verdicts.incoming_voters = Some(why);
         }
@@ -1347,6 +1362,19 @@ impl Checker {
             && let Err(why) = self.commit_majority(traced.event)
         {
             self.verdicts.commit_majority = Some(why);
+        }
+    }
+
+    /// The voters in force at the leader where this record gives up a change, and nobody for any other record.
+    // D-317: each wait for a voter has an end.
+    fn in_force_at_a_give_up(&self, traced: Traced<'_>) -> Vec<u64> {
+        let TraceEvent::RaftChangeGivenUp { range, .. } = traced.event else {
+            return Vec::new();
+        };
+        let at_the_leader = traced.node.and_then(|on| self.configs.get(&(*range, on)));
+        match at_the_leader {
+            Some((voters, _)) => voters.clone(),
+            None => self.initial_voters(*range),
         }
     }
 
@@ -1855,6 +1883,9 @@ impl Checker {
                     .map(|&(group, _)| group)
                     .collect();
                 let first = self.refused.insert(*server);
+                // D-315: a store that was built after a loss can lead, and it does not hold the configuration that the
+                // lost one did. It starts from the group's first one, as its core does.
+                self.configs.retain(|(_, on), _| on != server);
                 for group in there {
                     let could_vote = first || self.voted.contains(&(group, *server));
                     let store = Held {
@@ -2185,18 +2216,72 @@ where
 /// # Errors
 ///
 /// The first vote, pre-vote or leader of a server after it lost its store.
+///
+/// Where such a store votes again (D-315) it is silent from the loss to its [`TraceEvent::RaftVotesAgain`], and
+/// [`votes_again_behind_a_fence`] asks whether that one came too early. The next loss of the server ends it.
+///
+/// The right half of a split has no word of its own where it was made after the loss: the split's entry lies behind the
+/// index that the word of its parent names (D-316). It votes from its first moment, unless its store says that it was
+/// built after a loss. The split is known by the record of any node, since a crash can cut the one of the node that is
+/// asked. Without a word in the trace nothing of this applies.
 // D-212
 pub fn no_vote_after_a_loss<'a, I, T>(events: I) -> Result<(), String>
 where
     I: IntoIterator<Item = T>,
     T: Into<Traced<'a>>,
 {
+    let events: Vec<Traced<'a>> = events.into_iter().map(Into::into).collect();
+    // D-316: of each right half its parent, and the index of the split.
+    let mut splits: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+    for traced in &events {
+        if let TraceEvent::RangeSplit {
+            range,
+            right,
+            index,
+            ..
+        } = traced.event
+        {
+            splits.insert(*right, (*range, *index));
+        }
+    }
     let mut lost: BTreeSet<u64> = BTreeSet::new();
+    let mut voices = Voices {
+        splits,
+        again: BTreeMap::new(),
+        marked: BTreeSet::new(),
+    };
     for traced in events {
-        let traced = traced.into();
         match traced.event {
             TraceEvent::RaftRefused { server, .. } => {
                 lost.insert(*server);
+                voices.again.retain(|(replica, _), _| replica != server);
+                voices.marked.retain(|(replica, _)| replica != server);
+            }
+            TraceEvent::RaftVotesAgain {
+                server,
+                range,
+                last_index,
+                restored,
+                ..
+            } => {
+                let told_at = voices.again.entry((*server, *range)).or_default();
+                // D-316: what a start reads from its disk makes no word older than its leader said it.
+                let least = if *restored { *told_at } else { 0 };
+                *told_at = least.max(*last_index);
+            }
+            TraceEvent::RaftReseeded { server, range } => voices.states((*server, *range)),
+            TraceEvent::RangeSplit { right, .. } => {
+                if let Some(node) = traced.node
+                    && voices.of(node, *right).is_some()
+                {
+                    voices.again.entry((node, *right)).or_insert(0);
+                }
+            }
+            TraceEvent::RangeRemoved { range, .. } => {
+                if let Some(node) = traced.node {
+                    voices.again.remove(&(node, *range));
+                    voices.marked.remove(&(node, *range));
+                }
             }
             TraceEvent::RaftVote {
                 server,
@@ -2205,7 +2290,7 @@ where
                 candidate,
                 granted: true,
                 pre,
-            } if lost.contains(server) => {
+            } if lost.contains(server) && voices.of(*server, *range).is_none() => {
                 let what = if *pre { "pre-vote" } else { "vote" };
                 return Err(format!(
                     "a lost store: server {server} lost its store and then gave server {candidate} its {what} in term {term} of group {range}"
@@ -2216,7 +2301,7 @@ where
                 range,
                 term,
                 ..
-            } if lost.contains(server) => {
+            } if lost.contains(server) && voices.of(*server, *range).is_none() => {
                 return Err(format!(
                     "a lost store: server {server} lost its store and then led term {term} of group {range}"
                 ));
@@ -2225,6 +2310,51 @@ where
         }
     }
     Ok(())
+}
+
+/// Which replicas vote again on the stores that their servers have built since a loss.
+// D-315, D-316
+struct Voices {
+    /// Of each right half its parent, and the index of the split.
+    splits: BTreeMap<u64, (u64, u64)>,
+    /// The replicas that vote again, each with the index at which its log ended as it was told. It is 0 for one that a
+    /// split made after the loss: that one has no word, and each entry of its log is behind the loss.
+    again: BTreeMap<(u64, u64), u64>,
+    /// The replicas whose store says that it was built after a loss.
+    marked: BTreeSet<(u64, u64)>,
+}
+
+impl Voices {
+    /// The index behind which each entry in the log of `range` on `server` was made after the loss. None where the
+    /// replica does not vote.
+    fn of(&self, server: u64, range: u64) -> Option<u64> {
+        self.of_a_half(server, range, self.splits.len())
+    }
+
+    /// The same, by no more than `splits` steps from a right half to its parent. The numbers do not say which of the two
+    /// is older: each node takes those of its splits from a lease of its own, and the next split can be under a leader
+    /// on another node. So the end is counted. No range stands twice on the way up, and where one does, since a trace
+    /// that is wrong can say so, nobody voted.
+    fn of_a_half(&self, server: u64, range: u64, splits: usize) -> Option<u64> {
+        let replica = (server, range);
+        if let Some(told_at) = self.again.get(&replica) {
+            return Some(*told_at);
+        }
+        let (parent, index) = self.splits.get(&range)?;
+        if self.marked.contains(&replica) {
+            return None;
+        }
+        let told_at = self.of_a_half(server, *parent, splits.checked_sub(1)?)?;
+        (*index > told_at).then_some(0)
+    }
+
+    /// `replica` says that its store was built after a loss. One that has been told says so again at each start.
+    fn states(&mut self, replica: (u64, u64)) {
+        self.marked.insert(replica);
+        if self.again.get(&replica) == Some(&0) {
+            self.again.remove(&replica);
+        }
+    }
 }
 
 /// A re-seeded store is told once that its loss is settled (D-212). The word is durable
@@ -2274,9 +2404,159 @@ where
     Ok(())
 }
 
+/// A store that was built after a loss gets its vote back only behind its fence (D-315): a leader of that term has put a
+/// fence behind the loss, that entry is committed, and the store holds it. A store that votes with less can elect a
+/// leader that lacks a committed entry.
+///
+/// It goes by the trace alone. The commit is the one of the leader that raised the fence. What the store holds is what it
+/// has appended since the loss, or a snapshot that it has installed. A fence that was raised for the store before the last
+/// loss is none for the next one, so the server's [`TraceEvent::RaftRefused`] ends what was known of both. That such a
+/// store is silent before the word is asked by [`no_vote_after_a_loss`].
+///
+/// A start that restores the word from its disk is asked the same (D-316), so one that makes a word up is caught. The
+/// term of the leader that said it is not on the disk. So the fence may be of any term up to the store's own, and lies
+/// no further than the index that the store keeps with the word. Where the trace has the word itself, the index is that
+/// one's.
+///
+/// # Errors
+///
+/// The first store that votes again too early, with what was missing.
+// D-315: a store that was built after a loss votes again.
+pub fn votes_again_behind_a_fence<'a, I, T>(events: I) -> Result<(), String>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<Traced<'a>>,
+{
+    type Replica = (u64, u64);
+    type Log = (u64, BTreeMap<u64, u64>);
+    // Of each replica since its server's last loss: the fences, each by its leader, term and index, and the log, through
+    // where a snapshot covers it and the term of each entry.
+    let mut fences: BTreeMap<Replica, Vec<(u64, u64, u64)>> = BTreeMap::new();
+    let mut logs: BTreeMap<Replica, Log> = BTreeMap::new();
+    let mut commits: BTreeMap<(u64, u64, u64), u64> = BTreeMap::new();
+    // D-316: the index of the word that a leader said to each replica, until its store goes.
+    let mut words: BTreeMap<Replica, u64> = BTreeMap::new();
+    for traced in events {
+        let traced = traced.into();
+        match traced.event {
+            TraceEvent::RaftRefused { server, .. } => {
+                fences.retain(|&(replica, _), _| replica != *server);
+                logs.retain(|&(replica, _), _| replica != *server);
+                words.retain(|&(replica, _), _| replica != *server);
+            }
+            TraceEvent::RangeRemoved { range, .. } => {
+                if let Some(node) = traced.node {
+                    words.remove(&(node, *range));
+                }
+            }
+            TraceEvent::RaftFenced {
+                server,
+                range,
+                term,
+                follower,
+                index,
+            } => {
+                let of = fences.entry((*follower, *range)).or_default();
+                of.push((*server, *term, *index));
+            }
+            TraceEvent::RaftCommit {
+                server,
+                range,
+                term,
+                index,
+            } => {
+                let known = commits.entry((*server, *range, *term)).or_default();
+                *known = (*known).max(*index);
+            }
+            TraceEvent::RaftAppend {
+                server,
+                range,
+                index,
+                entry_term,
+                ..
+            } => {
+                let log = logs.entry((*server, *range)).or_default();
+                log.1.insert(*index, *entry_term);
+            }
+            TraceEvent::RaftTruncate {
+                server,
+                range,
+                from_index,
+            } => {
+                let log = logs.entry((*server, *range)).or_default();
+                log.1.retain(|index, _| index < from_index);
+            }
+            TraceEvent::RaftSnapshot {
+                server,
+                range,
+                last_index,
+                taken: false,
+                ..
+            } => {
+                let log = logs.entry((*server, *range)).or_default();
+                log.0 = log.0.max(*last_index);
+            }
+            TraceEvent::RaftVotesAgain {
+                server,
+                range,
+                term,
+                last_index,
+                restored,
+            } => {
+                let of = (*server, *range);
+                let raised = fences.get(&of).into_iter().flatten();
+                let its = |&&(_, at, index): &&(u64, u64, u64)| match restored {
+                    true => at <= *term && index <= *last_index,
+                    false => at == *term,
+                };
+                let raised: Vec<_> = raised.filter(its).collect();
+                let word = words
+                    .get(&of)
+                    .filter(|word| *restored && *word != last_index);
+                if let Some(word) = word {
+                    return Err(format!(
+                        "a lost store: server {server} says that the word of group {range} on its disk was said at index {last_index}, and its leader said it at {word}"
+                    ));
+                }
+                if !restored {
+                    words.insert(of, *last_index);
+                }
+                let committed = |&(leader, at, index): &(u64, u64, u64)| {
+                    let known = commits.get(&(leader, *range, at));
+                    known.is_some_and(|&known| known >= index)
+                };
+                let log = logs.entry(of).or_default();
+                let holds = |&(_, at, index): &(u64, u64, u64)| {
+                    log.0 >= index || log.1.get(&index) == Some(&at)
+                };
+                let missing = if raised.is_empty() {
+                    "no fence stands behind its loss"
+                } else if !raised.iter().any(|fence| committed(fence)) {
+                    "its fence is not committed"
+                } else if !raised.iter().any(|fence| committed(fence) && holds(fence)) {
+                    "the store does not hold its fence"
+                } else {
+                    continue;
+                };
+                let by = if *restored {
+                    " by the word on its disk"
+                } else {
+                    ""
+                };
+                return Err(format!(
+                    "a lost store: server {server} votes again in term {term} of group {range}{by}, and {missing}"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Every log invariant at once, the first violation in the order above; the
 /// majority check needs the cluster size and is [`commit_majority`], and
-/// [`no_vote_after_a_loss`] and [`settled_once`] are asked on their own.
+/// [`no_vote_after_a_loss`], [`settled_once`] and [`votes_again_behind_a_fence`] are asked on
+/// their own.
 ///
 /// # Errors
 ///

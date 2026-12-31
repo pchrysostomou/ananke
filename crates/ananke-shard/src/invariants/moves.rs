@@ -80,6 +80,10 @@ pub(super) struct MoveBound {
     refused: Set<u64>,
     /// The replicas in quarantine, by range and node.
     quarantined: Set<(u64, u64)>,
+    /// The replicas that have been told that they vote again, by range and node. Only a host whose
+    /// rebuilt stores vote again traces such a word.
+    // D-316
+    told: Set<(u64, u64)>,
     /// The replicas that their nodes hold: from the record that one was made, or was recovered where
     /// a crash cut the first (D-187), until its node removes it or its store is refused.
     // D-239
@@ -229,9 +233,18 @@ impl MoveBound {
             TraceEvent::RaftRefused { server, .. } => {
                 self.refused.insert(*server);
                 self.replicas.retain(|(_, node)| node != server);
+                self.told.retain(|(_, node)| node != server);
             }
+            // A start says it again of a replica that has been told.
             TraceEvent::RaftReseeded { server, range } => {
-                self.quarantined.insert((*range, *server));
+                if !self.told.contains(&(*range, *server)) {
+                    self.quarantined.insert((*range, *server));
+                }
+            }
+            // D-316
+            TraceEvent::RaftVotesAgain { server, range, .. } => {
+                self.told.insert((*range, *server));
+                self.quarantined.remove(&(*range, *server));
             }
             TraceEvent::RangeCreated { range, .. } => {
                 if let Some(replica) = here(range) {
@@ -248,6 +261,7 @@ impl MoveBound {
                 if let Some(replica) = here(range) {
                     self.replicas.remove(&replica);
                     self.quarantined.remove(&replica);
+                    self.told.remove(&replica);
                     self.removed.insert(replica);
                 }
             }
@@ -397,7 +411,8 @@ impl MoveBound {
     }
 
     /// Whether `node` is up and nothing keeps a replica of `range` there from voting. A replica in
-    /// quarantine votes for nobody as long as it exists (D-042, D-130). On a node whose store was
+    /// quarantine votes for nobody as long as it exists (D-042, D-130), or until it is told that it
+    /// votes again (D-316). On a node whose store was
     /// refused that is every replica, and until it is made anew there is none. Nor is there one that
     /// the node has removed. The node that a move brings the range to is asked no more than this: it
     /// is a voter only once it has caught up, and until then the voters that the range has are

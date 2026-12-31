@@ -58,6 +58,7 @@
 //! | `RaftCompacted` / `RaftReseeded` / `RaftSnapshotResumed` / `RaftAdopted` | `log` `ananke.raft.compacted` / `.reseeded` / `.snapshot-resumed` / `.adopted` |
 //! | `RaftProgressReset`                      | `log` `ananke.raft.progress-reset`            |
 //! | `RaftFenced` / `RaftReseedSettled`       | `log` `ananke.raft.fenced` / `.reseed-settled` |
+//! | `RaftVotesAgain`                         | `log` `ananke.raft.votes-again`       |
 //! | `RaftSnapshotDeleted` / `RaftSnapshotReused` / `RaftSnapshotStreams` | `log` `ananke.raft.snapshot-deleted` / `.snapshot-reused` / `.snapshot-streams` |
 //! | `RaftSnapshotStartOver` / `RaftSnapshotState` | `log` `ananke.raft.snapshot-start-over` / `.snapshot-state` |
 //! | `RaftSnapshotLeft`                       | `log` `ananke.raft.snapshot-left`             |
@@ -1536,6 +1537,23 @@ fn convert(
                 ("server", int(*server)),
                 ("range", int(*range)),
                 ("term", int(*term)),
+            ])),
+        ),
+        // D-315: a store that was built after a loss votes again.
+        TraceEvent::RaftVotesAgain {
+            server,
+            range,
+            term,
+            last_index,
+            restored,
+        } => log(
+            "ananke.raft.votes-again",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("term", int(*term)),
+                ("last_index", int(*last_index)),
+                ("restored", Json::Bool(*restored)),
             ])),
         ),
         // D-043: snapshot versions and the streams pinned to them.

@@ -69,7 +69,8 @@ read what a store of 0.3.0 holds, as the next section says. The versions on crat
 have no Raft in them and neither of these faults. But 0.2.0 has one of its own that can lose data, and 0.3.0 has it too: an
 open that cannot read a table once goes on without it, and the next flush loses it for good
 ([#468](https://github.com/pchrysostomou/ananke/issues/468)). The issue says what to do with a store of 0.2.0 until you
-change to this release.
+change to this release. For this fault `ananke-storage` 0.2.0 was withdrawn from crates.io on 31 December 2026: no new
+project gets it, and one that has it in its `Cargo.lock` still builds.
 
 ### Before you update
 

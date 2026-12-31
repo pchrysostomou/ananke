@@ -13,6 +13,7 @@ use super::super::*;
 use crate::collection::NEVER;
 
 mod ended;
+mod told;
 
 const L: RangeId = RangeId(2);
 const R: RangeId = RangeId(3);
@@ -111,6 +112,7 @@ async fn into_the_attempt(env: SimEnv, made: Made, hears: bool) {
             config: None,
             compact_to: None,
             settled: false,
+            votes_again: None,
         };
         right.persist(&noop).await.expect("a persist");
         right.apply(1, WriteBatch::new()).await.expect("an apply");
@@ -147,6 +149,7 @@ async fn into_the_attempt(env: SimEnv, made: Made, hears: bool) {
         config: None,
         compact_to: None,
         settled: false,
+        votes_again: None,
     };
     if hears {
         left.persist(&last).await.expect("a persist");

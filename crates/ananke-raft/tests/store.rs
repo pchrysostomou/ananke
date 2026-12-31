@@ -64,6 +64,7 @@ fn a_persist_comes_back_at_the_next_open_and_a_truncation_removes_the_tail() {
                     config: None,
                     compact_to: None,
                     settled: false,
+                    votes_again: None,
                 })
                 .await
                 .unwrap();
@@ -76,6 +77,7 @@ fn a_persist_comes_back_at_the_next_open_and_a_truncation_removes_the_tail() {
                     config: None,
                     compact_to: None,
                     settled: false,
+                    votes_again: None,
                 })
                 .await
                 .unwrap();
@@ -326,6 +328,7 @@ fn the_config_key_comes_back_consistent_and_a_mismatch_is_refused() {
                     config: Some((2, joint)),
                     compact_to: None,
                     settled: false,
+                    votes_again: None,
                 })
                 .await
                 .unwrap();
@@ -412,6 +415,7 @@ fn two_group_prefixes_share_one_engine_and_nothing_else() {
                 config: None,
                 compact_to: None,
                 settled: false,
+                votes_again: None,
             })
             .await
             .unwrap();
@@ -437,6 +441,7 @@ fn two_group_prefixes_share_one_engine_and_nothing_else() {
                     config: None,
                     compact_to: None,
                     settled: false,
+                    votes_again: None,
                 })
                 .await
                 .unwrap();
@@ -542,6 +547,7 @@ fn user_keys_are_tenant_2_and_tenant_1_stays_empty() {
                     config: None,
                     compact_to: None,
                     settled: false,
+                    votes_again: None,
                 })
                 .await
                 .unwrap();
@@ -672,6 +678,7 @@ fn non_voter_split_crashed(seed: u64, removal: Removal) -> Result<Left, String> 
                     config: None,
                     compact_to: None,
                     settled: false,
+                    votes_again: None,
                 })
                 .await
                 .unwrap();
@@ -886,6 +893,7 @@ fn an_installed_replica_is_opened_with_its_voters_addresses() {
         quarantined: false,
         incarnation: 5,
         settled: false,
+        votes_again: None,
     };
     let (installed, voters) = (KeyPrefix::group(20), voters_with_addresses());
     let writes = repair_writes(&installed, &repair, 40, 9, &voters, &BTreeSet::new());
@@ -902,6 +910,7 @@ fn told(term: u64) -> Persist {
         config: None,
         compact_to: None,
         settled: true,
+        votes_again: None,
     }
 }
 
@@ -1003,10 +1012,56 @@ fn a_quarantine_value_that_no_build_writes_is_not_the_word() {
             assert_eq!(word.as_deref(), Some(&[2][..]), "the word's value");
 
             let mut batch = WriteBatch::new();
-            batch.put(key, Bytes::from_static(&[3]));
+            // 3 is a word since D-315, so a value that still nobody writes stands here.
+            batch.put(key, Bytes::from_static(&[4]));
             store.engine().write(batch, true).await.unwrap();
             let (_, recovered) = store.open_sibling(prefix()).await.unwrap();
-            assert!(recovered.quarantined && !recovered.settled);
+            assert!(recovered.quarantined && !recovered.settled && recovered.votes_again.is_none());
+        })
+    });
+}
+
+/// The word that a re-seeded store votes again is kept with the index at which its log ended then (D-316). A start reads
+/// both, and a later word never lowers the index. A word without a whole index is none: the store gives its mark again
+/// and is told anew. The next loss ends the word and its index.
+// D-316: the word keeps an index.
+#[test]
+fn the_word_that_a_store_votes_again_keeps_the_highest_index_until_the_next_loss() {
+    use ananke_raft::store::PURPOSE_META;
+    use ananke_storage::WriteBatch;
+
+    let mut sim = Sim::new(SimConfig::new(34));
+    let node = sim.add_node();
+    on_node(&mut sim, node, |env| {
+        Box::pin(async move {
+            let (mut store, _) = RaftStore::open_dir(env, config(), prefix()).await.unwrap();
+            store.mark_reseeded(7, true).await.unwrap();
+            assert_eq!(store.told_at(), None, "a store that was built just now");
+            for (said, kept) in [(20, 20), (12, 20), (31, 31)] {
+                let mut word = told(4);
+                word.votes_again = Some(said);
+                store.persist(&word).await.unwrap();
+                let (next, recovered) = store.open_sibling(prefix()).await.unwrap();
+                assert!(recovered.quarantined && recovered.settled);
+                let read = (store.told_at(), recovered.votes_again, next.told_at());
+                let kept = Some(kept);
+                assert_eq!(read, (kept, kept, kept), "after the word at {said}");
+            }
+            let key = prefix().key(PURPOSE_META, b"reseeded");
+            let whole = store.engine().get(&key).await.unwrap().unwrap();
+            assert_eq!(whole[..], [3, 31, 0, 0, 0, 0, 0, 0, 0]);
+            for length in [1, 8] {
+                let mut batch = WriteBatch::new();
+                batch.put(key.clone(), whole.slice(..length));
+                store.engine().write(batch, true).await.unwrap();
+                let (_, recovered) = store.open_sibling(prefix()).await.unwrap();
+                let read = (recovered.settled, recovered.votes_again);
+                assert_eq!(read, (false, None), "{length} bytes of the word");
+            }
+            store.mark_reseeded(8, true).await.unwrap();
+            let (_, recovered) = store.open_sibling(prefix()).await.unwrap();
+            let read = (store.told_at(), recovered.settled, recovered.votes_again);
+            assert_eq!(read, (None, false, None), "the store after the next loss");
         })
     });
 }

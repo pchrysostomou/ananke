@@ -30,7 +30,7 @@ use std::ops::Range;
 
 use ananke_raft::core::{Variant, Variants};
 use ananke_sim::cores::schedules::{
-    Ends, LATE, Runs, SHARED, TWICE, WORLDS, World, ends, replay, run,
+    AGAIN, BARE, Ends, LATE, Runs, SHARED, TWICE, WORLDS, World, ends, replay, run,
 };
 use ananke_sim::{seeds, sweep, verdict};
 
@@ -325,6 +325,220 @@ fn a_read_that_takes_the_round_under_way_is_caught() {
             stale as u64 > runs.tally.schedules / 20,
             "{}, {variant:?}: a read is stale on {stale} schedules only",
             LATE.name
+        );
+    }
+}
+
+/// The schedules that one seed draws in each world of [`AGAIN`].
+// D-315
+const SCHEDULES_AGAIN: u64 = 100;
+
+/// The seeds of [`AGAIN`] at any tier: 500,000 schedules in its five worlds together.
+// D-315
+const AGAIN_CAP: u64 = 1_000;
+
+/// The schedules of these seeds in each world of [`AGAIN`], with a line for each.
+// D-315
+fn swept_again(seeds: u64, variants: Variants) -> Vec<(World, Runs)> {
+    let results = sweep(seeds, |seed| {
+        AGAIN.map(|world| {
+            run(
+                world,
+                variants,
+                seed * SCHEDULES_AGAIN..(seed + 1) * SCHEDULES_AGAIN,
+            )
+        })
+    });
+    let mut worlds: Vec<_> = AGAIN.map(|world| (world, Runs::default())).into();
+    for result in results {
+        for ((_, runs), more) in worlds.iter_mut().zip(result) {
+            runs.add(more);
+        }
+    }
+    for (world, runs) in &worlds {
+        println!(
+            "{}: {} broken {:?}, first {:?}; {:?}",
+            world.name,
+            runs.broken.len(),
+            runs.kinds(),
+            runs.broken.first(),
+            runs.tally
+        );
+    }
+    worlds
+}
+
+/// A store that was built after a loss votes again once it holds its own committed fence (D-315), and no schedule breaks a
+/// group by it: one leader for a term, nothing committed is lost, no read is stale, such a store is silent before the
+/// word, and the word does not come before the store holds its fence. Beside it is asserted that the rule was at work: a
+/// leader was elected that had too few votes without those of such stores, one ran on such a store, and a leader heard a
+/// late answer of a lost store after it had heard the next one.
+// D-315: a store that was built after a loss votes again.
+#[test]
+fn no_schedule_breaks_a_group_whose_rebuilt_stores_vote_again() {
+    let run = seeds().min(AGAIN_CAP);
+    println!(
+        "cores: ANANKE_SEEDS={} ran {run} (AGAIN_CAP={AGAIN_CAP}, D-315), {SCHEDULES_AGAIN} \
+         schedules each in every world",
+        seeds()
+    );
+    let worlds = swept_again(run, Variants::default());
+    let verdicts: Vec<Result<(), String>> = worlds
+        .iter()
+        .map(|(world, runs)| match runs.broken.first() {
+            None => Ok(()),
+            Some((number, why)) => {
+                println!("{}", replay(*world, Variants::default(), *number));
+                Err(format!("{}, schedule {number}: {why}", world.name))
+            }
+        })
+        .collect();
+    verdict(&verdicts).expect("no schedule breaks a group whose rebuilt stores vote again");
+    for (world, runs) in &worlds {
+        let sum = &runs.tally;
+        assert!(
+            sum.losses > sum.schedules
+                && sum.votes_again > sum.schedules / 2
+                && sum.elected_by_told > sum.schedules / 100
+                && sum.told_leaders > sum.schedules / 100
+                && sum.overheard > 0
+                && (!world.name.contains("change") || sum.changes > sum.schedules / 20)
+                && (!world.name.contains("reads") || sum.reads > sum.schedules / 20),
+            "{}: the schedules no longer do what they are for: {sum:?}",
+            world.name
+        );
+    }
+}
+
+/// Where such stores vote again and never more than a minority of the voters is without a vote, a group goes on after
+/// each schedule: everybody hears everybody again, there is a leader, and it commits a new write.
+// D-315: a store that was built after a loss votes again.
+#[test]
+fn a_group_whose_rebuilt_stores_vote_again_goes_on() {
+    let run = seeds().min(AGAIN_CAP);
+    let results = sweep(run, |seed| {
+        let numbers = seed * SCHEDULES_AGAIN..(seed + 1) * SCHEDULES_AGAIN;
+        AGAIN.map(|world| ends(world, Variants::default(), numbers.clone()))
+    });
+    let mut verdicts = Vec::new();
+    for (at, world) in AGAIN.iter().enumerate() {
+        let went_on: u64 = results.iter().map(|ends| ends[at].went_on).sum();
+        let beyond: u64 = results.iter().map(|ends| ends[at].beyond).sum();
+        let mut wrong = results.iter().flat_map(|ends| ends[at].wrong.iter());
+        let first = wrong.next();
+        println!(
+            "{}: {went_on} groups went on, {beyond} were without a majority of votes, wrong {}, first {first:?}",
+            world.name,
+            usize::from(first.is_some()) + wrong.count()
+        );
+        verdicts.push(match first {
+            None if (went_on, beyond) == (run * SCHEDULES_AGAIN, 0) => Ok(()),
+            None => Err(format!(
+                "{}: {went_on} went on, {beyond} did not",
+                world.name
+            )),
+            Some((number, why)) => Err(format!("{}, schedule {number}: {why}", world.name)),
+        });
+    }
+    verdict(&verdicts).expect("a group whose rebuilt stores vote again goes on");
+}
+
+/// Each way to give the vote back that is short of the rule is caught in the worlds of [`AGAIN`]: the word before the
+/// commit of the fence, the word before the store holds it, and one fence for all stores of a server.
+///
+/// The fourth is a store that forgets at its start what it promised ([`Variant::ToldStorePromisesNothing`]). Chance does not
+/// show it, on 1,000 seeds either. A read is stale only where a leader's lease holds beside a later leader. On the 100,000
+/// schedules of the world with reads a lease held after 240,093 steps, and 878 stores that vote again started while another
+/// server had one. After no step was there a later leader beside it. The directed test
+/// `a_store_that_votes_again_keeps_its_promise_over_a_restart` of the library brings that about and shows the stale read.
+// D-315: a store that was built after a loss votes again.
+#[test]
+fn each_vote_that_comes_back_too_early_is_caught() {
+    let broken = [
+        (Variant::ReseededToldAtOnce, "is not committed"),
+        (
+            Variant::WordBeforeTheStoreHoldsItsFence,
+            "does not hold its fence",
+        ),
+        (
+            Variant::OneFenceForAServer,
+            "no fence stands behind its loss",
+        ),
+    ];
+    let mut quiet = Vec::new();
+    for (variant, words) in broken {
+        println!("{variant:?}");
+        let worlds = swept_again(HIGH_RATE_SHARE, Variants::of(&[variant]));
+        let caught = worlds.iter().flat_map(|(_, runs)| &runs.broken);
+        let caught = caught.filter(|(_, why)| why.contains(words)).count();
+        println!("{variant:?}: {caught} schedules say \"{words}\"");
+        if caught == 0 {
+            quiet.push(variant);
+        }
+    }
+    assert!(quiet.is_empty(), "no schedule catches {quiet:?}");
+}
+
+/// A server that lost its store answers without one for a while, or a voter is silent for long, and a change takes it out or
+/// keeps it (D-317). None of these schedules breaks the group, and after each everybody hears everybody again and the group
+/// goes on, also where such a server still has no store. The leader that asks nobody whom a change keeps stops groups for
+/// good. Beside it is asserted that changes did meet such servers: joint entries went in that take one out and that keep one,
+/// and changes were given up for one that is silent or has no store. The last is asked of the groups of three voters alone:
+/// a change to two of them needs both, and with five the others are a majority more often.
+// D-317: a change goes in once those that vote have taken an entry newer than it.
+#[test]
+fn a_change_beside_a_server_without_a_store_never_stops_a_group() {
+    let asks_nobody = Variants::of(&[Variant::AsksNobodyWhoStays]);
+    for (variants, cap) in [
+        (Variants::default(), AGAIN_CAP),
+        (asks_nobody, HIGH_RATE_SHARE),
+    ] {
+        let run = seeds().min(cap);
+        println!(
+            "cores: ANANKE_SEEDS={} ran {run} (the cap is {cap}, D-317), {SCHEDULES_AGAIN} schedules each in both worlds",
+            seeds()
+        );
+        let results = sweep(run, |seed| {
+            let numbers = seed * SCHEDULES_AGAIN..(seed + 1) * SCHEDULES_AGAIN;
+            BARE.map(|world| ends(world, variants, numbers.clone()))
+        });
+        let mut stopped = 0;
+        for (at, world) in BARE.iter().enumerate() {
+            let (mut runs, mut wrong, mut went_on) = (Runs::default(), Vec::new(), 0);
+            for ends in results.iter().map(|worlds| &worlds[at]) {
+                runs.add(ends.runs.clone());
+                wrong.extend(ends.wrong.iter().cloned());
+                went_on += ends.went_on;
+            }
+            let sum = runs.tally;
+            println!(
+                "{}, {variants:?}: {went_on} groups went on, {} stood still, {} broken; {sum:?}",
+                world.name,
+                wrong.len(),
+                runs.broken.len()
+            );
+            stopped += wrong.len();
+            if variants != Variants::default() {
+                continue;
+            }
+            if let Some((number, why)) = runs.broken.first().or(wrong.first()) {
+                println!("{}", replay(*world, variants, *number));
+                panic!("{}, schedule {number}: {why}", world.name);
+            }
+            assert_eq!(went_on, sum.schedules, "{}", world.name);
+            let needs_a_silent_one = at == 0;
+            assert!(
+                sum.kept_bare > sum.schedules / 100
+                    && sum.let_go > sum.schedules / 200
+                    && sum.went_past > sum.schedules / 30
+                    && (sum.given_up > sum.schedules / 1_000 || !needs_a_silent_one),
+                "{}: the schedules no longer do what they are for: {sum:?}",
+                world.name
+            );
+        }
+        assert!(
+            stopped > 0 || variants == Variants::default(),
+            "no group stood still where the leader asks nobody who stays"
         );
     }
 }
