@@ -2804,9 +2804,13 @@ fn a_start_says_the_word_that_a_crash_cut_from_the_trace() {
         /// The first record after the crash.
         after: usize,
     }
-    // One seed, over and over. The rebuilt server crashes at `at` and starts again, and the leader goes for good.
-    let run = |at: Option<Instant>| {
-        let mut sim = Sim::new(SimConfig::new(5));
+    // The rebuilt server crashes at `at` and starts again, and the leader goes for good. The disk takes its time, or the
+    // word would be on it and in the trace at one instant.
+    let run = |seed: u64, at: Option<Instant>| {
+        let mut slow = SimConfig::new(seed);
+        slow.fs.latency_min = Duration::from_micros(100);
+        slow.fs.latency_max = Duration::from_millis(2);
+        let mut sim = Sim::new(slow);
         let servers: Vec<NodeId> = (0..3).map(|_| sim.add_node()).collect();
         let node_of = |id: u64| servers[usize::try_from(id - 1).unwrap()];
         let config = |id| {
@@ -2831,7 +2835,7 @@ fn a_start_says_the_word_that_a_crash_cut_from_the_trace() {
         });
         spawn_server(&sim, node_of(victim), config(victim));
         let left = at.map(|at| at.duration_since(sim.now()));
-        sim.run_for(left.unwrap_or(Duration::from_secs(1)));
+        sim.run_for(left.unwrap_or(Duration::from_secs(2)));
         let after = sim.trace().len();
         if at.is_some() {
             sim.crash(node_of(leader));
@@ -2851,14 +2855,19 @@ fn a_start_says_the_word_that_a_crash_cut_from_the_trace() {
         let word = |r: &&TraceRecord| matches!(r.event, TraceEvent::RaftVotesAgain { server, restored, .. } if server == ran.victim && restored == read);
         ran.trace.iter().find(word).cloned()
     };
-    let whole = run(None);
-    let said = says(&whole, false).expect("the store is told").at;
-    // The leader is gone, so whoever is elected has the vote of the rebuilt store. It has it by a word that is not there.
-    let mut earlier = (1..=200).map(|n| run(Some(said - Duration::from_micros(10) * n)));
+    // The leader is gone, so whoever is elected has the vote of the rebuilt store. It has it by a word that is not in the
+    // trace. A crash keeps what was written and not yet synced, or loses it, and does the same at each instant of a seed.
     let led = |r: &TraceRecord| matches!(r.event, TraceEvent::RaftLeader { .. });
-    let cut =
-        earlier.find(|ran| says(ran, false).is_none() && ran.trace[ran.after..].iter().any(led));
-    let cut = cut.expect("no crash came between the word on the disk and its line");
+    let found = (5..25).find_map(|seed| {
+        let whole = run(seed, None);
+        let said = says(&whole, false)?.at;
+        let mut earlier = (1..=20).map(|n| run(seed, Some(said - Duration::from_micros(100) * n)));
+        let cut = earlier
+            .find(|ran| says(ran, false).is_none() && ran.trace[ran.after..].iter().any(led))?;
+        println!("seed {seed}: a crash cut the word that a leader said at {said:?}");
+        Some((whole, cut))
+    });
+    let (whole, cut) = found.expect("no crash came between the word on the disk and its line");
     let events: Vec<TraceEvent> = cut.trace.iter().map(|r| r.event.clone()).collect();
     invariants::no_vote_after_a_loss(&events).unwrap();
     invariants::votes_again_behind_a_fence(&events).unwrap();
