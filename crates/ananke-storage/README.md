@@ -10,7 +10,9 @@ lost fsyncs, bit rot and lost directory entries, on ten thousand seeds every nig
 production is known. `examples/bench.rs` measures it on your disk.
 
 **A store of 0.2.0 or 0.3.0 opens as it is.** Do not go from 0.2.0 to 0.3.0, though: 0.3.0
-loses the log of a store that 0.2.0 wrote, without an error. 0.4.0 reads it.
+loses the log of a store that 0.2.0 wrote, without an error. 0.4.0 reads it. 0.2.0 was withdrawn
+from crates.io, since one failed read can cost it a whole table
+([#468](https://github.com/pchrysostomou/ananke/issues/468)).
 [RELEASES.md](https://github.com/pchrysostomou/ananke/blob/main/RELEASES.md) has the details, and
 the faults that are open.
 
