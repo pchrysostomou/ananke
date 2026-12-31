@@ -54913,18 +54913,18 @@ from before the loss covers an entry that is made after that word. A server with
 has taken the entry, so they commit the fence of its next store too, in both sets. The half of the voters in force keeps
 an entry out of the log that nobody can commit yet.
 
-**What it amends.** D-315 (its open point), D-231 and D-245 (what a change waits for, and until when), D-196 (a no-op
-too).
+**What it amends.** D-315 (its open point), D-231 and D-245 (what a change waits for, and until when), D-196 (a no-op).
 
 **Turned down.**
-- *A fence for the number 0* says nothing of the new voters. (run 52997252442).
+- *A fence for the number 0* says nothing of the new voters (run 52997252442).
 - *A server that stays holds the change up until it has a store.* For good, it held up every change.
 - *One entry for all voters of a change.* A late answer covers it. Three courses stopped the group (run 53015320025).
 
 **The limit on losses.** In the new worlds no store is lost where more than a minority of a set of voters would then be
 without a vote. That is asked of each set in force and of the voters of a change under way, since no leader knows of a
-loss that nobody told it. With the sets in force alone 222 of 100,000 groups of three voters stood still (run
-53008608884), and 57 of 100,000 of five (run 53015320025).
+loss that nobody told it. With the sets in force alone 265 of 100,000 groups of three voters and 136 of five stood still
+(run 53029621382), and 222 and 57 where a server that stays without a store held the change up (runs 53008608884 and
+53015320025). The price: a change beside such a server has one loss less to spare until the server has its next store.
 
 **Open.** By reading, a user range of a node whose store was refused answers without one until a copy from its leader is
 installed, and no limit was found for that. No host with many ranges sets the switch yet.

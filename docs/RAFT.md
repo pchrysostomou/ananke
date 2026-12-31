@@ -386,9 +386,10 @@ streamed to it has got further than before. So a server that is slow but answers
 two cases only. Its answers to appends are lost while a stream that started over covers the
 same ground for ten timeouts. Or it takes longer than that to switch to a snapshot that it has
 whole. One that answers and never catches up keeps its change. Silence of a voter in force ends
-a change in one case alone (D-317, below). With the change go the learners and what the leader knew of them, a stream to one of them
-ends, and a late answer counts for nobody. The configuration in force is what it was, and the
-change's no-op stays in the log. The operator asks again if it wants the change still.
+a change in one case alone (D-317, below). With the change go the learners and what the leader
+knew of them, a stream to one of them ends, and a late answer counts for nobody. The
+configuration in force is what it was, and the change's no-op stays in the log. The operator asks
+again if it wants the change still.
 
 *A server that its configuration leaves out (D-213).* It stands for election all the
 same, until it knows that the group can do without it (thesis §4.2.2). After a change
@@ -459,7 +460,9 @@ majorities above are without it, so they commit the fence of its next store too,
 Where the others are no majority of the new voters, the change waits for that voter, and the wait
 has an end: ten maximum election timeouts after the last answer that it gave without the mark, or
 after the acceptance, the leader gives the change up, as for a server that it adds (D-245). Then the
-change that takes that voter out can go in.
+change that takes that voter out can go in. A voter whose next store takes longer than that to be
+fed ends the change as well, although it answers all the while, which a new server that is being
+fed does not. Nothing is lost by it, and the operator asks again.
 
 **Snapshots (thesis §5, SPEC §3).** A snapshot is an `Engine::checkpoint` of the state
 machine's store at an applied index, with the index, term and configuration at that
