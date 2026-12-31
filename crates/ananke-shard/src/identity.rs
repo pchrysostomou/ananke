@@ -170,7 +170,7 @@ pub async fn run<E: Environment>(
     // D-312: a vote, its answer and the word name the store that they are for.
     config.raft.names_stores = true;
     // D-316: and a store that was built after a loss votes again, once it is told so.
-    config.raft.rebuilt_stores_vote = true;
+    config.raft.rebuilt_stores_vote = rules != Variant::RebuiltStaysSilent;
     let server = pin!(crate::server::run_at(
         env.clone(),
         config,
@@ -217,6 +217,9 @@ pub enum Variant {
     /// before D-309.
     // D-309
     RebuiltByName,
+    /// Known-buggy: a store that was built after a loss never votes again, as before D-316.
+    // D-316
+    RebuiltStaysSilent,
     /// Known-buggy: the first of the three is a member as soon as it has the list, and asks nobody
     /// whether the others have it.
     // D-309
