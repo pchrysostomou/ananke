@@ -30,6 +30,7 @@ pub(super) fn level(event: &TraceEvent) -> Level {
         // An address in the configuration or in `NODE` is another node's (D-311).
         | TraceEvent::NodeElsewhere { .. }
         | TraceEvent::NodeOlder { .. }
+        | TraceEvent::NodeTwoStores { .. }
         | TraceEvent::RaftQuorumLost { .. }
         // Only the first of a range, by `ReadsRefused`.
         | TraceEvent::RaftReadsFull { .. }
@@ -141,6 +142,18 @@ pub(super) fn words(event: &TraceEvent) -> Option<String> {
         } => Some(format!(
             "node {answers} at {at} runs on an older copy of its disk: its start there is number {start}, \
              and number {known} was heard before"
+        )),
+        TraceEvent::NodeTwoStores {
+            of,
+            at,
+            count,
+            store,
+            kept_count,
+            kept,
+            ..
+        } => Some(format!(
+            "node {of} has another store by what {at} says: its store number {count} is {store:016x}, and here \
+             its store number {kept_count} is {kept:016x}"
         )),
         _ => None,
     }

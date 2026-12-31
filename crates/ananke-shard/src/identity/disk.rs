@@ -244,7 +244,8 @@ impl<E: Environment> Disk<E> {
 
     /// The names in an engine's directory, less those that stand there before the engine is opened.
     async fn contents(&self, dir: &Path) -> io::Result<Vec<std::path::PathBuf>> {
-        let mut names = self.env.fs().read_dir(dir).await?;
+        let names = self.env.fs().read_dir(dir).await;
+        let mut names = names.map_err(|error| error_while("engine", error))?;
         names.retain(|name| !name.to_str().is_some_and(before_the_engine));
         Ok(names)
     }
