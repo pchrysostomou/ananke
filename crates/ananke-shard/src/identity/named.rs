@@ -616,12 +616,10 @@ impl Book {
     /// node goes on asking there.
     // D-311
     fn answered(&mut self, at: SocketAddr, head: &Head) {
-        // D-314: an old store of a node says that the new one is not there.
+        // D-314: an old store of a node says that the new one is not there, so this is a wrong place of it too.
         let (id, own) = (head.node, self.is.node.node);
         let is_it = self.listed(id).is_none_or(|(_, store)| store == head.store);
-        if is_it {
-            self.asks.remove(&id);
-        }
+        self.asks.remove(&id);
         let wrong = |(other, place): (&u64, &SocketAddr)| {
             (*place == at && (*other != id || !is_it) && *other != own).then_some(*other)
         };
