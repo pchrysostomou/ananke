@@ -144,6 +144,19 @@ does not count, unless that one has been silent for twice the minimum election t
 that is gone does not hold up the change that takes it out. So a leader whose follower has just
 lost a store that voted loses its office if no other majority answers it.
 
+*The word keeps an index* (D-316): the one at which the store's own log ended as the word came. It is
+stored in the batch of the word, and it does not lie before the fence, since the store holds that by
+then. A start and an install into the store hand both back, and a later word never lowers the index. A
+word with no index on the disk is none: the store gives its mark again and is told anew. A start and an
+install also say the word once more in the trace (`RaftVotesAgain` with `restored`), because a crash can
+keep the first one out of the trace when it is on the disk already.
+
+*The right half of a split* on such a store takes the store's mark (SHARD.md §5, D-130) unless the split's
+entry lies behind that index. An entry behind it lies behind the fence too, so it was made after the loss,
+and no store of this server had a vote in the right half before. A word alone does not say so: a split can
+be in the log before the word comes and apply after it. A right half with a mark gets a fence and a word of
+its own, in its own log.
+
 The rest of this section holds under both rules. Until the fence is committed, and while no majority
 can form without the follower, its leader commits nothing. So a group of three whose third
 server is away waits for that server: the lost vote and that server's could together have
@@ -294,8 +307,8 @@ timeout, by its own ticks from its start, it ignores vote requests and refuses p
 as if it had just heard its leader. The marked request of a hand-over passes, as it passes
 any promise. A core that takes the place of another one in a running process, as after an
 install, is a start too. Three kinds of server have promised nothing and do not wait: one
-in term 0, which no leader has reached; one on a re-seeded store; and the right half that
-a split has just made, which has never run.
+in term 0, which no leader has reached; one on a re-seeded store that does not vote again;
+and the right half that a split has just made, which has never run.
 
 No answer lifts a promise. A follower within its promise ignores a response in a later
 term. It answers what the server sent in an earlier term, as a candidate or a leader, and
@@ -1043,7 +1056,7 @@ this section describes and which the entry decides (Stage A item 6, Q5 and Q40).
 |---|---|
 | `0 / g / 0 / hard` | current term, vote |
 | `0 / g / 0 / applied` | the applied index |
-| `0 / g / 0 / reseeded` | present on a store whose history a re-seed rebuilt, carried by every later install on it: the quarantine (§3, D-035). `1`, or `2` once a leader has told the store that its loss is settled (§1, D-212), or `3` once one has told it that it holds its fence too and votes again (D-315): where stores vote again, a `2` reads as not told; only the presence says quarantined |
+| `0 / g / 0 / reseeded` | present on a store whose history a re-seed rebuilt, carried by every later install on it: the quarantine (§3, D-035). `1`, or `2` once a leader has told the store that its loss is settled (§1, D-212), or `3` and an index in 8 bytes once one has told it that it holds its fence too and votes again (D-315, D-316): where stores vote again, a `2` and a `3` without an index read as not told; only the presence says quarantined |
 | `0 / g / 0 / incarnation` | the store incarnation (§1, D-042) |
 | `0 / g / 1 / <index: u64 BE>` | the entry: term, payload |
 | `0 / g / 2 / config` | the latest configuration entry's index and content |
