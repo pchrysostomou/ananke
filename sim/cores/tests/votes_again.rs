@@ -538,8 +538,20 @@ fn a_change_waits_for_a_majority_of_the_voters_in_force() {
         group.show()
     );
     group.settle(&[1, 2, 3, 4, 5]);
+    assert!(group.has_changed_to(1, &[1, 4, 5]), "{}", group.show());
+    group.verdict().unwrap();
+}
+
+/// A change that adds nobody waits for a majority to take its entry (D-317), and for nothing else: their answers bring the
+/// joint entry in, and no heartbeat has to come first.
+#[test]
+fn the_answers_that_a_change_waits_for_bring_it_in() {
+    let mut group = Group::again(&[1, 2, 3], &[], Variants::default());
+    group.step(1, Input::Change(ids(&[1, 2])));
+    assert!(!group.has_a_joint_entry(1), "{}", group.show());
+    group.settle(&[1, 2, 3]);
     assert!(
-        group.has_changed_to(1, &[1, 4, 5]),
+        group.has_changed_to(1, &[1, 2]),
         "the answers that a change waited for did not bring it in\n{}",
         group.show()
     );
