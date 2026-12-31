@@ -3,7 +3,9 @@
 // D-315: a store that was built after a loss votes again.
 
 use ananke_env::TraceEvent;
-use ananke_raft::invariants::{commit_majority, no_vote_after_a_loss, votes_again_behind_a_fence};
+use ananke_raft::invariants::{
+    Traced, commit_majority, no_vote_after_a_loss, votes_again_behind_a_fence,
+};
 
 /// Server 1 leads term 3, and server 2 is the one whose store is lost.
 fn lost() -> TraceEvent {
@@ -202,4 +204,99 @@ fn a_leader_on_a_rebuilt_store_is_not_asked_by_the_voters_that_the_lost_one_held
     let kept = [joint, leads(), on(1), on(3), commit];
     let why = commit_majority(&kept, 3).expect_err("the store that holds the joint entry leads");
     assert!(why.contains("joint with [2, 3, 5]"), "{why}");
+}
+
+/// The right half of a split has no word of its own. It votes on a rebuilt store where the split's entry lies behind the
+/// index that its parent's word names, and nowhere else.
+// D-316
+#[test]
+fn a_right_half_votes_without_a_word_where_the_split_lies_behind_its_parents() {
+    let word = |range, last_index| TraceEvent::RaftVotesAgain {
+        server: 2,
+        range,
+        term: 4,
+        last_index,
+    };
+    let split = |range, right, index| TraceEvent::RangeSplit {
+        range,
+        right,
+        key: b"m".to_vec().into(),
+        index,
+    };
+    let says = |range| TraceEvent::RaftReseeded { server: 2, range };
+    let gone = |range| TraceEvent::RangeRemoved {
+        range,
+        generation: 2,
+        incarnation: 1,
+        cause: ananke_env::RangeRemovedCause::Merged,
+        kept: None,
+    };
+    let yes = TraceEvent::RaftVote {
+        server: 2,
+        range: 9,
+        term: 4,
+        candidate: 3,
+        granted: true,
+        pre: false,
+    };
+    let refused = || TraceEvent::RaftRefused {
+        server: 2,
+        reason: String::new(),
+    };
+    let asked = |events: &[(u64, TraceEvent)]| {
+        let mut events = events.to_vec();
+        events.push((2, yes.clone()));
+        let traced = events
+            .iter()
+            .map(|(node, event)| Traced::new(Some(*node), event));
+        no_vote_after_a_loss(traced)
+    };
+    let right: [Vec<(u64, TraceEvent)>; 4] = [
+        vec![(2, refused()), (2, word(7, 5)), (2, split(7, 9, 6))],
+        // A crash cut the record of server 2, and another server has it.
+        vec![(2, refused()), (2, word(7, 5)), (1, split(7, 9, 6))],
+        // The parent is a right half itself, and is gone when its own right half votes.
+        vec![
+            (2, refused()),
+            (2, word(7, 5)),
+            (2, split(7, 8, 6)),
+            (2, split(8, 9, 1)),
+            (2, gone(8)),
+        ],
+        // Its store says that it was built after a loss, and it has a word of its own.
+        vec![
+            (2, refused()),
+            (2, split(7, 9, 6)),
+            (2, says(9)),
+            (2, word(9, 7)),
+        ],
+    ];
+    for events in right {
+        assert_eq!(asked(&events), Ok(()), "{events:?}");
+    }
+    let wrong: [Vec<(u64, TraceEvent)>; 5] = [
+        // The entry is the last one that the parent held as it was told, or is behind none.
+        vec![(2, refused()), (2, word(7, 6)), (2, split(7, 9, 6))],
+        vec![(2, refused()), (2, split(7, 9, 6))],
+        // The store says that it was built after a loss, and nobody has told it yet.
+        vec![
+            (2, refused()),
+            (2, word(7, 5)),
+            (2, split(7, 9, 6)),
+            (2, says(9)),
+        ],
+        // The word is that of another server, or of the store before the last loss.
+        vec![(1, refused()), (2, refused()), (1, split(7, 9, 6))],
+        vec![
+            (2, refused()),
+            (2, word(7, 5)),
+            (2, split(7, 9, 6)),
+            (2, refused()),
+        ],
+    ];
+    for events in wrong {
+        let why = asked(&events).expect_err("a vote too early");
+        let words = "gave server 3 its vote in term 4 of group 9";
+        assert!(why.contains(words), "{why}: {events:?}");
+    }
 }

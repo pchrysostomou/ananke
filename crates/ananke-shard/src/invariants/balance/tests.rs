@@ -38,9 +38,21 @@ fn stand(bootstrap: u64, records: &[TraceRecord]) -> [Loads; 2] {
     let (mut replicas, mut settled) = (BTreeMap::new(), BTreeSet::new());
     // Who left which office, or all, and each range's office of the highest term.
     let (mut left, mut offices) = (BTreeSet::new(), BTreeMap::new());
+    // D-316: the replicas, or whole nodes, of which nothing older counts, and those that since then
+    // were told or said that they stand on a rebuilt store.
+    let mut ended: BTreeSet<(u64, Option<u64>)> = BTreeSet::new();
+    let (mut told, mut said) = (BTreeSet::new(), BTreeSet::new());
     for record in records.iter().rev() {
         let on = record.node.map_or(0, |node| u64::from(node.get()));
+        let over = |server: u64, range: u64| {
+            ended.contains(&(server, None)) || ended.contains(&(server, Some(range)))
+        };
         match &record.event {
+            TraceEvent::RaftVotesAgain { server, range, .. } => {
+                if !over(*server, *range) {
+                    told.insert((*server, *range));
+                }
+            }
             TraceEvent::NodeAdded { node } => {
                 known.insert(*node);
             }
@@ -52,6 +64,7 @@ fn stand(bootstrap: u64, records: &[TraceRecord]) -> [Loads; 2] {
             }
             TraceEvent::RangeRemoved { range, .. } => {
                 left.insert((on, Some(*range)));
+                ended.insert((on, Some(*range)));
                 if !settled.contains(&on) {
                     replicas.entry((on, *range)).or_insert(false);
                 }
@@ -67,9 +80,13 @@ fn stand(bootstrap: u64, records: &[TraceRecord]) -> [Loads; 2] {
                 lost.insert(*server);
                 settled.insert(*server);
                 left.insert((*server, None));
+                ended.insert((*server, None));
             }
-            TraceEvent::RaftReseeded { server, .. } => {
+            TraceEvent::RaftReseeded { server, range } => {
                 lost.insert(*server);
+                if !over(*server, *range) {
+                    said.insert((*server, *range));
+                }
             }
             TraceEvent::RaftTerm {
                 server,
@@ -106,7 +123,10 @@ fn stand(bootstrap: u64, records: &[TraceRecord]) -> [Loads; 2] {
         let leads = leads.filter(|(_, server, out)| server == id && *out == [false, false]);
         (*id, [held.count() as u64, leads.count() as u64])
     };
-    let counts = |id: &&u64| !removed.contains(*id) && !lost.contains(*id);
+    let heals = |id: u64| {
+        told.iter().any(|(on, _)| *on == id) && !said.difference(&told).any(|(on, _)| *on == id)
+    };
+    let counts = |id: &&u64| !removed.contains(*id) && (!lost.contains(*id) || heals(**id));
     [
         known.iter().filter(counts).map(load).collect(),
         removed.iter().map(load).collect(),
@@ -608,6 +628,48 @@ fn a_node_that_lost_its_store_is_in_no_mean() {
 /// A crash can cut the record of a creation or of a deletion, and the next start names every
 /// replica that the node has.
 #[test]
+fn a_node_whose_rebuilt_stores_vote_again_counts_from_the_word_of_the_last() {
+    let says = |range| TraceEvent::RaftReseeded { server: 4, range };
+    let told = |range| TraceEvent::RaftVotesAgain {
+        server: 4,
+        range,
+        term: 2,
+        last_index: 9,
+    };
+    let lost = || TraceEvent::RaftRefused {
+        server: 4,
+        reason: String::new(),
+    };
+    // Node 4 comes back with three replicas, which is outside the band as soon as it counts.
+    let judged = |events: &[TraceEvent]| {
+        let mut script = cluster(&[[10, 10]; 4]);
+        script.at(1_010, 4, lost());
+        for range in 1..=3 {
+            script.at(1_020, 4, created(range));
+            script.at(1_020, 4, says(range));
+        }
+        for event in events {
+            script.at(1_030, 4, event.clone());
+        }
+        read(&case(4, &[LATER]), &script.tick(1_200).0).verdict()
+    };
+    let every = [told(1), told(2), told(3)];
+    assert_eq!(judged(&every[..2]), Ok(()));
+    let why = judged(&every).unwrap_err();
+    assert!(why.contains("node 4 has 3 replicas"), "{why}");
+    // It starts again and says of each what its store says: they have been told all the same.
+    let started = [every.to_vec(), vec![says(1), says(2), says(3)]].concat();
+    assert!(judged(&started).is_err());
+    // One more comes to it and is not told, and one that is not told goes.
+    let more = [every.to_vec(), vec![created(4), says(4)]].concat();
+    assert_eq!(judged(&more), Ok(()));
+    assert!(judged(&[more, vec![deleted(4)]].concat()).is_err());
+    // It loses its store again.
+    let again = [every.to_vec(), vec![lost(), created(1), says(1)]].concat();
+    assert_eq!(judged(&again), Ok(()));
+}
+
+#[test]
 fn a_start_says_which_replicas_a_node_has() {
     for (traced, stated, within) in [(12, 10, true), (8, 10, true), (10, 12, false)] {
         let mut script = cluster(&[[10, 10], [10, 10], [10, 10], [traced, 10]]);
@@ -794,6 +856,16 @@ fn the_check_agrees_with_the_second_reading_on_any_records() {
                 ),
                 17..=30 if !ends.is_empty() => {
                     (ends.swap_remove(draw(ends.len() as u64) as usize), None)
+                }
+                31..=34 => {
+                    let (term, last_index) = (1, 1);
+                    let word = TraceEvent::RaftVotesAgain {
+                        server,
+                        range,
+                        term,
+                        last_index,
+                    };
+                    (word, None)
                 }
                 _ => (role(server, range, "leader"), None),
             };

@@ -117,7 +117,8 @@ pub(crate) fn checked(view: &View, settings: &Settings) -> Vec<Action> {
                 // What leaves a node that stays goes for the balance.
                 let goes = |node: &ServerId| {
                     let node = view.nodes.get(node).copied().unwrap_or_default();
-                    (settings.drains && node.draining) || (settings.quarantine && node.reseeded)
+                    let of_a_loss = settings.quarantine && node.reseeded && !settings.heals;
+                    (settings.drains && node.draining) || of_a_loss
                 };
                 assert!(
                     goes(&from) || !range.voters.iter().any(goes),
@@ -140,7 +141,10 @@ pub(crate) fn checked(view: &View, settings: &Settings) -> Vec<Action> {
                 // Nobody who stays gives the lead to a node that would have to hand it on.
                 let [by, heir] = [from, to].map(|node| view.nodes[&node]);
                 assert!(
-                    !settings.drains || !heir.draining || by.draining || by.reseeded,
+                    !settings.drains
+                        || !heir.draining
+                        || by.draining
+                        || by.reseeded && !settings.heals,
                     "node {to} is to go and gets the lead of {id} from node {from}, which stays"
                 );
             }
@@ -163,7 +167,11 @@ pub(crate) fn checked(view: &View, settings: &Settings) -> Vec<Action> {
         }
     }
     let hangs = |node: &ServerId| hung.get(node).is_some_and(|has| *has >= settings.per_node);
-    let lost = |node: &ServerId| view.nodes.get(node).is_some_and(|node| node.reseeded);
+    // D-316: where the rebuilt stores vote again nothing has to leave such a node, so nothing waits.
+    let lost = |node: &ServerId| {
+        let reseeded = view.nodes.get(node).is_some_and(|node| node.reseeded);
+        reseeded && !settings.heals
+    };
     let quarantined = |range: &RangeView| range.voters.iter().filter(|node| lost(node)).count();
     let waits = |id: &RangeId, range: &RangeView| {
         let mut nodes = view.nodes.iter();
@@ -211,7 +219,7 @@ pub(crate) fn checked(view: &View, settings: &Settings) -> Vec<Action> {
 pub(crate) fn assert_nothing_left(view: &View, settings: &Settings) {
     let loads = loads(view);
     if settings.moves > 0 {
-        assert_no_replica_left(view, &loads);
+        assert_no_replica_left(view, &loads, settings);
     }
     assert_no_leader_left(view, &loads);
 }
@@ -249,7 +257,11 @@ fn assert_no_leader_left(view: &View, loads: &BTreeMap<ServerId, (usize, usize)>
     }
 }
 
-fn assert_no_replica_left(view: &View, loads: &BTreeMap<ServerId, (usize, usize)>) {
+fn assert_no_replica_left(
+    view: &View,
+    loads: &BTreeMap<ServerId, (usize, usize)>,
+    settings: &Settings,
+) {
     for (id, range) in &view.ranges {
         let (Some(_), true, true) = (range.leader, range.live, id.get() > 1) else {
             continue;
@@ -264,7 +276,7 @@ fn assert_no_replica_left(view: &View, loads: &BTreeMap<ServerId, (usize, usize)
                     continue;
                 }
                 assert!(
-                    !source.reseeded && !source.draining,
+                    (!source.reseeded || settings.heals) && !source.draining,
                     "at rest, {id} is still on node {from} and could go to node {to}"
                 );
                 assert!(
@@ -354,6 +366,10 @@ pub(crate) struct Events {
 struct Small {
     view: View,
     left: Events,
+    /// The nodes whose engine was built after a loss. Where their stores vote again, one that gets a
+    /// replica has one that is not told.
+    // D-316
+    rebuilt: BTreeSet<ServerId>,
 }
 
 impl Small {
@@ -369,8 +385,9 @@ impl Small {
             self.left.losses,
             self.left.freezes,
         ];
-        for node in self.view.nodes.values() {
-            key.push(u8::from(node.draining) + 2 * u8::from(node.reseeded));
+        for (id, node) in &self.view.nodes {
+            let rebuilt = u8::from(self.rebuilt.contains(id));
+            key.push(u8::from(node.draining) + 2 * u8::from(node.reseeded) + 4 * rebuilt);
         }
         for range in self.view.ranges.values() {
             key.extend([bits(&range.voters), bits(&range.leftovers)]);
@@ -409,7 +426,15 @@ impl Small {
         }
         for (id, range) in &self.view.ranges {
             if range.pending.is_some() {
-                then(&|state| end(&mut state.view, *id, true, false));
+                then(&|state| {
+                    end(&mut state.view, *id, true, false);
+                    if let Some(Pending::Move { to, .. }) = range.pending
+                        && settings.heals
+                        && state.rebuilt.contains(&to)
+                    {
+                        state.view.nodes.entry(to).or_default().reseeded = true;
+                    }
+                });
                 if self.left.failures > 0 {
                     for learner in [false, true] {
                         then(&|state| {
@@ -426,6 +451,12 @@ impl Small {
             }
             if !range.live {
                 then(&|state| range_of(&mut state.view, *id).live = true);
+            }
+        }
+        // D-316: the last replica of such a node is told that it votes again.
+        if settings.heals {
+            for (id, _) in self.view.nodes.iter().filter(|(_, node)| node.reseeded) {
+                then(&|state| state.view.nodes.entry(*id).or_default().reseeded = false);
             }
         }
         let fall = |state: &mut Self, gone: ServerId, last: bool| {
@@ -449,6 +480,7 @@ impl Small {
                     then(&|state| {
                         state.left.losses -= 1;
                         state.view.nodes.entry(gone).or_default().reseeded = true;
+                        state.rebuilt.insert(gone);
                         fall(state, gone, last);
                     });
                 }
@@ -482,7 +514,13 @@ impl Small {
 /// [`checked`]. Each state in which the policy rests has nothing left to do. And no state comes
 /// back: there are finitely many, so every run comes to rest.
 pub(crate) fn every_order(view: View, events: Events, settings: &Settings) -> usize {
-    let first = Small { view, left: events };
+    let lost = view.nodes.iter().filter(|(_, node)| node.reseeded);
+    let rebuilt = lost.map(|(id, _)| *id).collect();
+    let first = Small {
+        view,
+        left: events,
+        rebuilt,
+    };
     // Whether a state's successors have all been looked at. One that comes back before that is on
     // the way to itself.
     let mut seen = BTreeMap::from([(first.key(), false)]);

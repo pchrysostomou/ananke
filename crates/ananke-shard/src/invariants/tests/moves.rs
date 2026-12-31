@@ -791,3 +791,27 @@ fn an_office_that_ended_aloud_and_an_operator_are_asked_for_a_word() {
         assert!(said.contains("move bound: the operator"), "{said}");
     }
 }
+
+/// Two of three voters stand on rebuilt stores, so nobody leads and the operator's time stands still. Once they are told
+/// that they vote again it goes on, and a start that says once more what their stores say does not stop it.
+// D-316
+#[test]
+fn the_time_goes_on_once_the_voters_on_rebuilt_stores_are_told_that_they_vote_again() {
+    let says = |server| TraceEvent::RaftReseeded { server, range: 6 };
+    let told = |server| TraceEvent::RaftVotesAgain {
+        server,
+        range: 6,
+        term: 2,
+        last_index: 9,
+    };
+    let mut events = vec![
+        (10, OPERATOR, moved(Began)),
+        (1000, 1, says(1)),
+        (1000, 2, says(2)),
+    ];
+    assert_eq!(found_out(&events), None);
+    events.extend([(1500, 1, told(1)), (1500, 2, told(2))]);
+    assert_eq!(found_out(&events), Some(3011));
+    events.extend([(1600, 1, says(1)), (1600, 2, says(2))]);
+    assert_eq!(found_out(&events), Some(2911));
+}

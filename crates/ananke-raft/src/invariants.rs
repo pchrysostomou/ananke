@@ -2191,28 +2191,64 @@ where
 ///
 /// Where such a store votes again (D-315) it is silent from the loss to its [`TraceEvent::RaftVotesAgain`], and
 /// [`votes_again_behind_a_fence`] asks whether that one came too early. The next loss of the server ends it.
+///
+/// The right half of a split has no word of its own where it was made after the loss: the split's entry lies behind the
+/// index that the word of its parent names (D-316). It votes from its first moment, unless its store says that it was
+/// built after a loss. The split is known by the record of any node, since a crash can cut the one of the node that is
+/// asked. Without a word in the trace nothing of this applies.
 // D-212
 pub fn no_vote_after_a_loss<'a, I, T>(events: I) -> Result<(), String>
 where
     I: IntoIterator<Item = T>,
     T: Into<Traced<'a>>,
 {
+    let events: Vec<Traced<'a>> = events.into_iter().map(Into::into).collect();
+    // D-316: of each right half its parent, and the index of the split.
+    let mut splits: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+    for traced in &events {
+        if let TraceEvent::RangeSplit {
+            range,
+            right,
+            index,
+            ..
+        } = traced.event
+        {
+            splits.insert(*right, (*range, *index));
+        }
+    }
     let mut lost: BTreeSet<u64> = BTreeSet::new();
-    // D-315: the replicas on such a store that vote again, each until its server loses that store.
-    let mut again: BTreeSet<(u64, u64)> = BTreeSet::new();
+    let mut voices = Voices {
+        splits,
+        again: BTreeMap::new(),
+        marked: BTreeSet::new(),
+    };
     for traced in events {
-        let traced = traced.into();
         match traced.event {
             TraceEvent::RaftRefused { server, .. } => {
                 lost.insert(*server);
-                again.retain(|(replica, _)| replica != server);
+                voices.again.retain(|(replica, _), _| replica != server);
+                voices.marked.retain(|(replica, _)| replica != server);
             }
-            TraceEvent::RaftVotesAgain { server, range, .. } => {
-                again.insert((*server, *range));
+            TraceEvent::RaftVotesAgain {
+                server,
+                range,
+                last_index,
+                ..
+            } => {
+                voices.again.insert((*server, *range), *last_index);
+            }
+            TraceEvent::RaftReseeded { server, range } => voices.states((*server, *range)),
+            TraceEvent::RangeSplit { right, .. } => {
+                if let Some(node) = traced.node
+                    && voices.of(node, *right).is_some()
+                {
+                    voices.again.entry((node, *right)).or_insert(0);
+                }
             }
             TraceEvent::RangeRemoved { range, .. } => {
                 if let Some(node) = traced.node {
-                    again.remove(&(node, *range));
+                    voices.again.remove(&(node, *range));
+                    voices.marked.remove(&(node, *range));
                 }
             }
             TraceEvent::RaftVote {
@@ -2222,7 +2258,7 @@ where
                 candidate,
                 granted: true,
                 pre,
-            } if lost.contains(server) && !again.contains(&(*server, *range)) => {
+            } if lost.contains(server) && voices.of(*server, *range).is_none() => {
                 let what = if *pre { "pre-vote" } else { "vote" };
                 return Err(format!(
                     "a lost store: server {server} lost its store and then gave server {candidate} its {what} in term {term} of group {range}"
@@ -2233,7 +2269,7 @@ where
                 range,
                 term,
                 ..
-            } if lost.contains(server) && !again.contains(&(*server, *range)) => {
+            } if lost.contains(server) && voices.of(*server, *range).is_none() => {
                 return Err(format!(
                     "a lost store: server {server} lost its store and then led term {term} of group {range}"
                 ));
@@ -2242,6 +2278,44 @@ where
         }
     }
     Ok(())
+}
+
+/// Which replicas vote again on the stores that their servers have built since a loss.
+// D-315, D-316
+struct Voices {
+    /// Of each right half its parent, and the index of the split.
+    splits: BTreeMap<u64, (u64, u64)>,
+    /// The replicas that vote again, each with the index at which its log ended as it was told. It is 0 for one that a
+    /// split made after the loss: that one has no word, and each entry of its log is behind the loss.
+    again: BTreeMap<(u64, u64), u64>,
+    /// The replicas whose store says that it was built after a loss.
+    marked: BTreeSet<(u64, u64)>,
+}
+
+impl Voices {
+    /// The index behind which each entry in the log of `range` on `server` was made after the loss. None where the
+    /// replica does not vote.
+    fn of(&self, server: u64, range: u64) -> Option<u64> {
+        let replica = (server, range);
+        if let Some(told_at) = self.again.get(&replica) {
+            return Some(*told_at);
+        }
+        let (parent, index) = self.splits.get(&range)?;
+        // A right half has a later number than its parent, so this ends.
+        if self.marked.contains(&replica) || *parent >= range {
+            return None;
+        }
+        let told_at = self.of(server, *parent)?;
+        (*index > told_at).then_some(0)
+    }
+
+    /// `replica` says that its store was built after a loss. One that has been told says so again at each start.
+    fn states(&mut self, replica: (u64, u64)) {
+        self.marked.insert(replica);
+        if self.again.get(&replica) == Some(&0) {
+            self.again.remove(&replica);
+        }
+    }
 }
 
 /// A re-seeded store is told once that its loss is settled (D-212). The word is durable

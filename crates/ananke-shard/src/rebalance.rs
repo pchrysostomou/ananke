@@ -1638,6 +1638,35 @@ mod tests {
         }
     }
 
+    /// The same where the stores that are built after a loss vote again: nothing leaves such a node for it, each
+    /// replica that comes there keeps it out of use until that one is told, and the policy comes to rest all the same.
+    // D-316
+    #[test]
+    fn a_small_cluster_whose_rebuilt_stores_vote_again_comes_to_rest_whatever_the_order_of_events()
+    {
+        let settings = Settings {
+            heals: true,
+            ..Settings::default()
+        };
+        let none = Events::default();
+        let events = |losses, adds, drains, failures| Events {
+            losses,
+            adds,
+            drains,
+            failures,
+            ..none
+        };
+        let cases = [
+            ("two losses", 4, 2, events(2, 0, 0, 0)),
+            ("loss, add", 4, 2, events(1, 1, 0, 0)),
+            ("loss, drain, failure", 5, 1, events(1, 0, 1, 1)),
+        ];
+        for (what, nodes, user, events) in cases {
+            let states = every_order(as_splits_leave_it(nodes, user), events, &settings);
+            println!("{what}, and the stores vote again: {states} states");
+        }
+    }
+
     /// The same for leaders that have to go through a node between. First with no replica to move:
     /// a hand-over that fails, a node that crashes, and a range that is frozen on the way. Then
     /// with replicas that move, in every order in which the moves and the hand-overs end.
