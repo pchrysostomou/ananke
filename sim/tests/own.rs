@@ -41,12 +41,13 @@ const RIGHT: &str = "right";
 
 /// What the runs of the right code have to come to: how often for a hundred seeds, and on how many of them.
 /// Each is about half of what 1,000 seeds came to, or two in three where the seed's aim makes sure of it.
-const FLOORS: [(&str, u64, u64); 8] = [
+const FLOORS: [(&str, u64, u64); 9] = [
     ("elections", 200, 100),
     ("reads by a round", 8_000, 100),
     ("cuts", 700, 40),
     ("flushes", 200, 30),
     ("a node was away past a cut", 15, 15),
+    ("logs due", 15, 15),
     ("copies taken", 15, 15),
     ("copies installed", 15, 15),
     ("an old leader was asked", 25, 25),

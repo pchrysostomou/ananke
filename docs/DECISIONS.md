@@ -54644,12 +54644,12 @@ full has its code in a unit test, and no test by processes.
 **Decided 2026-12-31** as the second half of step 5 of the program that runs real nodes (D-292).
 
 **What was missing.** Every random sweep ran settings of the simulator's own: elections after 100 to 200 ms, reads by a
-lease, a copy at each threshold. No random sweep had run those of `ananke-server node`, nor a node that starts as its
-do.
+lease, a copy at each threshold. None had run those of `ananke-server node`, nor a node that starts as its do.
 
 **Decision.** `sim/own.rs`, three nodes and four clients. The seed draws what the file may say, each number at its
-default, at its least or between, and `Settings::server_config` makes the configuration, never a copy of it. A node
-starts by its file `NODE`, and the clients are the program's. Every time is counted in election timeouts of the file.
+default, at its least or between, and `Settings::server_config` makes the configuration, never a copy of it. The three
+have the same file, and no number above its default is run. A node starts by its file `NODE`, and the clients are the
+program's. Every time is counted in election timeouts of the file.
 - *Faults:* a node is killed, stands still with its clock or without, or is cut off; a link is cut one way; packets are
   late, lost or doubled.
 - *Checks:* linearizability of each key; the checks of the trace that the other sweeps ask; no write takes effect of
@@ -54662,17 +54662,19 @@ starts by its file `NODE`, and the clients are the program's. Every time is coun
   on its side of a split asks it for that key. The last third has only what is drawn. The run waits for what the trace
   says, for 20 timeouts at the most.
 
-**Why the aims.** Without them a copy was installed on 9 of 1,000 seeds (run 52957133456), and on 254 with them. The
-leader's machine stood still while the others' words did not reach it 737 times, and another node took a write 476
-times. After that one operation was sent to the old leader, one in all (run 52965399626): a client that has found the
-new leader does not ask the old one. So one client is now on the old leader's side, and an old leader was asked on 333
-of 1,000 seeds.
+**Why the aims.** Without them a copy was installed on 9 of 1,000 seeds (run 52957133456), and on 254 with them. Another
+node took a write behind a leader that stood still 476 times, and after that one operation was sent to the old leader,
+one in all (run 52965399626): a client that has found the new leader does not ask the old one. So one client is now on
+the old leader's side, and an old leader was asked on 333 of 1,000 seeds.
 
 **In time has no number of milliseconds.** The first form of that check allowed one timeout, a guess, and 5 of 1,000
 seeds were red on the right code, after 105 to 160 ms (run 52965633728). Their traces say why (run 52972696601): the
 node had up to 66 entries to apply, each behind a sync of the disk, and the record behind which it cuts waits behind
 them, as D-301 has it. So the check is the one of `sim/copies.rs`, by what the node did, and both sweeps read one rule
-(`copies::Did`). A log was due on 251 of 1,000 seeds and was cut in time each time (run 52974106584).
+(`copies::Did`). One number is left: the server looks at its logs in each tick, so it has two ticks of the file to ask
+for that record, 20 ms at the least. A log was due on 251 of 1,000 seeds and was cut in time each time (run
+52974106584). After a copy, and after a node stood still, it is due once the server goes on (a test with a trace made by
+hand).
 
 **The known-broken ways** that the sweep has to catch, on the same 200 seeds in every tier (run 52974106584). Only the
 seeds that came to the thing count, and only a run that is red with the words of the check that is meant for it.
@@ -54687,13 +54689,13 @@ commit that a follower hears of only with an entry, a second election that nobod
 write not done, and a leader that waits without end for a follower that is behind. Each is red at its check's words.
 
 **Not asked for here.** `CountOlderTermForCommit` was caught on 2 of 200 seeds, too few for a floor (D-061), and other
-sweeps catch it. `ReadTakesTheRoundUnderWay` was caught on 3 of the 67. It needs a read that comes while the answers to
-an earlier round are late, and the program's client asks first who leads, which takes the round. It stays with D-297's
-own tests. The number of waiting reads is not checked: four clients never come near 4,096, and D-295 tests that bound.
+sweeps catch it. `ReadTakesTheRoundUnderWay` was caught on 3 of the 67. The program's client asks first who leads, which
+takes the round. It stays with D-297's own tests. The number of waiting reads is not checked: four clients never come
+near 4,096, and D-295 tests that bound.
 
-**Floors.** Elections, reads by a round, cuts, copies taken and installed, flushes and both aims are asked for at every
-number of seeds. A seed that fails leaves its trace in `out/`. The five rows of the night are weighed on two machines
-(run 52976045086). The sweep's own would make its machine the heaviest, so machines 1 to 26 are divided again.
+**Floors.** Elections, reads by a round, cuts, logs that were due, copies taken and installed, flushes and both aims are
+asked for at every number of seeds. A seed that fails leaves its trace in `out/`. The five rows of the night are weighed
+on two machines (run 52976045086), and machines 1 to 26 are divided again.
 
 **Turned down.** Damage to a disk and a lost store: a piece of their own, with #495.
 

@@ -671,7 +671,11 @@ pub fn run(seed: u64, setup: Setup) -> Report {
     });
     let (run, records) = (stage.sim.run_header(), stage.sim.trace());
     let tick = Duration::from_nanos(stage.configs[0].raft.tick_nanos);
-    let logs = Logs::of(&records, &stage.nodes, &file, tick);
+    let most = (
+        STREAM_ROOM * file.snapshot_threshold,
+        STREAM_ROOM * (file.log_mib << 20),
+    );
+    let logs = Logs::of(&records, &stage.nodes, most, tick * SOON);
     let mut reached = stage.reached;
     count(&records, &mut reached);
     for (what, times) in [("copies installed", logs.installs), ("logs due", logs.due)] {
@@ -783,6 +787,8 @@ struct Log {
     /// Each time since which that was so, and what the core has done, both since the node last began to run.
     due: Vec<Instant>,
     did: Did,
+    /// The server has made a copy and has applied nothing since.
+    copied: bool,
 }
 
 /// What a trace says of the logs of the three nodes.
@@ -801,14 +807,11 @@ struct Logs {
 }
 
 impl Logs {
-    fn of(records: &[TraceRecord], nodes: &[NodeId], file: &Settings, tick: Duration) -> Self {
-        let most = (
-            STREAM_ROOM * file.snapshot_threshold,
-            STREAM_ROOM * (file.log_mib << 20),
-        );
+    /// `most` is four times a log's bounds, entries and bytes, and `soon` is [`Logs::soon`].
+    fn of(records: &[TraceRecord], nodes: &[NodeId], most: (u64, u64), soon: Duration) -> Self {
         let mut sizes = Sizes::of(records);
         let mut all = Self {
-            soon: tick * SOON,
+            soon,
             ..Self::default()
         };
         let mut logs: BTreeMap<(u64, u64), Log> = BTreeMap::new();
@@ -822,7 +825,8 @@ impl Logs {
                     continue;
                 }
             };
-            // A node that stands still or is down cuts nothing, and what it had not synced is gone.
+            // A node that stands still or is down cuts nothing. One that went down is judged again once its log
+            // has grown anew: what a start finds of its log is in no record.
             let Some(id) = nodes.iter().position(|at| *at == node) else {
                 continue;
             };
@@ -835,6 +839,7 @@ impl Logs {
                     TraceEvent::NodeCrashed { .. } => {
                         log.held.clear();
                         log.bytes = 0;
+                        log.did = Did::default();
                     }
                     TraceEvent::NodeResumed { .. } => log.look(record.at, most),
                     _ => {}
@@ -855,7 +860,7 @@ impl Logs {
     /// Judges by what the core has done until now whether `log` was cut in time wherever it was due, and
     /// begins anew.
     fn judge(&mut self, key: (u64, u64), log: &mut Log) {
-        let did = std::mem::take(&mut log.did);
+        let did = log.did.begins_anew();
         for since in std::mem::take(&mut log.due) {
             self.due += 1;
             if !did.cut_in_time(since, self.soon) {
@@ -902,7 +907,14 @@ impl Logs {
                 index,
                 ..
             } => {
-                logs.entry((server, range)).or_default().applied = index;
+                let log = logs.entry((server, range)).or_default();
+                if std::mem::take(&mut log.copied) {
+                    // A server that makes a copy cuts nothing and applies nothing, and it reads the copy back
+                    // before its core has the word. So what is due is due from this entry on.
+                    self.judge((server, range), log);
+                    log.due.extend(log.over.map(|_| record.decided));
+                }
+                log.applied = index;
                 ((server, range), None)
             }
             TraceEvent::RaftCompacted {
@@ -929,11 +941,7 @@ impl Logs {
                 taken: true,
                 ..
             } => {
-                // A server that makes a copy cuts nothing and applies nothing. So what is due is due from
-                // now on.
-                let log = logs.entry((server, range)).or_default();
-                self.judge((server, range), log);
-                log.due.extend(log.over.map(|_| record.at));
+                logs.entry((server, range)).or_default().copied = true;
                 return;
             }
             TraceEvent::RaftTerm { server, range, .. }
@@ -1087,5 +1095,92 @@ impl Report {
         let export = Export::new(&ananke_shard::frame::studio);
         let trace = self.run.to_moirae(&self.records, &export);
         trace.expect("the trace exports to moirae v2")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a trace says of a log of node 1 that has six entries where four are the most. All six are
+    /// committed, and the first is applied. Then comes `stops`. From 100 ms on the node applies one entry each
+    /// ten milliseconds. The seventh is committed at `seventh`, the eighth at 140 ms, and the log is cut at
+    /// `cut`.
+    fn trace(stops: &[(u64, TraceEvent)], seventh: u64, cut: u64) -> Logs {
+        let (server, range, term) = (1, FIRST_USER_RANGE, 1);
+        let append = |index| TraceEvent::RaftAppend {
+            server,
+            range,
+            index,
+            entry_term: term,
+            hash: 0,
+        };
+        let apply = |index| TraceEvent::RaftApply {
+            server,
+            range,
+            index,
+            entry_term: term,
+            hash: 0,
+            key: None,
+            effect: ApplyEffect::Applied,
+        };
+        let commit = |index| TraceEvent::RaftCommit {
+            server,
+            range,
+            term,
+            index,
+        };
+        let through = 6;
+        let compacted = TraceEvent::RaftCompacted {
+            server,
+            range,
+            through,
+        };
+        let mut all: Vec<_> = (1..=6).map(|index| (0, append(index))).collect();
+        all.extend([(1, commit(6)), (2, apply(1))]);
+        all.extend(stops.iter().cloned());
+        all.extend((2..=8).map(|index| (80 + 10 * index, apply(index))));
+        all.extend([(seventh, append(7)), (seventh, commit(7))]);
+        all.extend([(140, append(8)), (140, commit(8)), (cut, compacted)]);
+        all.sort_by_key(|(at, _)| *at);
+        let node = NodeId::new(0);
+        let record = |(ms, event)| {
+            let at = Instant::ZERO + Duration::from_millis(ms);
+            TraceRecord {
+                at,
+                decided: at,
+                node: Some(node),
+                event,
+            }
+        };
+        let all: Vec<_> = all.into_iter().map(record).collect();
+        Logs::of(&all, &[node], (4, u64::MAX), Duration::from_millis(20))
+    }
+
+    /// A server cuts behind a record that waits for what is committed when it asks. If it made a copy, it asks
+    /// once its core has the word of the copy, so after what is applied next and behind the seventh entry. If
+    /// it stood still, it knew before that six are committed, and the record waits for those alone. A cut that
+    /// comes later is late.
+    #[test]
+    fn a_log_is_due_once_its_server_goes_on_and_by_what_it_knew_to_be_committed() {
+        let node = NodeId::new(0);
+        let copied = TraceEvent::RaftSnapshot {
+            server: 1,
+            range: FIRST_USER_RANGE,
+            last_index: 1,
+            last_term: 1,
+            taken: true,
+        };
+        let stood = [
+            (3, TraceEvent::NodePaused { node }),
+            (90, TraceEvent::NodeResumed { node }),
+        ];
+        for (stops, seventh, cut) in [(&[(3, copied)][..], 50, 155), (&stood, 130, 145)] {
+            let right = trace(stops, seventh, cut);
+            assert_eq!(right.late, [], "cut in time after {stops:?}");
+            assert_eq!(right.due, 2, "due again after {stops:?}");
+            let late = trace(stops, seventh, cut + 10).late;
+            assert_eq!(late, [(1, FIRST_USER_RANGE)], "too late after {stops:?}");
+        }
     }
 }

@@ -348,6 +348,16 @@ pub(crate) struct Did {
 }
 
 impl Did {
+    /// Gives what the core did until now and begins anew. How far it had committed it still knows.
+    pub(crate) fn begins_anew(&mut self) -> Self {
+        let last = self.commits.iter().copied().max_by_key(|&(_, index)| index);
+        let next = Self {
+            commits: last.into_iter().collect(),
+            ..Self::default()
+        };
+        std::mem::replace(self, next)
+    }
+
     /// Takes note of what `record` says of this core.
     pub(crate) fn note(&mut self, record: &TraceRecord) {
         let step = (record.decided, record.at);
