@@ -8693,6 +8693,88 @@ mod tests {
         }
     }
 
+    /// The server's half of D-312. A request for a vote leaves with the number of the store in the table, and one that
+    /// names no store leaves as it is. The core hears the answer and the word that are for that store, and once another
+    /// store stands in the table neither of them.
+    #[test]
+    fn a_host_names_its_store_to_whom_it_asks_and_hears_only_what_is_for_that_store() {
+        use ananke_env::sim::{Sim, SimConfig};
+        const R2: RangeId = RangeId(2);
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node_id = sim.add_node();
+        let env = sim.env(node_id);
+        let finished = Arc::new(Mutex::new(false));
+        env.clone().spawn("test", {
+            let (env, finished) = (env.clone(), finished.clone());
+            async move {
+                let mut host = install_host(&env, 28, NodeVariants::correct()).await;
+                host.raft.names_stores = true;
+                let mine = lock(&host.stores)[&R2].incarnation();
+                let ask = |asker| Message::RequestVote {
+                    term: 3,
+                    last_index: 28,
+                    last_term: 2,
+                    transfer: false,
+                    asker,
+                };
+                let mut named = ask(Some(Incarnation(0)));
+                host.stamp(R2, &mut named);
+                assert_eq!(
+                    named,
+                    ask(Some(Incarnation(mine))),
+                    "the number of the store that asks"
+                );
+                let mut bare = ask(None);
+                host.stamp(R2, &mut bare);
+                assert_eq!(bare, ask(None), "a request without a number");
+                let yes = |store| Message::RequestVoteResponse {
+                    term: 3,
+                    granted: true,
+                    asker: Some(Incarnation(store)),
+                };
+                let word = |store| Message::SettledAppend {
+                    store: Incarnation(store),
+                    term: 3,
+                    prev_index: 28,
+                    prev_term: 2,
+                    entries: Vec::new(),
+                    commit: 28,
+                    sent: 0,
+                };
+                let takes = |message| match host.heard(R2, message) {
+                    Some(Message::AppendEntries { settled, .. }) => settled,
+                    other => panic!("an append is heard in any case, and not as {other:?}"),
+                };
+                assert_eq!(
+                    host.heard(R2, yes(mine)),
+                    Some(yes(mine)),
+                    "the answer for this store"
+                );
+                assert!(takes(word(mine)), "the word for this store is not taken");
+                let before = mine + 1;
+                assert_eq!(
+                    host.heard(R2, yes(before)),
+                    None,
+                    "a yes for another store is heard"
+                );
+                assert!(!takes(word(before)), "the word for another store is taken");
+                lock(&host.stores).remove(&R2);
+                assert_eq!(
+                    host.heard(R2, yes(mine)),
+                    None,
+                    "a yes for a store that is gone is heard"
+                );
+                assert!(
+                    !takes(word(mine)),
+                    "the word for a store that is gone is taken"
+                );
+                *lock(&finished) = true;
+            }
+        });
+        sim.run_for(Duration::from_secs(1));
+        assert!(*lock(&finished), "the test ran to its end");
+    }
+
     /// A live replica with its task and store applied through `held`.
     async fn install_host(
         env: &ananke_env::sim::SimEnv,
@@ -9670,7 +9752,8 @@ mod tests {
             last_index: 11,
             last_term: 1,
             transfer,
-            asker: None,
+            // D-312: the placeholder gives the number back.
+            asker: Some(Incarnation(77)),
         };
         // What the maker read, and the steps that were taken, in their order.
         let steps: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -9812,7 +9895,7 @@ mod tests {
                                 let Message::RequestVoteResponse {
                                     term,
                                     granted,
-                                    asker: None,
+                                    asker: Some(Incarnation(77)),
                                 } = tagged.frame.message
                                 else {
                                     panic!("an answer to a candidate: {tagged:?}")
