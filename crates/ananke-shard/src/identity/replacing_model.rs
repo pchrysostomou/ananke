@@ -38,12 +38,22 @@ enum Engine {
 }
 
 /// A machine's disk, and whether its replicas are settled. The store 0 is a blank one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Disk {
     store: u8,
     member: bool,
     settled: bool,
     list: List,
+}
+
+/// In one number each: a world has many of them, and is hashed once for each way to it.
+impl Hash for Disk {
+    fn hash<H: Hasher>(&self, to: &mut H) {
+        let [one, two, three] = self.list;
+        let is = u8::from(self.member) + 2 * u8::from(self.settled);
+        let all = [self.store, is, one.0, one.1, two.0, two.1, three.0, three.1];
+        to.write_u64(u64::from_le_bytes(all));
+    }
 }
 
 const BLANK: Disk = Disk {
@@ -77,7 +87,7 @@ struct Machine {
 }
 
 /// A `Take` that was said once.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Taking {
     node: u8,
     store: u8,
@@ -87,6 +97,41 @@ struct Taking {
     to: u8,
     /// It was said before a member was filled again.
     before: bool,
+}
+
+impl Hash for Taking {
+    fn hash<H: Hasher>(&self, to: &mut H) {
+        let [one, two, three] = self.list;
+        let all = [
+            self.store, self.to, one.0, one.1, two.0, two.1, three.0, three.1,
+        ];
+        to.write_u64(u64::from_le_bytes(all));
+        to.write_u8(4 * self.node + 2 * u8::from(self.gone) + u8::from(self.before));
+    }
+}
+
+/// What the functions under test have said, by what they were asked. None of them has a state, and the same
+/// question comes in very many worlds.
+#[derive(Default)]
+struct Known {
+    hears: BTreeMap<u64, (Vec<Action>, bool)>,
+    asked: BTreeMap<u64, Answer>,
+    brings: BTreeMap<u64, lists::Brings>,
+}
+
+fn key(of: &impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    of.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// What `says` gives for what is `asked`, or gave before.
+fn known<'a, T>(
+    before: &'a mut BTreeMap<u64, T>,
+    asked: &impl Hash,
+    says: impl FnOnce() -> T,
+) -> &'a T {
+    before.entry(key(asked)).or_insert_with(says)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -232,19 +277,21 @@ fn here(disk: &Disk) -> Here {
 
 impl Taking {
     /// What the member of `disk` says to it, by the rules of the node.
-    fn asks(&self, node: u8, disk: &Disk, rules: Variant) -> Answer {
-        let from = Disk {
-            store: self.store,
-            list: self.list,
-            ..BLANK
-        };
-        let take = Take {
-            question: 1,
-            gone: self.gone,
-        };
-        let head = head(self.node, &from);
-        let unsettled = Some(u32::from(!disk.settled));
-        asked(&file(node, disk), unsettled, "-", &head, &take, rules)
+    fn asks<'a>(&self, said: &'a mut Known, node: u8, disk: &Disk, rules: Variant) -> &'a Answer {
+        known(&mut said.asked, &(self, node, disk), || {
+            let from = Disk {
+                store: self.store,
+                list: self.list,
+                ..BLANK
+            };
+            let take = Take {
+                question: 1,
+                gone: self.gone,
+            };
+            let head = head(self.node, &from);
+            let unsettled = Some(u32::from(!disk.settled));
+            asked(&file(node, disk), unsettled, "-", &head, &take, rules)
+        })
     }
 }
 
@@ -316,12 +363,6 @@ impl World {
             by_mishap: false,
             fault: None,
         }
-    }
-
-    fn key(&self) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        self.hash(&mut hasher);
-        hasher.finish()
     }
 
     /// What the member at `from` answers now to the open question of the machine `to`.
@@ -456,14 +497,14 @@ impl World {
     }
 
     /// Everything that can happen next by itself.
-    fn next(&self, scene: &Scene) -> Vec<(Happens, World)> {
+    fn next(&self, scene: &Scene, known: &mut Known) -> Vec<(Happens, World)> {
         let mut worlds = Vec::new();
         for (at, machine) in self.machines.iter().enumerate() {
             if machine.does != Does::Nothing {
-                self.goes_on(scene, at, &mut worlds);
+                self.goes_on(scene, known, at, &mut worlds);
             }
             if machine.serves() {
-                self.serves(scene, at, &mut worlds);
+                self.serves(scene, known, at, &mut worlds);
             }
         }
         worlds
@@ -531,14 +572,26 @@ impl World {
 
     /// A machine with an order hears answers. It does something only behind the last one that it needs, so
     /// they come together, and the state in between is none of its own.
-    fn goes_on(&self, scene: &Scene, at: usize, worlds: &mut Vec<(Happens, World)>) {
+    fn goes_on(
+        &self,
+        scene: &Scene,
+        said: &mut Known,
+        at: usize,
+        worlds: &mut Vec<(Happens, World)>,
+    ) {
         let machine = &self.machines[at];
-        let mut asks = self.clone();
-        asks.machines[at].does = Does::Asks;
-        asks.opens(at);
-        let mut again = self.clone();
-        if again.says(at, &machine.steps(scene.rules).second(1)) {
-            worlds.push((Happens::AsksAgain(at), again));
+        let asks = || {
+            let mut asks = self.clone();
+            asks.machines[at].does = Does::Asks;
+            asks.opens(at);
+            asks
+        };
+        let again = machine.steps(scene.rules).second(1);
+        let take = |it: &Action| matches!(it, Action::Send(_, Packet::Take(_)));
+        if again.iter().any(take) {
+            let mut world = self.clone();
+            world.says(at, &again);
+            worlds.push((Happens::AsksAgain(at), world));
         }
         // In S3 one answer by a newer list is enough to go back to S1.
         let one = scene.rules == Variant::AsksOne || machine.does == Does::Takes;
@@ -547,37 +600,39 @@ impl World {
             let others = machine.open.iter().filter(|other| other.0 > it.0);
             others.map(|other| vec![*it, *other])
         });
+        let me = (at, machine.node, machine.disk, machine.does);
+        let me = (me, machine.gone, machine.drawn);
         for answers in alone.chain(pairs) {
-            let mut steps = machine.steps(scene.rules);
-            let fresh = 10 * (at as u64 + 1) + u64::from(machine.drawn);
-            let actions = answers.iter().map(|(node, disk)| {
-                let actions = steps.hears(&head(*node, disk), &here(disk), fresh);
-                (actions, steps.takes)
+            let (actions, takes) = known(&mut said.hears, &(me, &answers), || {
+                let mut steps = machine.steps(scene.rules);
+                let fresh = 10 * (at as u64 + 1) + u64::from(machine.drawn);
+                let mut says = (Vec::new(), steps.takes);
+                for (node, disk) in &answers {
+                    if says.0.is_empty() {
+                        let actions = steps.hears(&head(*node, disk), &here(disk), fresh);
+                        says = (actions, steps.takes);
+                    }
+                }
+                says
             });
-            let Some((actions, takes)) = actions.reduce(|last, next| match last.0.is_empty() {
-                true => next,
-                false => last,
-            }) else {
-                continue;
-            };
             if !actions.is_empty() {
-                worlds.extend(self.does(scene, at, &actions));
+                worlds.extend(self.does(scene, at, actions));
             } else if machine.does == Does::Takes && !takes {
-                worlds.push((Happens::Hears(at), asks.clone()));
+                worlds.push((Happens::Hears(at), asks()));
             }
         }
-        for (by, no) in self.refusals(scene, at) {
+        for (by, no) in self.refusals(scene, said, at) {
             let mut steps = machine.steps(scene.rules);
             let from = &self.machines[by];
             steps.refused(&head(from.node, &from.disk), &no);
             if !steps.takes {
-                worlds.push((Happens::IsRefused(at, by), asks.clone()));
+                worlds.push((Happens::IsRefused(at, by), asks()));
             }
         }
     }
 
     /// Who says no now to what the machine `at` says in S3.
-    fn refusals(&self, scene: &Scene, at: usize) -> Vec<(usize, Refused)> {
+    fn refusals(&self, scene: &Scene, said: &mut Known, at: usize) -> Vec<(usize, Refused)> {
         let machine = &self.machines[at];
         let mut all = Vec::new();
         for (by, from) in self.machines.iter().enumerate() {
@@ -588,7 +643,8 @@ impl World {
             if take.to != from.disk.store {
                 continue;
             }
-            if let Answer::Refuses(why) = take.asks(from.node, &from.disk, scene.rules) {
+            if let Answer::Refuses(why) = take.asks(said, from.node, &from.disk, scene.rules) {
+                let why = *why;
                 all.push((by, Refused { question: 1, why }));
             }
         }
@@ -596,13 +652,19 @@ impl World {
     }
 
     /// A member hears a `Take`, the list of another one, or that its replicas have their word.
-    fn serves(&self, scene: &Scene, at: usize, worlds: &mut Vec<(Happens, World)>) {
+    fn serves(
+        &self,
+        scene: &Scene,
+        said: &mut Known,
+        at: usize,
+        worlds: &mut Vec<(Happens, World)>,
+    ) {
         let machine = &self.machines[at];
         let (own, disk) = (usize::from(machine.node) - 1, machine.disk);
         for take in self.takes.iter().filter(|take| take.to == disk.store) {
-            if let Answer::Writes(file) = take.asks(machine.node, &disk, scene.rules) {
+            if let Answer::Writes(file) = take.asks(said, machine.node, &disk, scene.rules) {
                 let mut world = self.clone();
-                let list = list(&file);
+                let list = list(file);
                 let place = usize::from(take.node) - 1;
                 if (0..3).any(|other| other != place && disk.list[other] != take.list[other]) {
                     world.fault = Some("a Take lands that was decided on an older list");
@@ -616,14 +678,17 @@ impl World {
             if by == at || !other.serves() {
                 continue;
             }
-            let brings = lists::brings(
-                machine.node.into(),
-                &places(&file(machine.node, &disk)),
-                &Places::new(),
-                &head(other.node, &other.disk),
-                &here(&other.disk),
-                scene.rules,
-            );
+            let asked = (machine.node, disk, other.node, other.disk);
+            let brings = known(&mut said.brings, &asked, || {
+                lists::brings(
+                    machine.node.into(),
+                    &places(&file(machine.node, &disk)),
+                    &Places::new(),
+                    &head(other.node, &other.disk),
+                    &here(&other.disk),
+                    scene.rules,
+                )
+            });
             if brings.ends.is_some() {
                 let mut world = self.clone();
                 world.machines[at].ended = true;
@@ -699,7 +764,7 @@ impl World {
     }
 
     /// Where nothing more happens, each order that waits says for what, and it is so.
-    fn waits(&self, scene: &Scene) -> Result<usize, &'static str> {
+    fn waits(&self, scene: &Scene, said: &mut Known) -> Result<usize, &'static str> {
         let mut waiting = 0;
         for (at, machine) in self.machines.iter().enumerate() {
             if machine.does == Does::Nothing {
@@ -724,7 +789,7 @@ impl World {
             if self.landed(machine) {
                 return Err("both others have the new store, and it does not get its place");
             }
-            for (by, no) in self.refusals(scene, at) {
+            for (by, no) in self.refusals(scene, said, at) {
                 let from = &self.machines[by];
                 steps.refused(&head(from.node, &from.disk), &no);
             }
@@ -822,40 +887,42 @@ fn goes_round(steps: &BTreeMap<u64, Vec<(u64, bool)>>) -> Option<&'static str> {
 /// Every world of `scene`, up to the first fault.
 fn explore(scene: &Scene) -> Seen {
     let start = World::new(scene);
-    let mut from: BTreeMap<u64, Option<(u64, Happens)>> = BTreeMap::from([(start.key(), None)]);
+    let start = (key(&start), start);
+    let mut from: BTreeMap<u64, Option<(u64, Happens)>> = BTreeMap::from([(start.0, None)]);
     let (mut seen, mut layer) = (Seen::default(), vec![start]);
     let mut steps: BTreeMap<u64, Vec<(u64, bool)>> = BTreeMap::new();
+    let mut said = Known::default();
     while !layer.is_empty() && from.len() < MOST {
         let mut behind = Vec::new();
-        for world in &layer {
-            let key = world.key();
-            let mut more = world.next(scene);
-            more.iter_mut().for_each(|it| it.1.forgets(scene.rules));
+        for (at, world) in &layer {
+            let at = *at;
+            let mut more = world.next(scene, &mut said);
+            let alone = more.len();
+            world.mishaps(scene, &mut more);
+            let more = more.into_iter().map(|(happens, mut next)| {
+                next.forgets(scene.rules);
+                (key(&next), happens, next)
+            });
+            let more: Vec<(u64, Happens, World)> = more.collect();
+            // What happens by itself and changes something.
+            let goes = more[..alone].iter().filter(|it| it.0 != at);
             let mut fault = None;
-            if more.iter().all(|(_, next)| next == world) {
-                match world.waits(scene) {
+            if goes.clone().next().is_none() {
+                match world.waits(scene, &mut said) {
                     Ok(waiting) => seen.waits += usize::from(waiting > 0),
-                    Err(why) => fault = Some((key, why)),
+                    Err(why) => fault = Some((at, why)),
                 }
             }
-            let own =
-                |(happens, _): &&(Happens, World)| !matches!(happens, Happens::EndsBehindAWrite(_));
-            let own = more.iter().filter(own).filter(|(_, next)| next != world);
-            steps.insert(
-                key,
-                own.map(|(_, next)| (next.key(), world.rises(scene, next)))
-                    .collect(),
-            );
-            world.mishaps(scene, &mut more);
-            for (happens, mut next) in more {
-                next.forgets(scene.rules);
-                let to = next.key();
+            let own = goes.filter(|it| !matches!(it.1, Happens::EndsBehindAWrite(_)));
+            let own = own.map(|(to, _, next)| (*to, world.rises(scene, next)));
+            steps.insert(at, own.collect());
+            for (to, happens, next) in more {
                 if fault.is_some() || from.contains_key(&to) {
                     continue;
                 }
-                from.insert(to, Some((key, happens)));
+                from.insert(to, Some((at, happens)));
                 fault = next.fault(scene).map(|why| (to, why));
-                behind.push(next);
+                behind.push((to, next));
             }
             seen.worlds = from.len();
             if let Some((mut key, why)) = fault {
@@ -894,68 +961,107 @@ fn scene(nodes: &'static [u8], orders: u8, wipes: u8, counts: u8) -> Scene {
     }
 }
 
-/// The right rules, each scene tried whole. A model that stops at its first world would find no fault either,
-/// so each has a least number of worlds. Two orders with two lost disks have more than 400,000 worlds and are
-/// left out.
-#[test]
-fn no_order_of_events_gives_one_place_to_two_stores() {
-    let word = |scene| Scene {
-        word: true,
-        ..scene
-    };
-    let filled = |scene| Scene {
+fn filled(scene: Scene) -> Scene {
+    Scene {
         refills: 1,
         ..scene
-    };
-    let mut wrong = Vec::new();
-    for (name, scene, least) in [
-        ("one order", scene(ONE, 1, 0, 2), 15),
-        ("a lost disk", scene(ONE, 1, 1, 3), 400),
-        ("two lost disks", scene(ONE, 2, 2, 3), 12_000),
-        ("typed again, a lost disk", scene(ONE, 2, 1, 3), 600),
-        ("the word, a lost disk", word(scene(ONE, 2, 1, 3)), 9_000),
-        ("two machines", scene(TWO_MACHINES, 1, 0, 3), 1_700),
-        (
-            "two machines, a lost disk",
-            scene(TWO_MACHINES, 1, 1, 3),
-            72_000,
-        ),
-        ("two orders", scene(TWO_ORDERS, 1, 0, 3), 400),
-        (
-            "two orders, a lost disk",
-            scene(TWO_ORDERS, 1, 1, 3),
-            40_000,
-        ),
-        (
-            "two orders, the word",
-            word(scene(TWO_ORDERS, 1, 0, 3)),
-            1_800,
-        ),
-        (
-            "two orders, one at two machines",
-            scene(BOTH, 1, 0, 3),
-            112_000,
-        ),
-        ("one order, filled again", filled(scene(ONE, 1, 0, 2)), 30),
-        (
-            "a lost disk, filled again",
-            filled(scene(ONE, 1, 1, 3)),
-            1_000,
-        ),
-        (
-            "two orders, filled again",
-            filled(scene(TWO_ORDERS, 1, 0, 3)),
-            1_000,
-        ),
-    ] {
-        let seen = explore(&scene);
-        println!("{name}: {seen:?}");
+    }
+}
+
+/// The right rules. Each scene is tried whole, by a test of its own, so that they run side by side.
+mod no_order_of_events_gives_one_place_to_two_stores {
+    use super::*;
+
+    /// A model that stops at its first world would find no fault either, and one that loses a kind of event has
+    /// fewer of them. So each scene has a least number of worlds, close below what it had. Two orders with two
+    /// lost disks have more than 400,000 worlds and are left out.
+    fn tried(scene: &Scene, least: usize) {
+        let seen = explore(scene);
+        println!("{seen:?}");
         let fault = seen.fault.or(seen.round);
-        if fault.is_some() || !seen.whole || seen.worlds < least {
-            wrong.push(format!("{name}, {least} worlds at least: {seen:?}"));
+        let whole = seen.whole && seen.worlds >= least;
+        assert!(
+            fault.is_none() && whole,
+            "{least} worlds at least: {seen:?}"
+        );
+    }
+
+    fn word(scene: Scene) -> Scene {
+        Scene {
+            word: true,
+            ..scene
         }
     }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    #[test]
+    fn one_order() {
+        tried(&scene(ONE, 1, 0, 2), 16);
+    }
+
+    #[test]
+    fn a_lost_disk() {
+        tried(&scene(ONE, 1, 1, 3), 580);
+    }
+
+    #[test]
+    fn two_lost_disks() {
+        tried(&scene(ONE, 2, 2, 3), 21_900);
+    }
+
+    #[test]
+    fn typed_again_a_lost_disk() {
+        tried(&scene(ONE, 2, 1, 3), 830);
+    }
+
+    #[test]
+    fn the_word_a_lost_disk() {
+        tried(&word(scene(ONE, 2, 1, 3)), 29_300);
+    }
+
+    #[test]
+    fn two_machines() {
+        tried(&scene(TWO_MACHINES, 1, 0, 3), 2_370);
+    }
+
+    #[test]
+    fn two_machines_a_lost_disk() {
+        tried(&scene(TWO_MACHINES, 1, 1, 3), 124_900);
+    }
+
+    #[test]
+    fn two_orders() {
+        tried(&scene(TWO_ORDERS, 1, 0, 3), 570);
+    }
+
+    #[test]
+    fn two_orders_a_lost_disk() {
+        tried(&scene(TWO_ORDERS, 1, 1, 3), 73_600);
+    }
+
+    #[test]
+    fn two_orders_the_word() {
+        tried(&word(scene(TWO_ORDERS, 1, 0, 3)), 2_620);
+    }
+
+    #[test]
+    fn two_orders_one_at_two_machines() {
+        tried(&scene(BOTH, 1, 0, 3), 205_400);
+    }
+
+    #[test]
+    fn one_order_filled_again() {
+        tried(&filled(scene(ONE, 1, 0, 2)), 125);
+    }
+
+    #[test]
+    fn a_lost_disk_filled_again() {
+        tried(&filled(scene(ONE, 1, 1, 3)), 4_390);
+    }
+
+    #[test]
+    fn two_orders_filled_again() {
+        tried(&filled(scene(TWO_ORDERS, 1, 0, 3)), 7_960);
+    }
 }
 
 /// Two machines that both run as node 3 each take a higher count than the other has given, for ever. That is by
@@ -981,10 +1087,6 @@ fn each_rule_of_a_replace_is_needed() {
     let written = "a store has its place, and one of the others has not written it";
     let gone = "a member has no engine";
     let waits = "both others have the new store, and it does not get its place";
-    let filled = |scene| Scene {
-        refills: 1,
-        ..scene
-    };
     let mut wrong = Vec::new();
     for (rules, scene, why) in [
         (
