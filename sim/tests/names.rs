@@ -12,6 +12,7 @@ use ananke_raft::store::{KeyPrefix, PURPOSE_CONFIG, PURPOSE_META};
 use ananke_shard::identity::Variant;
 use ananke_shard::invariants::all_for_moves;
 use ananke_shard::range::RangeId;
+use ananke_sim::ranges::FIRST_RANGE;
 use ananke_sim::{names, raft, seeds, sweep};
 use bytes::Bytes;
 
@@ -242,4 +243,26 @@ fn a_node_that_cannot_write_its_node_file_ends_and_says_no_more() {
         failed, 0,
         "the right node, {failed} of {all} seeds: {first}"
     );
+}
+
+/// Once a leader has settled the loss of a store, all that it sends the new one names it, heartbeats too. The
+/// node hears its leader in them as in any other append, and does not ask whether its replica was removed.
+// D-312
+#[test]
+fn a_node_with_a_rebuilt_store_hears_its_leader_in_packets_that_name_the_store() {
+    let (failed, all, first) = failing(seeds(), |seed| {
+        let ran = names::rebuilt(seed);
+        let named = BTreeSet::from(["one that names the store"]);
+        let heard = ran.words.get(&FIRST_RANGE);
+        if heard != Some(&named) {
+            return Err(format!("seed {seed}: the appends to it are {heard:?}"));
+        }
+        if let Some(question) = ran.asked.first() {
+            return Err(format!(
+                "seed {seed}: its leaders speak to it, and it asks whether a replica was removed: {question:?}"
+            ));
+        }
+        all_for_moves(&ran.records).map_err(|why| format!("seed {seed}: {why}"))
+    });
+    assert_eq!(failed, 0, "{failed} of {all} seeds: {first}");
 }

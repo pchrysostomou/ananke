@@ -362,6 +362,7 @@ fn figure_7_votes_follow_last_term_then_length() {
                     last_index: leader_terms.len() as Index,
                     last_term: *leader_terms.last().unwrap(),
                     transfer: false,
+                    asker: None,
                 },
             });
             let grant = out.iter().any(|o| {
@@ -405,6 +406,7 @@ fn figure_7_votes_follow_last_term_then_length() {
                 last_index: f.len() as Index,
                 last_term: *f.last().unwrap(),
                 transfer: false,
+                asker: None,
             },
         });
         let grant = out.iter().any(|o| {
@@ -694,6 +696,7 @@ fn stale_requests_do_not_reset_the_election_timer() {
                     last_index: 0,
                     last_term: 0,
                     transfer: false,
+                    asker: None,
                 },
             });
             assert!(
@@ -702,7 +705,8 @@ fn stale_requests_do_not_reset_the_election_timer() {
                     Output::Send {
                         message: Message::RequestVoteResponse {
                             term: 5,
-                            granted: false
+                            granted: false,
+                            ..
                         },
                         ..
                     }
@@ -840,6 +844,7 @@ fn a_higher_term_steps_a_leader_down_and_a_stale_response_is_ignored() {
                 last_index: 1,
                 last_term: term,
                 transfer: false,
+                asker: None,
             },
         },
     );
@@ -1645,6 +1650,7 @@ fn a_core_says_before_a_tick_whether_it_ends_the_office() {
                         Message::RequestVoteResponse {
                             term: core.term(),
                             granted,
+                            asker: None,
                         },
                     ] {
                         core.step(Input::Message {
@@ -1985,6 +1991,7 @@ fn a_follower_that_heard_from_its_leader_ignores_a_vote_request() {
         last_index: cluster.log(s(2)).len() as Index,
         last_term: term,
         transfer: false,
+        asker: None,
     };
     cluster.step(
         s(2),
@@ -2731,6 +2738,7 @@ fn a_new_leader_starts_with_every_follower_able() {
             message: Message::RequestVoteResponse {
                 term: term + 1,
                 granted: false,
+                asker: None,
             },
         },
     );

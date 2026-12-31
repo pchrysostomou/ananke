@@ -118,6 +118,7 @@ impl Led {
             Message::RequestVote { term, .. } => Some(Message::RequestVoteResponse {
                 term: *term,
                 granted: true,
+                asker: None,
             }),
             Message::AppendEntries {
                 term,

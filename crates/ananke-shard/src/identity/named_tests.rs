@@ -644,7 +644,8 @@ fn a_member_asks_at_both_places_until_each_has_answered() {
         at(0),
     );
     assert_eq!(book.whither(two).0, place(9), "NODE knows a later start");
-    let all = [(place(2), 5), (place(3), 6), (place(9), 7)];
+    // And once where the packet of an earlier start came from.
+    let all = [(2, 5), (3, 6), (8, 7), (9, 8)].map(|(at, number)| (place(at), number));
     assert_eq!(book.questions(at(0)), all);
     assert_eq!(book.questions(at(0)), [], "once a second");
     let here = book.here(5, CLUSTER, at(0)).encode();

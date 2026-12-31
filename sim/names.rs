@@ -1,6 +1,6 @@
 //! Nodes that know each other by names, and packets that say which store they are for (ananke#43).
 //!
-//! Five courses, each driven by hand on a network that loses nothing, so that every seed comes to what
+//! Six courses, each driven by hand on a network that loses nothing, so that every seed comes to what
 //! its course is about. The seed changes how long each packet and each write takes, and the elections.
 //!
 //! - [`exchanged`]: two nodes exchange their addresses while a yes to a vote is under way.
@@ -9,7 +9,8 @@
 //!   another node is.
 //! - [`moved`]: each node gets another address, which its own file alone has.
 //! - [`stuck`]: a node cannot write down where another one is.
-// D-308, D-311
+//! - [`rebuilt`]: a node whose store was built anew hears its leader in packets that name that store.
+// D-308, D-311, D-312
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -22,7 +23,9 @@ use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::Reply;
 use ananke_raft::core::Variants;
 use ananke_raft::invariants::election_safety;
+use ananke_raft::message::Message;
 use ananke_raft::store::mark_store_lost;
+use ananke_shard::client::CollectionRead;
 use ananke_shard::generation_dir;
 use ananke_shard::identity::Variant;
 use ananke_shard::server::ServerConfig;
@@ -547,4 +550,88 @@ fn until(sim: &mut Sim, is: impl Fn(&TraceRecord) -> bool) -> Option<Instant> {
         }
     }
     None
+}
+
+/// What a node with a store that was built anew has heard, and what it has asked.
+#[derive(Clone, Debug)]
+pub struct Rebuilt {
+    /// The seed.
+    pub seed: u64,
+    /// By range: which kinds of appends the leaders sent it in the time that the course watches.
+    pub words: BTreeMap<u64, BTreeSet<&'static str>>,
+    /// What it asked meanwhile to find out whether a replica of its own was removed.
+    pub asked: Vec<Command>,
+    /// What was traced.
+    pub records: Vec<TraceRecord>,
+}
+
+/// Three founded nodes that are written to. Node 3 loses its store and builds it anew. Once each leader has
+/// told it that its loss is settled, all that they send it names the new store, their heartbeats too. The
+/// course watches for more than ten of the longest election timeouts, after which a node asks about a
+/// replica that no leader speaks to.
+///
+/// # Panics
+///
+/// A step before that fails.
+#[must_use]
+pub fn rebuilt(seed: u64) -> Rebuilt {
+    const LOST: u64 = 3;
+    let rules = Variant::Correct;
+    let configs = (1..=3).map(fixture::config);
+    let mut cluster = Cluster::with_sim(SimConfig::new(seed), configs, |sim, at, config| {
+        let env = sim.env(at);
+        env.clone().spawn("node", async move {
+            let written = found_by(env.clone(), &config, rules).await;
+            written.expect("the disk takes it");
+            process(env, config, rules).await;
+        });
+    });
+    cluster.named = true;
+    cluster.write_first_range(&Bytes::from_static(b"k0"), 2);
+    let (at, config) = cluster.node(LOST);
+    cluster.sim.crash(at);
+    cluster.sim.run_for(raft::election_max() * 4);
+    cluster.sim.restart(at);
+    let (env, dir) = (cluster.sim.env(at), config.engine.dir.clone());
+    env.clone().spawn("node", async move {
+        let marked = mark_store_lost(&env, &dir, "the scenario lost this node's store").await;
+        marked.expect("the store's directory is there");
+        process(env, config, rules).await;
+    });
+    // The leaders hear of the new store, and what they commit after that settles the loss.
+    cluster.sim.run_for(FOUNDED);
+    cluster.write_first_range(&Bytes::from_static(b"k0"), 2);
+    let mark = cluster.sim.trace_len();
+    cluster.sim.run_for(raft::election_max() * 25);
+    let records = cluster.sim.trace();
+    let mut words: BTreeMap<u64, BTreeSet<&'static str>> = BTreeMap::new();
+    let mut asked = Vec::new();
+    for record in &records[mark..] {
+        let TraceEvent::MessageSent {
+            from, to, payload, ..
+        } = &record.event
+        else {
+            continue;
+        };
+        if *to == server_addr(LOST) {
+            for (range, message) in raft::messages_of(payload) {
+                let word = match message {
+                    Message::AppendEntries { .. } => "a plain one",
+                    Message::SettledAppend { .. } => "one that names the store",
+                    _ => continue,
+                };
+                words.entry(range).or_default().insert(word);
+            }
+        } else if *from == server_addr(LOST)
+            && let Ok(read) = CollectionRead::decode(raft::behind_the_head(payload))
+        {
+            asked.push(read.request.command);
+        }
+    }
+    Rebuilt {
+        seed,
+        words,
+        asked,
+        records,
+    }
 }
