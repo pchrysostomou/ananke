@@ -3,7 +3,7 @@ use ananke_raft::apply::Command;
 use ananke_raft::client::Request;
 
 use super::*;
-use crate::identity::{NodeFile, Peer, Run};
+use crate::identity::{NodeFile, Order, Peer, Run};
 use crate::range::RangeId;
 
 const CLUSTER: u64 = 50;
@@ -291,17 +291,24 @@ fn a_real_address_is_the_last_other_node_that_was_heard_there() {
     assert_eq!(broken, Some(103), "the broken node knows no names");
 }
 
-/// A client names the cluster that answered it first. A node of another one refuses it each time, and not
-/// the first time alone.
+/// A client names the cluster whose member answered it first. A node of another one refuses it each time, and
+/// not the first time alone. Of a cluster that is only being founded it takes no number: that one can still
+/// give way to another. Nor does it take one from what a node says of itself.
 #[test]
 fn a_client_keeps_to_the_cluster_that_answered_first() {
     let mut sim = Sim::new(SimConfig::new(1));
-    let (ours, other, asks) = (sim.add_node(), sim.add_node(), sim.add_node());
+    let (ours, other, joins) = (sim.add_node(), sim.add_node(), sim.add_node());
+    let asks = sim.add_node();
     let took = Heard::default();
-    for (node, id, cluster) in [(ours, 1, CLUSTER), (other, 2, 51)] {
+    let joining = Standing::Joining(Order::Init);
+    for (node, id, cluster, standing) in [
+        (ours, 1, CLUSTER, Standing::Member),
+        (other, 2, 51, Standing::Member),
+        (joins, 3, 52, joining),
+    ] {
         let (env, took) = (sim.env(node), took.clone());
         env.clone().spawn("node", async move {
-            let mut is = is(Standing::Member, Variant::Correct);
+            let mut is = is(standing, Variant::Correct);
             (is.node.cluster, is.node.node, is.node.store) = (cluster, id, 100 + id);
             let socket = env.net().bind(place(id)).await.expect("a socket");
             let socket = Named::node(env.clone(), socket, is);
@@ -317,19 +324,26 @@ fn a_client_keeps_to_the_cluster_that_answered_first() {
     env.clone().spawn("client", async move {
         let socket = env.net().bind(place(9)).await.expect("a socket");
         let client = Named::client(env.clone(), socket);
-        for id in [1, 2, 2, 1] {
+        let asked = client.say(place(2), Kind::Ask, 0, &ask(7)).await;
+        asked.expect("sent");
+        let says = client.next().await.expect("what node 2 says of itself");
+        assert_eq!(
+            says.head.map(|head| (head.kind, head.cluster)),
+            Some((Kind::Here, 51))
+        );
+        for id in [3, 1, 2, 2, 3, 1] {
             client.send(place(id), request(7)).await.expect("sent");
             let (at, answer) = client.recv().await.expect("an answer");
             lock(&answers).push((id, at, answer));
         }
     });
     sim.run_for(Duration::from_secs(5));
-    assert_eq!(lock(&answered).len(), 4, "each request has its answer");
+    assert_eq!(lock(&answered).len(), 6, "each request has its answer");
     let took = lock(&took).iter().map(|(id, ..)| *id).collect::<Vec<_>>();
     assert_eq!(
         took,
         [1, 1],
-        "the nodes that took a request, of 1, 2, 2 and 1"
+        "the nodes that took a request, of 3, 1, 2, 2, 3 and 1"
     );
 }
 

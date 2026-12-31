@@ -183,9 +183,12 @@ impl Book {
     #[must_use]
     pub fn head(&self, kind: Kind, to: u64) -> Head {
         let node = &self.is.node;
+        // D-310: a client keeps to the first cluster that it hears of, and one that is only being founded can
+        // still give way to another. So what a node that is no member tells a client names none.
+        let to_a_client = kind == Kind::Carried && node.standing != Standing::Member;
         Head {
             kind,
-            cluster: node.cluster,
+            cluster: if to_a_client { 0 } else { node.cluster },
             node: node.node,
             store: node.store,
             run: node.run,
@@ -486,7 +489,9 @@ impl<E: Environment> Named<E> {
                         continue;
                     };
                     // The first answer says which cluster is asked. Another one refuses, and stays another.
-                    if cluster.load(Ordering::Relaxed) == 0 {
+                    // What a node says of itself to whoever asks is no answer to a request.
+                    let answers = head.kind == Kind::Carried;
+                    if answers && cluster.load(Ordering::Relaxed) == 0 {
                         cluster.store(head.cluster, Ordering::Relaxed);
                     }
                     return Ok(taken(at, Some(head), body));

@@ -64,7 +64,19 @@ fn there(node: Option<NodeFile>, engine: EngineSays) -> Found {
     }
 }
 
-/// The state after a start that found this, and what it does, without what it says.
+/// What node `node` says while it waits for these.
+fn waits_for(node: u64, (one, other): (u64, u64), cluster: u64) -> Action {
+    Action::Say(TraceEvent::NodeWaits {
+        node,
+        first: 1,
+        one,
+        other,
+        cluster,
+    })
+}
+
+/// The state after a start that found this, and what it does, without what it says. One that waits also
+/// says for whom: for the first of the three.
 fn start(found: Found, variant: Variant) -> (State, Vec<Action>) {
     let mut state = State::new(IS, 7, variant);
     assert_eq!(state.step(Event::Start), [Action::Look]);
@@ -74,6 +86,10 @@ fn start(found: Found, variant: Variant) -> (State, Vec<Action>) {
     };
     let ends = matches!(actions.last(), Some(Action::End(_)));
     assert_eq!(does == "ends", ends, "{does}: {actions:?}");
+    if does == "waits" {
+        let cluster = state.node().map_or(0, |node| node.cluster);
+        assert_eq!(actions.remove(0), waits_for(3, (1, 0), cluster));
+    }
     (state, actions)
 }
 
@@ -103,7 +119,11 @@ fn row_3_waits_on_a_blank_disk_and_founds_nothing() {
     // Each minute it looks, and says it again.
     assert_eq!(state.step(Event::Minute), [Action::Look]);
     let again = state.step(Event::Found(blank()));
-    assert!(matches!(again.as_slice(), [Action::Say(_)]), "{again:?}");
+    let says = |actions: &[Action]| match actions {
+        [Action::Say(TraceEvent::NodeIs { does: "waits", .. }), waits] => waits.clone(),
+        _ => panic!("{actions:?}"),
+    };
+    assert_eq!(says(&again), waits_for(3, (1, 0), 0));
     // It is not the first of the three, so it takes no order, and it asks nobody by itself.
     let asked = Asked {
         order: Order::Init,
@@ -240,7 +260,9 @@ fn row_7_only_waits_where_the_file_is_of_another_node_or_founding() {
             assert_eq!(actions, NOTHING);
             assert_eq!(state.node(), Some(&began));
             assert_eq!(state.step(Event::Minute), [Action::Look]);
-            assert_eq!(state.step(Event::Found(found())), NOTHING);
+            // It says for whom it waits, and does nothing.
+            let waits = waits_for(3, (1, 0), began.cluster);
+            assert_eq!(state.step(Event::Found(found())), [waits]);
         }
     }
 }
@@ -439,6 +461,45 @@ fn waiting(is: Configured, node: NodeFile, engine: EngineSays) -> State {
     state
 }
 
+/// A node that joins says for whom it waits as its wait begins, and at the look of each minute: one behind
+/// the first of the three for that one, and first itself for who of the two others has not done its part. A
+/// blank first node waits for its order, and with it for the others too.
+// D-310
+#[test]
+fn a_node_that_waits_says_for_whom() {
+    for (is, whom) in [(IS, (1, 0)), (FIRST, (2, 3))] {
+        let mut state = State::new(is, 7, Variant::Correct);
+        state.step(Event::Start);
+        let found = there(Some(joined(is.node, false)), EngineSays::default());
+        let actions = state.step(Event::Found(found));
+        assert!(matches!(actions[1..], [Action::Write(_)]), "{actions:?}");
+        let waits = waits_for(is.node, whom, CLUSTER);
+        assert_eq!(state.step(Event::Done), std::slice::from_ref(&waits));
+        let look = |state: &mut State| {
+            assert_eq!(state.step(Event::Minute), [Action::Look]);
+            let found = there(state.node().cloned(), EngineSays::default());
+            state.step(Event::Found(found))
+        };
+        assert_eq!(look(&mut state), [waits]);
+        if is == FIRST {
+            state.step(Event::Second(8));
+            assert_eq!(state.step(answer(says(2, false))), NOTHING);
+            assert_eq!(look(&mut state), [waits_for(1, (3, 0), CLUSTER)]);
+        }
+    }
+    let blank = || there(None, EngineSays::default());
+    let mut state = State::new(FIRST, 7, Variant::Correct);
+    state.step(Event::Start);
+    let says = |state: &mut State| state.step(Event::Found(blank())).pop();
+    assert_eq!(says(&mut state), Some(waits_for(1, (1, 0), 0)));
+    let asked = Asked {
+        order: Order::Init,
+        give_up: None,
+    };
+    assert_eq!(state.step(Event::Order(asked, 5)), NOTHING);
+    assert_eq!(says(&mut state), Some(waits_for(1, (2, 3), 0)));
+}
+
 /// A start that was cut off behind the engine and before the list finds the engine whole. The list comes
 /// again, and no other engine is made: `Disk::make_engine` makes none over a whole one, and that would end
 /// this node at each start.
@@ -563,6 +624,29 @@ fn a_refused_order_leaves_the_older_founding_as_it_was() {
     let list =
         matches!(&written[..], [Action::Write(node), Action::MakeEngine(11)] if listed(node));
     assert!(list, "both have joined: {written:?}");
+}
+
+/// The disk of node 1 is lost, node 2 has the list and node 3 is a member already. An order at node 1 hears of
+/// the member, and not that the cluster can be given up.
+// D-310
+#[test]
+fn a_member_is_named_before_a_list() {
+    let mut state = State::new(FIRST, 7, Variant::Correct);
+    state.step(Event::Start);
+    state.step(Event::Found(there(None, EngineSays::default())));
+    let asked = Asked {
+        order: Order::Init,
+        give_up: None,
+    };
+    assert_eq!(state.step(Event::Order(asked, 40)), NOTHING);
+    state.step(Event::Second(8));
+    assert_eq!(state.step(answer(says(2, true))), NOTHING);
+    let member = Here {
+        member: true,
+        ..says(3, true)
+    };
+    let refused = state.step(answer(member));
+    assert_eq!(refused, [Action::Tell(Told::Member(3, CLUSTER))]);
 }
 
 /// An order gives up the founding that this disk drew. The list on the disk of node 2 is another first

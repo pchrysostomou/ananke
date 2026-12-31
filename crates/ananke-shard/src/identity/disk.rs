@@ -5,7 +5,7 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-use ananke_env::{Clock, Environment, File, FileSystem, OpenOptions, TraceEvent};
+use ananke_env::{Clock, Environment, File, FileSystem, OpenOptions, TraceEvent, error_while};
 use ananke_raft::format::{NUMBERED_FORMAT, Verdict, check_format, record_numbered_format};
 use ananke_raft::store::{Marker, before_the_engine, mark_store, mark_store_joining, marker_bytes};
 use ananke_storage::{Engine, EngineConfig, WriteBatch};
@@ -31,12 +31,16 @@ pub enum Began {
     Ends(End),
 }
 
+/// What hears each event of a start beside the trace ([`Disk::telling`]).
+type Tells = Box<dyn Fn(&TraceEvent) + Send + Sync>;
+
 /// The disk of a node: `NODE`, and the engine beside it.
 pub struct Disk<E: Environment> {
     env: E,
     engine: EngineConfig,
     first: Option<WriteBatch>,
     variant: Variant,
+    tells: Option<Tells>,
 }
 
 /// What comes behind the actions of a step.
@@ -55,7 +59,16 @@ impl<E: Environment> Disk<E> {
             engine,
             first,
             variant,
+            tells: None,
         }
+    }
+
+    /// Gives `tells` each event of the start as well, so that a program can say it in words for a person.
+    // D-310
+    #[must_use]
+    pub fn telling(mut self, tells: impl Fn(&TraceEvent) + Send + Sync + 'static) -> Self {
+        self.tells = Some(Box::new(tells));
+        self
     }
 
     /// A start, up to where a server runs or the process ends. A node that waits stays here, and
@@ -115,6 +128,9 @@ impl<E: Environment> Disk<E> {
         for action in actions {
             let done = match action {
                 Action::Say(event) => {
+                    if let Some(tells) = &self.tells {
+                        tells(&event);
+                    }
                     self.env.trace(event);
                     continue;
                 }
@@ -135,7 +151,7 @@ impl<E: Environment> Disk<E> {
                 Action::Run(store) => return Next::Began(Began::Runs(store)),
                 Action::End(why) => return Next::Began(Began::Ends(why)),
                 Action::Write(node) => {
-                    let written = self.write(last.as_ref(), &node).await;
+                    let written = self.write_beside_nothing(last.as_ref(), &node).await;
                     if let (Ok(()), Some(wire)) = (&written, &mut wire) {
                         wire.becomes(&node);
                     }
@@ -270,6 +286,20 @@ impl<E: Environment> Disk<E> {
         Ok(())
     }
 
+    /// [`Disk::write`] for a node whose process saw `last` there. Where it saw nothing, an engine that
+    /// stands there by now has come with another disk, and no `NODE` is written beside it.
+    // D-310
+    async fn write_beside_nothing(
+        &self,
+        last: Option<&NodeFile>,
+        next: &NodeFile,
+    ) -> Result<(), Failure> {
+        if last.is_none() && self.there_now(None).await? != EngineSays::default() {
+            return Err(Failure::NotMine);
+        }
+        self.write(last, next).await
+    }
+
     async fn put(&self, bytes: Vec<u8>) -> io::Result<()> {
         let data = inventory_dir(&self.engine.dir);
         let fs = self.env.fs();
@@ -335,13 +365,16 @@ impl<E: Environment> Disk<E> {
                 return Err(Failure::NotMine);
             }
         }
-        self.make(store).await.map_err(failure)
+        let made = self.make(store).await;
+        made.map_err(|error| failure(error_while("making the store's engine", error)))
     }
 
     async fn make(&self, store: u64) -> io::Result<()> {
         let (env, dir) = (&self.env, &self.engine.dir);
         match check_format(env, dir).await? {
-            Verdict::Fresh(fresh) => record_numbered_format(env, fresh).await?,
+            Verdict::Fresh(fresh) => record_numbered_format(env, fresh)
+                .await
+                .map_err(|error| error_while("recording the store's format", error))?,
             Verdict::Recorded { checked, .. } if checked.version() == NUMBERED_FORMAT => {}
             Verdict::Recorded { .. } | Verdict::Damaged => {
                 return Err(io::Error::other(

@@ -379,7 +379,7 @@ fn size(value: u64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ananke_shard::server::initial_state;
+    use ananke_shard::server::{founding, initial_state};
     use ananke_shard::system;
 
     /// Where a knob's value stands.
@@ -419,6 +419,31 @@ mod tests {
                 assert_eq!(mine, stretched, "at an election timeout of {ms} ms");
             }
         }
+    }
+
+    /// The file `NODE` keeps it, so a node whose address has changed is still of its cluster.
+    #[test]
+    fn what_a_cluster_is_founded_with_has_no_address_in_it() {
+        let of = |settings: &Settings| founding(&settings.server_config().expect("a config"));
+        let first = of(&node(1, &[1, 2, 3]));
+        for same in [node(2, &[1, 2, 3]), node(3, &[3, 1, 2])] {
+            assert_eq!(of(&same), first, "{same:?}");
+        }
+        let mut moved = node(1, &[1, 2, 3]);
+        for (id, at) in &mut moved.cluster.nodes {
+            *at = addr(id.0 + 10);
+        }
+        moved.listen = addr(11);
+        assert_eq!(of(&moved), first, "each has another address");
+        let mut more = node(1, &[1, 2, 3]);
+        more.cluster.nodes.push((ServerId(4), addr(4)));
+        assert_eq!(of(&more), first, "a fourth node founds nothing");
+        assert_ne!(of(&node(1, &[1, 2, 4])), first, "another three");
+        let mut config = node(1, &[1, 2, 3]).server_config().expect("a config");
+        config.ranges[0].end = Bytes::from_static(b"m");
+        assert_ne!(founding(&config), first, "another range");
+        config.ranges.clear();
+        assert_ne!(founding(&config), first, "no range");
     }
 
     #[test]

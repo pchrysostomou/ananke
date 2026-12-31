@@ -21,9 +21,18 @@ fn right(shape: Shape, mishap: Mishap) -> Vec<Report> {
 /// The most runs of each broken node, at any tier. The right node has a run on every seed.
 const BROKEN: u64 = 200;
 
+/// The least runs of a broken node that few seeds catch.
+const RARE: u64 = 100;
+
 /// How many seeds catch `rules`, and what the first of them says.
 fn broken(shape: Shape, mishap: Mishap, rules: Variant) -> (u64, Option<String>) {
-    let reports = sweep(seeds().min(BROKEN), |seed| run(seed, shape, mishap, rules));
+    let least = if mishap == Mishap::MemberLost {
+        RARE
+    } else {
+        1
+    };
+    let of = seeds().clamp(least, BROKEN);
+    let reports = sweep(of, |seed| run(seed, shape, mishap, rules));
     let why: Vec<String> = reports.iter().filter_map(|r| r.check().err()).collect();
     println!(
         "{shape:?}, {mishap:?}, {rules:?}: {} caught, {:?}",

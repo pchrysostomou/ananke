@@ -339,6 +339,9 @@ impl State {
                     self.whole = whole;
                     self.question = None;
                     self.heard.clear();
+                    if joins {
+                        return vec![self.waits_for()];
+                    }
                 }
                 Vec::new()
             }
@@ -380,7 +383,7 @@ impl State {
             }
             NodeSays::Missing => {
                 self.at = At::Waiting;
-                vec![self.says("blank", "waits", None)]
+                vec![self.says("blank", "waits", None), self.waits_for()]
             }
             NodeSays::Read(Read::Whole(node)) => match node.standing {
                 Standing::Member => self.member(node, &engine),
@@ -405,7 +408,7 @@ impl State {
             let says = self.says("joining, of another file", "waits", Some(&node));
             self.node = Some(node);
             self.at = At::Waiting;
-            return vec![says];
+            return vec![says, self.waits_for()];
         }
         self.node = Some(node.clone());
         let node = node.started(self.random);
@@ -478,11 +481,29 @@ impl State {
         if !same {
             return self.end(End::AnotherDisk);
         }
-        // A node with a blank directory says so each minute.
-        match &self.node {
-            None => vec![self.says("blank", "waits", None)],
-            Some(_) => Vec::new(),
-        }
+        // A node with a blank directory says so each minute, and every one for whom it waits.
+        let blank = self.says("blank", "waits", None);
+        let blank = self.node.is_none().then_some(blank);
+        blank.into_iter().chain([self.waits_for()]).collect()
+    }
+
+    /// For whom a node waits, for the trace. Until something is founded only the first of the three can do
+    /// anything, and it needs an order. From then on that one waits for the two others, and they for it.
+    // D-310
+    fn waits_for(&self) -> Action {
+        let first = self.first();
+        let founds = first == self.is.node && (self.node.is_some() || self.order.is_some());
+        let (one, other) = match self.waits() {
+            Told::Waits(one, other) if founds => (one, other),
+            _ => (first, 0),
+        };
+        Action::Say(TraceEvent::NodeWaits {
+            node: self.is.node,
+            first,
+            one,
+            other,
+            cluster: self.node.as_ref().map_or(0, |node| node.cluster),
+        })
     }
 
     /// The end of the process, for this reason.

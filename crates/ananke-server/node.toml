@@ -10,11 +10,13 @@
 #   12  another process has the data directory
 #   13  the disk is full, or has less than min_free_mib free
 #   14  the data directory belongs to a cluster with another [cluster]
+#   15  what the data directory holds is not this node's store, or no whole one
+#   17  a later version has written the data directory
 #   20  the address cannot be used
 #   21  the disk gave an error
 #   22  a call to the disk did not return in time
 #   23  anything else
-# After 10 to 14 a new start changes nothing until somebody has done something. After 20 to 23 whatever
+# After 10 to 17 a new start changes nothing until somebody has done something. After 20 to 23 whatever
 # watches over the node may start it again.
 # Any other code, or a signal that nobody sent, is a fault of the program.
 
@@ -24,17 +26,19 @@ id = 1
 # The directory that holds all that the node keeps. It has to exist, and the node does not make it. Where the
 # data has a disk of its own, name a directory below the place where that is mounted: /disk/ananke and not
 # /disk. While the disk is not mounted the first is missing, and the node ends with 11 and says so. The second
-# is there and empty, and the node founds a new store in it, as a new node does. It cannot tell the two apart
-# yet, so it warns in its log each time that it founds a store.
-# Give each node a directory of its own, and never the one of another node. Nothing compares the number above
-# with the store yet, and a node with the memory of another one can vote twice.
+# is there and empty, as that of a new node is, and nothing tells the two apart. So a node with an empty
+# directory waits until a person gives it an order: it founds nothing, votes for nobody and leaves nothing there
+# but the empty file LOCK.
+# Give each node a directory of its own, and never the one of another node. The file NODE in it says whose it
+# is, and the node ends with 15 where that is not the number above.
 data = "data-1"
 
 # The address that the node listens on. Without it, the one that [cluster.nodes] has for this node.
 #listen = "127.0.0.1:7101"
 
-# Nothing between the nodes is encrypted and nobody has to log in. So a node takes local addresses only,
-# unless this is true.
+# Nothing between the nodes is encrypted and nobody has to log in. Whoever reaches this address can read and
+# write each key, and give the orders of an operator. So a node takes local addresses only, unless this is
+# true.
 #insecure_network = false
 
 # How long a range waits for a word from its leader before it elects another one, in milliseconds. The wait
@@ -62,8 +66,8 @@ data = "data-1"
 #snapshot_cap = 2
 
 # The size of the file "ballast" in the data directory, in MiB. It holds nothing. Delete it when the disk is
-# full, and start the node again. The node makes it at its first start and not again by itself, so that the
-# room stays free. To have one again, make an empty file with that name and start the node: it fills a file
+# full, and start the node again. The node makes it when it gets its place in a cluster and not again by itself,
+# so that the room stays free. To have one again, make an empty file with that name and start the node: it fills a file
 # that is there, once there is room. 0 makes none.
 #ballast_mib = 512
 
@@ -79,9 +83,8 @@ data = "data-1"
 # What the log shows: error, warn, info or debug. debug shows each event of the node.
 #log = "info"
 
-# From here on the file is the same on every node of the cluster, and stays as it is. One of the three nodes
-# that found the cluster ends with 14 where its file says something else than at its first start. On any other
-# node nothing compares it yet.
+# From here on the file is the same on every node of the cluster. The three nodes that found it stay as they
+# are: a node ends with 14 where its file names another three than the ones that founded its cluster.
 [cluster]
 # The three nodes that found the cluster. With three nodes in all it can be left out.
 bootstrap = [1, 2, 3]

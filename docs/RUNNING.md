@@ -13,10 +13,15 @@ for n in 1 2 3; do
     ../crates/ananke-server/node.toml > node-$n.toml
   ../target/release/ananke-server node --config node-$n.toml 2>> node-$n.log & echo $! > node-$n.pid
 done
+../target/release/ananke-server init --config node-1.toml
 client() { ../target/release/ananke-client --nodes 1=127.0.0.1:7101,2=127.0.0.1:7102,3=127.0.0.1:7103 "$@"; }
 client put greeting hello
 client get greeting
 ```
+
+Each node has an empty directory, so it waits until a person founds the cluster. `init` does that, once and for good, at the
+node with the smallest number. It says for whom that node waits, and ends once it is a member. The three files need the same
+`[cluster]` for it.
 
 Range 2 has all your keys. A node logs when it begins to lead a range, so the last such line names the leader. Kill it: the
 other two choose another one, and the client waits for that.
@@ -28,11 +33,12 @@ client get greeting
 client put greeting "hello again"
 ```
 
-Start it again, and it catches up. If it was away for longer than the logs of the others reach, it gets a copy of each such
-range, and the node that makes the copy applies nothing meanwhile (`snapshot_threshold` in the sample file). If its log shows
-`RaftSnapshot {` for the same range again and again, that range is written faster than a copy arrives: raise
-`snapshot_threshold` and `log_mib` on all nodes, for any of them may lead next, or slow the writes. It goes on until they
-slow down. A node that ends by itself says why in its last line, and its exit code says it too.
+Start it again, and it catches up. It needs no order for that, since its directory says who it is. If it was away for longer
+than the logs of the others reach, it gets a copy of each such range, and the node that makes the copy applies nothing
+meanwhile (`snapshot_threshold` in the sample file). If its log shows `RaftSnapshot {` for the same range again and again,
+that range is written faster than a copy arrives: raise `snapshot_threshold` and `log_mib` on all nodes, for any of them may
+lead next, or slow the writes. It goes on until they slow down. A node that ends by itself says why in its last line, and its
+exit code says it too.
 
 ```sh
 ../target/release/ananke-server node --config node-$leader.toml 2>> node-$leader.log & echo $! > node-$leader.pid
@@ -67,6 +73,39 @@ keep them running.
 `RaftRefused`. Do not empty a directory and do not start a node on a new one: put the cause right first.
 
 **If it is the same each time and the disk itself is broken,** this copy of the data does not come back by a start. As long
-as the other nodes are a majority they go on without this one. Keep the disk as it is. *Never start the node on an empty
-directory under its old number:* it would take itself for new and could vote as if it had never seen anything, and writes that
-were done can be lost ([#43](https://github.com/pchrysostomou/ananke/issues/43)).
+as the other nodes are a majority they go on without this one. Keep the disk as it is. On a new one the node waits under its
+old number and does nothing, as the next part says.
+
+## When a node waits
+
+A node whose directory is empty says so when it starts, and once a minute. It votes for nobody, holds nothing and tells each
+client that it has not taken the request. There are two reasons, and only a person can tell them apart.
+
+**The cluster is new.** Start its three nodes, and type `ananke-server init` with the file of the one with the smallest
+number. Where the command hears nothing new for a minute it ends with 3, and the founding goes on by itself as soon as all
+three run and reach each other. It can be typed again at any time. At a node that is a member it changes nothing and says so.
+
+**The node had data before.** Then its disk is not mounted, or it is a new one. Stop the node and look. With the old disk it
+goes on. Without it there is no way yet to fill the node again under its number
+([#459](https://github.com/pchrysostomou/ananke/issues/459)). Let it wait: the two others go on as long as both of them run.
+
+Where a disk is lost while the cluster is being founded, `init` can ask for `--give-up` and a number. [SHARD.md](SHARD.md) §2
+says what to look at before anybody types that. A wrong word there can cost the data of a cluster.
+
+**A directory that comes from a copy** is not empty, so the node runs with it, and nothing notices. That is not safe. The
+copy does not know what the node has acknowledged since, and writes that were done can be lost
+([#460](https://github.com/pchrysostomou/ananke/issues/460)).
+
+## When a node does not start
+
+The last line says why, and the exit code says it too: the sample file lists them all. After the four codes here a new start
+changes nothing until a person has done something. None of them is a reason to empty a directory or to delete one.
+
+- **11, the directory is not there.** Mostly its disk is not mounted. The node never makes the directory itself, or it would
+  wait on the empty place below the mount. This code also comes where a disk was mounted or taken away while the node waited:
+  with the node's own disk in its place a new start is enough.
+- **14, the file has another `[cluster]`** than the one with which this cluster was founded: other numbers, or another first
+  range. Put the file right. Another address alone is no other cluster.
+- **15, the directory is not this node's,** or not whole. Mostly `id` or `data` in the file is wrong. A directory without the
+  file `NODE` comes from a version before this one, and no way leads from there to here.
+- **17, a later version has written the directory.** Start that version.

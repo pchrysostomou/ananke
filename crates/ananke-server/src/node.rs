@@ -1,18 +1,26 @@
 //! `ananke-server node`: a node with ranges as a process (D-299).
 //!
-//! [`run`] reads the file, takes the data directory, and runs [`ananke_shard::server::run`] on one thread
-//! until it ends. A node never ends by itself, so every end has a reason: the last line of the log says it,
-//! and the exit code is [`Exit`]'s.
+//! [`run`] reads the file, takes the data directory, finds out from the file `NODE` there who the node is
+//! (D-306), and runs [`ananke_shard::identity::run`] on one thread until it ends. A node whose directory is
+//! empty waits for an order and does nothing else. A node never ends by itself, so every end has a reason:
+//! the last line of the log says it, and the exit code is [`Exit`]'s.
 
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use ananke_env::{Environment, File, FileSystem, Lock, OpenOptions, RealEnv, Rng, Watch};
+use ananke_env::{
+    Clock, Environment, File, FileSystem, Lock, OpenOptions, RealEnv, Rng, TraceEvent, Watch,
+};
 use ananke_env::{error_while, say, start_log, system_number};
-use ananke_raft::format::{FORMAT_FILE, FORMAT_TMP};
-use ananke_shard::server::{self, AnotherCluster, NoAddress};
+use ananke_shard::identity::file::{FILE, Read};
+use ananke_shard::identity::step::{Found, NodeSays};
+use ananke_shard::identity::{
+    self, Began, Configured, Disk, End, Identity, Named, Standing, State, Variant, Wire,
+};
+use ananke_shard::server::{self, AnotherCluster, NoAddress, NoFirstState};
 use bytes::Bytes;
 use tracing::Level;
 
@@ -32,6 +40,10 @@ pub enum Exit {
     DiskFull = 13,
     /// The store was founded with another part `[cluster]`.
     AnotherCluster = 14,
+    /// What the data directory holds is not this node's store, or no whole one.
+    NotItsStore = 15,
+    /// A later version has written the data directory.
+    Later = 17,
     /// The address cannot be used.
     Address = 20,
     /// The disk gave an error.
@@ -59,17 +71,13 @@ pub fn run(path: &Path) -> ExitCode {
     // The file says how long a call may take, but not of the call that reads it.
     let first = watch(DISK_CALL_S.default, LONG_STEP_MS.default);
     let text = RealEnv::run_on_one_thread(first, |env| read(env, path.to_path_buf()));
-    let in_file = |what: String| (Exit::File, format!("{}: {what}", path.display()));
-    let file = text
-        .map_err(no_watch)
-        .and_then(|text| text.map_err(|error| in_file(error.to_string())))
-        .and_then(|text| file::read(&text).map_err(|wrong| in_file(wrong.to_string())));
+    let file = text.map_err(no_watch).and_then(|text| by(path, text));
     let (exit, reason) = match file {
         Err(ended) => ended,
         Ok(file) => {
             start_log(file.log);
             let watch = watch(file.disk_call_s, file.long_step_ms);
-            RealEnv::run_on_one_thread(watch, |env| node(env, file)).unwrap_or_else(no_watch)
+            RealEnv::run_on_one_thread(watch, |env| node(env, path, file)).unwrap_or_else(no_watch)
         }
     };
     let code = exit as u8;
@@ -86,18 +94,25 @@ fn no_watch(error: io::Error) -> Ended {
     (Exit::Other, reason)
 }
 
+/// The file at `path`, which has this `text`.
+pub(crate) fn by(path: &Path, text: io::Result<String>) -> Result<NodeFile, Ended> {
+    let wrong = |what: String| (Exit::File, format!("{}: {what}", path.display()));
+    let text = text.map_err(|error| wrong(error.to_string()))?;
+    file::read(&text).map_err(|error| wrong(error.to_string()))
+}
+
 /// The text of the file at `path`.
-async fn read(env: RealEnv, path: PathBuf) -> io::Result<String> {
+pub(crate) async fn read(env: RealEnv, path: PathBuf) -> io::Result<String> {
     let file = env.fs().open(&path, OpenOptions::new().read(true)).await?;
     let size = usize::try_from(file.size().await?).unwrap_or(usize::MAX);
     let bytes = file.read_at(0, size).await?;
     String::from_utf8(bytes.to_vec()).map_err(|_| io::Error::other("it is no text in UTF-8"))
 }
 
-async fn node(env: RealEnv, file: NodeFile) -> Ended {
+async fn node(env: RealEnv, path: &Path, file: NodeFile) -> Ended {
     // Until the process ends.
-    let (_lock, founds) = match take(&env, &file).await {
-        Ok(taken) => taken,
+    let _lock = match take(&env, &file).await {
+        Ok(lock) => lock,
         Err(ended) => return ended,
     };
     let settings = &file.settings;
@@ -115,25 +130,293 @@ async fn node(env: RealEnv, file: NodeFile) -> Ended {
         Level::INFO,
         &format!("node {id} starts on {listen} with the data directory {data}"),
     );
-    // A disk that is not mounted, or that somebody has emptied, looks like this too, and nothing tells the two
-    // apart before a node knows who it is (#43). Until then its operator has to.
-    if founds {
-        let text = format!(
-            "there is no store in {data}, so node {id} founds a new one there. IF IT HAS RUN BEFORE, STOP IT \
-             NOW: its disk is not mounted, or was emptied. Such a node votes as if it had never seen \
-             anything, and writes that were done can be lost. Delete what it has just made in {data}, mount \
-             its disk and start it again"
-        );
-        say(Level::WARN, &text);
-    }
     let nodes = settings.cluster.nodes.iter();
     env.net()
         .name(nodes.map(|(id, addr)| (*addr, id.0)).collect());
-    match server::run(env, config).await {
+
+    let founding = server::founding(&config);
+    let blank = Wire::<RealEnv>::blank(id, founding);
+    let who = match Identity::new(&config, blank, Variant::Correct) {
+        Ok(who) => who,
+        Err(refused) => return (Exit::File, refused.to_string()),
+    };
+    let is = Configured {
+        node: id,
+        founding,
+        three: who.three,
+    };
+    // One socket for the whole run: the node hears its operator and the others there while it waits, and its
+    // server goes on with it.
+    let sock = match server::bind(&env, listen).await {
+        Ok(sock) => Named::node(env.clone(), sock, who.clone()),
+        Err(error) => return (exit_of(&error), error.to_string()),
+    };
+    let first = who.first_state(&config);
+    let disk = Disk::new(env.clone(), config.engine.clone(), first, Variant::Correct);
+    let random = u32::try_from(env.rng().below(1 << 32)).unwrap_or_default();
+    let mut state = State::new(is, random, Variant::Correct);
+    // Its start reads this once more, and an error comes back there.
+    let found = disk.look().await;
+    let disk = disk.telling(waiting(&env, path, &file, is, stands(&found).cloned()));
+    let mut wire = Wire::new(env.clone(), &sock, who);
+    let node = match (
+        disk.begin_at(&mut state, &mut wire).await,
+        state.node().cloned(),
+    ) {
+        (Began::Ends(why), _) => return ended(&why, &file, stands(&found)),
+        (Began::Runs(Some(_)), Some(node)) => node,
+        // Only a rule that a test leaves out does this.
+        (Began::Runs(_), _) => return (Exit::Other, "a node without a name is to run".to_owned()),
+    };
+    let was_member = stands(&found).is_some_and(|node| node.standing == Standing::Member);
+    if !was_member {
+        let cluster = node.cluster;
+        say(
+            Level::INFO,
+            &format!("node {id} is a member of cluster {cluster} from now on"),
+        );
+    }
+    if let Err(ended) = weigh(&env, &file, !was_member).await {
+        return ended;
+    }
+    match identity::run(env, config, node, Variant::Correct, Some(sock)).await {
         Err(error) => (exit_of(&error), error.to_string()),
         // The server gives an error for each of its ends (D-294), so nobody is meant to read this.
         Ok(()) => (Exit::Other, "the server ended without an error".to_owned()),
     }
+}
+
+/// What `NODE` says in a directory where a look has `found` this.
+fn stands(found: &Found) -> Option<&identity::NodeFile> {
+    match found {
+        Found::There {
+            node: NodeSays::Read(Read::Whole(node)),
+            ..
+        } => Some(node),
+        _ => None,
+    }
+}
+
+/// Says in words what the node waits for, each time that this is something new, and each minute.
+fn waiting(
+    env: &RealEnv,
+    path: &Path,
+    file: &NodeFile,
+    is: Configured,
+    found: Option<identity::NodeFile>,
+) -> impl Fn(&TraceEvent) + Send + Sync + 'static {
+    let (clock, path, file) = (*env.clock(), path.to_path_buf(), file.clone());
+    let last = Mutex::new(None);
+    move |event| {
+        let Some((level, text)) = waits(event, &path, &file, is, found.as_ref()) else {
+            return;
+        };
+        let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = clock.now();
+        // A founding has several steps, and at each of them it can wait for the same nodes.
+        let new = last
+            .as_ref()
+            .is_none_or(|(said, at)| *said != text || now >= *at + Duration::from_secs(30));
+        if new {
+            say(level, &text);
+            *last = Some((text, now));
+        }
+    }
+}
+
+/// The words for a node that waits, from what the trace says of it, and `NODE` at its start (`found`). Where
+/// nothing goes on before a person has done something, they are a warning. As in [`ended`], none of them
+/// says to delete or to empty anything.
+// D-310
+fn waits(
+    event: &TraceEvent,
+    path: &Path,
+    file: &NodeFile,
+    is: Configured,
+    found: Option<&identity::NodeFile>,
+) -> Option<(Level, String)> {
+    let TraceEvent::NodeWaits {
+        node,
+        first,
+        one,
+        other,
+        cluster,
+    } = *event
+    else {
+        return None;
+    };
+    let (at, path) = (file.settings.data.display(), path.display());
+    let init = if node == first {
+        format!("type here: ananke-server init --config {path}")
+    } else {
+        format!(
+            "type at node {first}: ananke-server init --config FILE, where FILE is the file of node {first}"
+        )
+    };
+    let another = found.filter(|found| {
+        found.cluster == cluster && (found.node, found.founding) != (is.node, is.founding)
+    });
+    if let Some(found) = another {
+        let text = format!(
+            "{path} is the file of node {node} in a cluster that nodes {} found, and {at}/{FILE} says node {} \
+             of one that nodes {} found. So this node waits, and touches nothing there. If the file is \
+             wrong, or data names the directory of another node, set that right and start the node again. \
+             Once the files of all three are right, {init}",
+            list(is.three),
+            found.node,
+            list(found.peers.keys().copied()),
+        );
+        return Some((Level::WARN, text));
+    }
+    if cluster == 0 && one == first {
+        let text = format!(
+            "there is no data in {at}, so node {node} waits and does nothing else. If it had data before, its \
+             disk is not mounted: stop the node and look. For a new cluster start its three nodes, and {init}"
+        );
+        return Some((Level::WARN, text));
+    }
+    let does = match cluster {
+        0 => "has the order to found a cluster".to_owned(),
+        cluster if node == first => format!("founds cluster {cluster}"),
+        cluster => format!("joins cluster {cluster}"),
+    };
+    let whom = both(one, other).map_or(String::new(), |whom| {
+        format!(" and waits for an answer of {whom}")
+    });
+    let text = format!(
+        "node {node} {does}{whom}. It goes on by itself then: see that each of the three nodes runs"
+    );
+    Some((Level::INFO, text))
+}
+
+/// One node or two in words, and nothing where both are 0.
+pub(crate) fn both(one: u64, other: u64) -> Option<String> {
+    match (one, other) {
+        (0, 0) => None,
+        (one, 0) | (0, one) => Some(format!("node {one}")),
+        (one, other) => Some(format!("nodes {one} and {other}")),
+    }
+}
+
+fn list(ids: impl IntoIterator<Item = u64>) -> String {
+    let ids: Vec<String> = ids.into_iter().map(|id| id.to_string()).collect();
+    ids.join(", ")
+}
+
+/// The exit code and the words for the end of a start that `why` has ended, where `NODE` said `node`: what
+/// was found and where, that nothing was touched, and what a person does next.
+///
+/// No text here says to delete or to empty anything. What stands there can be the only copy of something,
+/// and whoever has learned to do it once does it to the disk of a member.
+// D-310
+fn ended(why: &End, file: &NodeFile, node: Option<&identity::NodeFile>) -> Ended {
+    let (id, at) = (file.settings.id.0, file.settings.data.display());
+    let engine = file.settings.engine_dir();
+    let engine = engine.display();
+    let kept = "Nothing there was touched";
+    // `replace` comes with a later version (ananke#43).
+    let lost = "If it is lost, this version has no way back for this node. Keep what is there: the other \
+                two nodes go on without it";
+    match why {
+        End::NoDirectory => (Exit::NoData, no_directory(file)),
+        End::Locked => (Exit::InUse, in_use(file)),
+        End::AnotherDisk => (
+            Exit::NoData,
+            format!(
+                "{at} does not hold any more what this node saw there: a disk was mounted there or taken \
+                 away. {kept} since. See that the node's own disk is mounted, and start it again"
+            ),
+        ),
+        End::NoRoom(error) => (
+            Exit::DiskFull,
+            format!(
+                "the disk of {at} has no room: {error}. Make room on it and start the node again. The file \
+                 named ballast in it is there for that, and no other"
+            ),
+        ),
+        End::AnotherFounding => {
+            let ours = file.settings.cluster.bootstrap.iter().map(|id| id.0);
+            let theirs = node.map(|node| list(node.peers.keys().copied()));
+            (
+                Exit::AnotherCluster,
+                format!(
+                    "{at}/{FILE} was founded with another part [cluster]: there nodes {} found the cluster, \
+                     and nodes {} in this file. {kept}. Either [cluster] is not that of this node's \
+                     cluster, or data names the directory of another one. Set right which it is, and start \
+                     the node again",
+                    theirs.unwrap_or_default(),
+                    list(ours),
+                ),
+            )
+        }
+        End::NoName => (
+            Exit::NotItsStore,
+            format!(
+                "there is an engine in {at} and no file {FILE} beside it, so nothing says whose store it \
+                 is. {kept}. If a version made it that wrote no {FILE}, start that version. Else see whose \
+                 disk is mounted there, and mount this node's own. {lost}"
+            ),
+        ),
+        End::Damaged => (
+            Exit::NotItsStore,
+            format!(
+                "{at}/{FILE} is damaged in both its copies, so nothing says whose store it is. {kept}. See \
+                 whether this node's own disk is mounted there, and whether the disk is sound. {lost}"
+            ),
+        ),
+        End::AnotherEngine => (
+            Exit::NotItsStore,
+            format!(
+                "the engine {engine} is not the one of {at}/{FILE}: it belongs to another store. {kept}. \
+                 See which disk or directory was put in its place, put back this node's own, and start it \
+                 again. {lost}"
+            ),
+        ),
+        End::CannotRestore => (
+            Exit::NotItsStore,
+            format!(
+                "{at}/{FILE} says that somebody has begun to restore this node, and this version cannot \
+                 restore a store. {kept}. Start the version that has begun it"
+            ),
+        ),
+        End::AnotherNode(other) => (
+            Exit::NotItsStore,
+            format!(
+                "{at} is the data directory of node {other}, and this file is the one of node {id}. {kept}. \
+                 Let data name the directory of node {id}, or mount its disk there, and start it again"
+            ),
+        ),
+        End::EngineGone => (
+            Exit::NotItsStore,
+            format!(
+                "{at}/{FILE} says that node {id} has a store, and there is no engine of it in {engine}. \
+                 {kept}. Is there a disk of its own to be mounted? Then mount it and start the node again. \
+                 {lost}"
+            ),
+        ),
+        End::Later(form) => (
+            Exit::Later,
+            format!(
+                "a later version has written {at}, in form {form}, and this one cannot read it. {kept}, and \
+                 the disk is healthy. Start the newer version"
+            ),
+        ),
+        End::Disk(error) => (Exit::Disk, format!("{at} cannot be used: {error}")),
+    }
+}
+
+/// The words where there is no data directory.
+fn no_directory(file: &NodeFile) -> String {
+    format!(
+        "the data directory {} is not there. Is its disk mounted? For a new node make the directory by hand",
+        file.settings.data.display()
+    )
+}
+
+/// The words where another process has the data directory.
+fn in_use(file: &NodeFile) -> String {
+    let at = file.settings.data.display();
+    format!("another process has the data directory {at}. Two nodes never share one")
 }
 
 /// The exit code for an error that ended the server.
@@ -145,6 +428,10 @@ fn exit_of(error: &io::Error) -> Exit {
         if inner.is::<NoAddress>() {
             return Exit::Address;
         }
+        // As a store whose engine is gone.
+        if inner.is::<NoFirstState>() {
+            return Exit::NotItsStore;
+        }
     }
     match error.kind() {
         ErrorKind::StorageFull | ErrorKind::QuotaExceeded => Exit::DiskFull,
@@ -154,75 +441,76 @@ fn exit_of(error: &io::Error) -> Exit {
     }
 }
 
-/// Takes the data directory: it is there, no other process has it, the disk has room, and the ballast is in
-/// it. The rest of the directory belongs to the engine, in a directory of its own. Beside the lock it gives
-/// whether there is none yet, so that this start founds a store.
-async fn take(env: &RealEnv, file: &NodeFile) -> Result<(Lock, bool), Ended> {
-    let data = &file.settings.data;
-    let at = data.display();
-    let unusable = |error: io::Error| match exit_of(&error) {
+/// What the system says of the data directory or of a file in it, as an end.
+fn unusable(file: &NodeFile, error: &io::Error) -> Ended {
+    let at = file.settings.data.display();
+    match exit_of(error) {
         Exit::DiskFull => (Exit::DiskFull, format!("{at}: {error}")),
         _ => (
             Exit::NoData,
             format!("the data directory {at} cannot be used: {error}"),
         ),
-    };
+    }
+}
+
+/// Takes the data directory: it is there, no other process has it, and the disk has room. What it holds is
+/// not looked at yet. The lock is all that this writes.
+async fn take(env: &RealEnv, file: &NodeFile) -> Result<Lock, Ended> {
+    let data = &file.settings.data;
     let held = env.fs().read_dir(data).await;
-    let held = held.map_err(|error| match error.kind() {
-        ErrorKind::NotFound => {
-            let reason = format!(
-                "the data directory {at} is not there. Is its disk mounted? For a new node make the \
-                 directory by hand"
-            );
-            (Exit::NoData, reason)
-        }
-        _ => unusable(error),
+    held.map_err(|error| match error.kind() {
+        ErrorKind::NotFound => (Exit::NoData, no_directory(file)),
+        _ => unusable(file, &error),
     })?;
-    let holds = |path: &Path| held.iter().any(|held| held.file_name() == path.file_name());
-    let lock = env.fs().lock(&data.join("LOCK")).await.map_err(unusable)?;
-    let Some(lock) = lock else {
-        return Err((
-            Exit::InUse,
-            format!("another process has the data directory {at}"),
-        ));
+    let lock = env.fs().lock(&data.join("LOCK")).await;
+    let Some(lock) = lock.map_err(|error| unusable(file, &error))? else {
+        return Err((Exit::InUse, in_use(file)));
     };
-    let free = env.fs().free(data).await.map_err(unusable)?;
-    let least = file.min_free_mib << 20;
-    if free < least {
+    let free = env.fs().free(data).await;
+    let free = free.map_err(|error| unusable(file, &error))?;
+    if free < file.min_free_mib << 20 {
         let reason = format!(
-            "only {} MiB are free for {at}, and min_free_mib asks for {}. If there is a file named ballast \
+            "only {} MiB are free for {}, and min_free_mib asks for {}. If there is a file named ballast \
              in it, delete that one and no other",
             free >> 20,
+            data.display(),
             file.min_free_mib
         );
         return Err((Exit::DiskFull, reason));
     }
-    let engine = file.settings.engine_dir();
-    let first = !holds(&engine);
-    let path = data.join("ballast");
-    let size = file.ballast_mib << 20;
-    // Whoever has deleted it needs the room for longer than until the next start. An empty file asks for it
-    // again, and so does one that was not finished.
-    if !first && !holds(&path) {
+    Ok(lock)
+}
+
+/// Sees to the ballast of a member. `new` says that this process has made the node one, and only then is
+/// there a ballast without anybody asking for it.
+///
+/// Whoever has deleted it needs the room for longer than until the next start. An empty file asks for it
+/// again, and so does one that was not finished. A node that was cut off between `NODE` and the ballast has
+/// none either, and hears the same.
+// D-310
+async fn weigh(env: &RealEnv, file: &NodeFile, new: bool) -> Result<(), Ended> {
+    let data = &file.settings.data;
+    let made = async {
+        let held = env.fs().read_dir(data).await?;
+        let there = held.iter().any(|name| name.ends_with("ballast"));
+        let size = file.ballast_mib << 20;
+        if new || there {
+            let room = env.fs().free(data).await?;
+            let room = room.saturating_sub(file.min_free_mib << 20);
+            let made = ballast(env, &data.join("ballast"), size, room).await;
+            return made.map_err(|error| error_while("ballast", error));
+        }
         if size > 0 {
             let text = format!(
                 "there is no ballast, and the node makes none again by itself. To have one, make an empty \
-                 file named ballast in {at} and start the node again"
+                 file named ballast in {} and start the node again",
+                data.display()
             );
             say(Level::WARN, &text);
         }
-    } else {
-        let made = ballast(env, &path, size, free - least).await;
-        made.map_err(|error| unusable(error_while("ballast", error)))?;
-    }
-    // The server founds one in an empty directory too, and in one that has nothing but the format.
-    let founds = first || {
-        let held = env.fs().read_dir(&engine).await;
-        let held = held.map_err(|error| unusable(error_while("engine", error)))?;
-        let format = [FORMAT_FILE, FORMAT_TMP].map(Path::new);
-        held.iter().all(|name| format.contains(&name.as_path()))
+        Ok(())
     };
-    Ok((lock, founds))
+    made.await.map_err(|error| unusable(file, &error))
 }
 
 /// Makes the ballast at `path` `size` bytes long, if `room` is enough for what is missing of it. Else the
@@ -258,6 +546,14 @@ async fn ballast(env: &RealEnv, path: &Path, size: u64, room: u64) -> io::Result
     env.fs().sync_dir(path.parent().unwrap_or(path)).await
 }
 
+/// What stands on a disk can be the only copy, so no text for a person says to take anything away.
+#[cfg(test)]
+pub(crate) fn tells_nobody_to_delete(says: &str) {
+    for word in ["delete", "remove", "empty", "erase", "wipe"] {
+        assert!(!says.to_lowercase().contains(word), "{says}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ananke_env::copy_of;
@@ -280,6 +576,8 @@ mod tests {
             assert_eq!(error.to_string(), text);
         }
         assert_eq!(exit_of(&another), Exit::AnotherCluster);
+        let emptied = io::Error::new(ErrorKind::InvalidData, NoFirstState);
+        assert_eq!(exit_of(&emptied), Exit::NotItsStore);
         assert_eq!(exit_of(&io::Error::other("a hole")), Exit::Other);
         let sample = include_str!("../node.toml");
         for exit in [
@@ -288,6 +586,8 @@ mod tests {
             Exit::InUse,
             Exit::DiskFull,
             Exit::AnotherCluster,
+            Exit::NotItsStore,
+            Exit::Later,
             Exit::Address,
             Exit::Disk,
             Exit::DiskHangs,
@@ -295,6 +595,103 @@ mod tests {
         ] {
             let line = format!("\n#   {}  ", exit as u8);
             assert_eq!(sample.matches(&line).count(), 1, "{exit:?}");
+        }
+    }
+
+    /// The words of a node that waits: on a blank disk the command, also at a node that does not take it,
+    /// where its disk is another one's what each of the two says, and else for whom it waits.
+    #[test]
+    fn a_node_that_waits_says_what_a_person_does_next_or_for_whom_it_waits() {
+        let text = "id = 1\ndata = \"/disk/ananke\"\n[cluster.nodes]\n1 = \"127.0.0.1:1\"\n\
+                    2 = \"127.0.0.1:2\"\n3 = \"127.0.0.1:3\"\n";
+        let file = file::read(text).expect("a file");
+        let is = Configured {
+            node: 1,
+            founding: 7,
+            three: [1, 2, 3],
+        };
+        let mut other = Wire::<RealEnv>::blank(2, 7);
+        other.cluster = 9;
+        let here = "type here: ananke-server init --config /etc/node.toml";
+        let there = "type at node 1: ananke-server init --config FILE";
+        for (node, one, two, cluster, found, warns, says) in [
+            (1, 1, 0, 0, None, true, ["not mounted: stop the node", here]),
+            (2, 1, 0, 0, None, true, ["no data in /disk/ananke", there]),
+            (
+                1,
+                2,
+                3,
+                0,
+                None,
+                false,
+                ["has the order", "of nodes 2 and 3."],
+            ),
+            (1, 3, 0, 9, None, false, ["founds cluster 9", "of node 3."]),
+            (2, 1, 0, 9, None, false, ["joins cluster 9", "of node 1."]),
+            (
+                1,
+                2,
+                3,
+                9,
+                Some(&other),
+                true,
+                ["file of node 1", "NODE says node 2"],
+            ),
+            (1, 2, 3, 9, Some(&other), true, ["files of all three", here]),
+            (
+                1,
+                2,
+                3,
+                8,
+                Some(&other),
+                false,
+                ["founds cluster 8", "of nodes 2"],
+            ),
+        ] {
+            let event = TraceEvent::NodeWaits {
+                node,
+                first: 1,
+                one,
+                other: two,
+                cluster,
+            };
+            let said = waits(&event, Path::new("/etc/node.toml"), &file, is, found);
+            let (level, said) = said.expect("words");
+            assert_eq!(level == Level::WARN, warns, "{said}");
+            for word in says {
+                assert!(said.contains(word), "{word}: {said}");
+            }
+            tells_nobody_to_delete(&said);
+        }
+    }
+
+    /// Each end of a start has the exit code of its row, and its words name the data directory. None says to
+    /// delete or to empty something: what stands there can be the only copy.
+    #[test]
+    fn an_end_of_a_start_has_its_code_and_tells_nobody_to_delete_anything() {
+        let text = "id = 3\ndata = \"/disk/ananke\"\n[cluster.nodes]\n1 = \"127.0.0.1:1\"\n\
+                    2 = \"127.0.0.1:2\"\n3 = \"127.0.0.1:3\"\n";
+        let file = file::read(text).expect("a file");
+        let error = || "an error".to_owned();
+        for (why, code) in [
+            (End::NoDirectory, 11),
+            (End::AnotherDisk, 11),
+            (End::Locked, 12),
+            (End::NoRoom(error()), 13),
+            (End::AnotherFounding, 14),
+            (End::NoName, 15),
+            (End::Damaged, 15),
+            (End::AnotherEngine, 15),
+            (End::CannotRestore, 15),
+            (End::AnotherNode(2), 15),
+            (End::EngineGone, 15),
+            (End::Later(2), 17),
+            (End::Disk(error()), 21),
+        ] {
+            let (exit, says) = ended(&why, &file, None);
+            assert_eq!(exit as u8, code, "{why:?}: {says}");
+            assert!(says.contains("/disk/ananke"), "{why:?}: {says}");
+            tells_nobody_to_delete(&says);
         }
     }
 }

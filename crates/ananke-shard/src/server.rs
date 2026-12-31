@@ -84,7 +84,7 @@ use crate::collection::{
 };
 use crate::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use crate::frame::decode;
-use crate::identity::Named;
+use crate::identity::{Named, named};
 use crate::ids::{self, IdBlocks};
 use crate::inbox::{Inbox, Received};
 use crate::install::{self, SnapAnswer, SnapJob};
@@ -434,6 +434,10 @@ fn digest_of(
     servers: &[(ServerId, SocketAddr)],
     configured: &[Range],
 ) -> Bytes {
+    system::encode_digest(digest(bootstrap, servers, configured))
+}
+
+fn digest(bootstrap: &[ServerId], servers: &[(ServerId, SocketAddr)], configured: &[Range]) -> u32 {
     let spans: Vec<(RangeId, Bytes, Bytes)> = configured
         .iter()
         .map(|range| {
@@ -441,7 +445,27 @@ fn digest_of(
             (range.id, span.start, span.end)
         })
         .collect();
-    system::encode_digest(system::digest(bootstrap, servers, &spans))
+    system::digest(bootstrap, servers, &spans)
+}
+
+/// The digest of what a cluster is founded with, as `NODE` keeps it
+/// ([`Configured::founding`](crate::identity::Configured::founding)): the three nodes that found it and
+/// its ranges, 0 and 1 among them. It is the number that range 0 has of a cluster whose nodes know who
+/// they are. No address is in it, since a node may get another one (ananke#43).
+// D-310
+#[must_use]
+pub fn founding(config: &ServerConfig) -> u32 {
+    let mut three = config.bootstrap.clone();
+    three.sort_unstable();
+    let names: Vec<_> = three.iter().map(|id| (*id, named::name(*id))).collect();
+    digest(&three, &names, &every_range(config))
+}
+
+/// Ranges 0 and 1, and those that `config` names: all that a cluster has when it is founded.
+#[must_use]
+pub fn every_range(config: &ServerConfig) -> Vec<Range> {
+    let system = [Range::root(), Range::meta()].into_iter();
+    system.chain(config.ranges.iter().cloned()).collect()
 }
 
 /// Why a node does not start on a store that another configuration has founded: [`run`]'s error holds
@@ -494,6 +518,20 @@ impl std::fmt::Display for NoAddress {
 }
 
 impl std::error::Error for NoAddress {}
+
+/// The socket of a node that listens on `listen`.
+///
+/// # Errors
+///
+/// The system's, as a [`NoAddress`].
+// D-310: the program binds before it knows whether its node has a server to run.
+pub async fn bind<E: Environment>(
+    env: &E,
+    listen: SocketAddr,
+) -> io::Result<<E::Net as Network>::Socket> {
+    let bound = env.net().bind(listen).await;
+    bound.map_err(|error| io::Error::new(error.kind(), NoAddress { listen, error }))
+}
 
 /// Range 1's state at index 0 (SHARD.md §1, §2): a record per user range keyed by its
 /// end key. Returns what `MetaApplied { index: 0 }` names.
@@ -5987,6 +6025,17 @@ async fn meta_sender<E: Environment>(
 /// replica the node holds with it and re-seeds each in a fresh engine beside the
 /// refused directory before any of them serves (D-077, `reseed`).
 pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()> {
+    run_at(env, config, None).await
+}
+
+/// [`run`] of a node whose socket is `bound` already. A node that knows who it is has had it since before it
+/// was a member, and what came there meanwhile is still in it. `None` binds the node's address here.
+// D-310
+pub(crate) async fn run_at<E: Environment>(
+    env: E,
+    config: ServerConfig,
+    bound: Option<Named<E>>,
+) -> io::Result<()> {
     let ServerConfig {
         id,
         listen,
@@ -6099,14 +6148,15 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
     };
     // D-308: with an identity `listen` can be the node's name, and its place stands in the identity.
     let place = identity.as_ref().map_or(listen, |identity| identity.listen);
-    let sock = env.net().bind(place).await;
-    let no_address = |error: io::Error| {
-        let listen = place;
-        io::Error::new(error.kind(), NoAddress { listen, error })
-    };
-    let sock = Arc::new(match &identity {
-        Some(identity) => Named::node(env.clone(), sock.map_err(no_address)?, identity.clone()),
-        None => Named::plain(env.clone(), sock.map_err(no_address)?),
+    let sock = Arc::new(match bound {
+        Some(bound) => bound,
+        None => {
+            let sock = bind(&env, place).await?;
+            match &identity {
+                Some(identity) => Named::node(env.clone(), sock, identity.clone()),
+                None => Named::plain(env.clone(), sock),
+            }
+        }
     });
     // The run's nonce (SHARD.md §5, Q17): drawn at every start from the node's own
     // generator, as a re-seed draws a store incarnation, and carried by every refill
@@ -7228,10 +7278,13 @@ async fn reseed<E: Environment>(
     };
     // D-306: the engine of a store with a number says so in its format's record, before anything
     // else is there. So an older version refuses it and does not take its marker for a loss.
+    // An error on the way to a whole engine says what it was that could not be made (D-310).
+    let fails = |error| error_while("the re-seed's fresh engine", error);
     if store.is_some()
-        && let Verdict::Fresh(dir) = check_format(env, &fresh.dir).await?
+        && let Verdict::Fresh(dir) = check_format(env, &fresh.dir).await.map_err(fails)?
     {
-        record_numbered_format(env, dir).await?;
+        let recorded = record_numbered_format(env, dir).await;
+        recorded.map_err(|error| fails(error_while("recording the store's format", error)))?;
     }
     // The fresh engine is opened through the first range's store, or, on a node that
     // hosts none, through its anchor (`ANCHOR_GROUP`), as the start opens it.
@@ -7256,7 +7309,7 @@ async fn reseed<E: Environment>(
         // A fresh directory that refuses or fails is not something a second re-seed
         // can mend: the node stops, and says which of the two it was.
         Start::Refused(error) | Start::Failed(error) => {
-            return Err(error_while("the re-seed's fresh engine", error));
+            return Err(fails(error));
         }
     };
 
@@ -7277,12 +7330,11 @@ async fn reseed<E: Environment>(
         // other is a sibling prefix in that same engine (§2, §4).
         let (mut store, mut recovered) = match first_opened.take() {
             Some(opened) => opened,
-            None => {
-                opened[0]
-                    .1
-                    .open_sibling(KeyPrefix::group(range.id.get()))
-                    .await?
-            }
+            None => opened[0]
+                .1
+                .open_sibling(KeyPrefix::group(range.id.get()))
+                .await
+                .map_err(fails)?,
         };
         if refused_ranges.iter().any(|refused| refused.id == range.id) {
             // A replica of a system range rebuilt in a fresh engine starts its state
@@ -7310,7 +7362,8 @@ async fn reseed<E: Environment>(
                     let descriptors = meta_state_into(bootstrap, bootstrap_ranges, &mut initial);
                     reseeded_meta = Some(descriptors);
                 }
-                store.engine().write(initial, true).await?;
+                let written = store.engine().write(initial, true).await;
+                written.map_err(fails)?;
             }
             // PROPOSED(D-108): the instrument read from the range layer's set.
             let incarnation = range_variants.new_incarnation(env, range.id.get());
@@ -7321,7 +7374,10 @@ async fn reseed<E: Environment>(
                 // engine's log may leave the replica with no mark at all.
                 // PROPOSED(D-081): the re-seed shape's variant.
                 let synced = !node_variants.contains(NodeVariant::ReseedMarkNotSynced);
-                store.mark_reseeded(incarnation, synced).await?;
+                store
+                    .mark_reseeded(incarnation, synced)
+                    .await
+                    .map_err(fails)?;
                 recovered.quarantined = true;
             }
         }

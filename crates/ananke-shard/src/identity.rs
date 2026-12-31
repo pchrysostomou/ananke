@@ -13,7 +13,7 @@
 //! order of events. [`mod@disk`] looks for it, and does what it says.
 //!
 //! A server goes by it only where [`ServerConfig::identity`](crate::server::ServerConfig::identity)
-//! is set, and nothing sets it yet but tests.
+//! is set. The program sets it for each node (D-310), and most scenarios of the simulator do not.
 //!
 //! On the wire [`mod@head`] stands in front of each packet and says who sends it and which store it is
 //! for, and [`mod@named`] is the socket that writes and checks it. [`run`] starts a server so.
@@ -41,8 +41,9 @@ use std::net::SocketAddr;
 use ananke_env::Environment;
 use ananke_raft::store::MarkerVariant;
 use ananke_raft::types::ServerId;
+use ananke_storage::WriteBatch;
 
-use crate::server::ServerConfig;
+use crate::server::{ServerConfig, every_range, initial_state};
 
 /// Who a node is, as its server and its socket need it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,21 +106,37 @@ impl Identity {
             .map(|id| (ServerId(*id), at(*id)))
             .collect()
     }
+
+    /// What the engine of this node begins with: the first state of the cluster that `config` founds where
+    /// the node is one of the three, and nothing elsewhere.
+    #[must_use]
+    pub fn first_state(&self, config: &ServerConfig) -> Option<WriteBatch> {
+        let ranges = every_range(config);
+        self.three
+            .contains(&self.node.node)
+            .then(|| initial_state(&config.bootstrap, &self.founders(), &ranges, &ranges).0)
+    }
 }
 
 /// Runs the server of a node that knows who it is: `config` has the addresses as its file has them, and
 /// `node` is what its `NODE` says. Inside the server each of the three has its name in place of its
-/// address, this node too, and its socket is a [`Named`].
+/// address, this node too, and its socket is a [`Named`]: `bound` is the one on which the node waited until
+/// it was a member ([`Wire`]), and `None` binds the address here.
+///
+/// Whoever has waited gives the socket on and does not bind a second time. A real listener lives in a task
+/// that ends some time after its socket is dropped, so the address can still be taken then, and what comes
+/// between the two binds is lost.
 ///
 /// # Errors
 ///
 /// Those of [`crate::server::run`] and of [`Identity::new`].
-// D-308
+// D-308, D-310
 pub async fn run<E: Environment>(
     env: E,
     mut config: ServerConfig,
     node: NodeFile,
     rules: Variant,
+    bound: Option<Named<E>>,
 ) -> io::Result<()> {
     let identity = Identity::new(&config, node, rules)?;
     let inside = |id: u64, at: SocketAddr| match identity.three.contains(&id) {
@@ -130,8 +147,11 @@ pub async fn run<E: Environment>(
     for (id, at) in &mut config.servers {
         *at = inside(id.0, *at);
     }
+    if let Some(bound) = &bound {
+        bound.becomes(identity.clone());
+    }
     config.identity = Some(identity);
-    crate::server::run(env, config).await
+    crate::server::run_at(env, config, bound).await
 }
 
 /// Which rules a node goes by. The first is right. Each of the others leaves one out, for a test
