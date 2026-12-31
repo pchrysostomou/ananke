@@ -69,6 +69,10 @@ struct Rule {
     named: bool,
     /// The word is for a store whose log holds the fence.
     holds: bool,
+    /// A store that was told votes only in terms above that of its word. The rule that is built does
+    /// not ask this, since its told store holds the fence. It stands in for that where `holds` is
+    /// left out.
+    above: bool,
     /// The answer to a request for a vote counts only for the store that asked.
     bound: bool,
     /// A marked store votes for nobody and does not stand.
@@ -85,6 +89,7 @@ const WHOLE: Rule = Rule {
     per_store: true,
     named: true,
     holds: true,
+    above: false,
     bound: true,
     silent: true,
     no_echo: true,
@@ -227,7 +232,8 @@ impl Step {
 }
 
 /// What one server holds. `vote` is a server's number from 1, and 0 is no vote; `votes` has a bit for
-/// each server that voted for it.
+/// each server that voted for it. `word` is the term of the word that it took, and stays 0 unless
+/// [`Rule::above`] asks for it.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 struct Server {
     store: u8,
@@ -236,6 +242,7 @@ struct Server {
     role: u8,
     votes: u8,
     marked: u8,
+    word: u8,
     len: u8,
     log: [u8; PLACES],
 }
@@ -404,8 +411,9 @@ impl Model {
         }
     }
 
-    fn may_vote(&self, a: &Server, last: (u8, u8)) -> bool {
-        last >= a.last() && (a.marked == 0 || !self.rule.silent)
+    fn may_vote(&self, a: &Server, t: u8, last: (u8, u8)) -> bool {
+        let may = a.marked == 0 || !self.rule.silent;
+        last >= a.last() && may && (!self.rule.above || t > a.word)
     }
 
     /// Whether the leader has a fence for the store, and whether it has committed one.
@@ -615,7 +623,7 @@ impl Model {
             return;
         }
         for t in (a.term + 1).max(least)..=self.terms {
-            if !self.may_vote(&a, a.last()) || (self.lean && s.candidates(t) > 1) {
+            if !self.may_vote(&a, t, a.last()) || (self.lean && s.candidates(t) > 1) {
                 continue;
             }
             let mut z = *s;
@@ -639,14 +647,18 @@ impl Model {
             if b.role == STANDS
                 && free(b.term)
                 && b.votes & 1 << x == 0
-                && self.may_vote(&a, b.last())
+                && self.may_vote(&a, b.term, b.last())
             {
                 let mut z = *s;
                 grant(&mut z, b.term);
                 z.server[y].votes |= 1 << x;
                 push(pre.then(Act::Vote(x, y, b.term)), z);
             }
-            if d.term != 0 && free(d.term) && d.votes & 1 << x == 0 && self.may_vote(&a, d.last) {
+            if d.term != 0
+                && free(d.term)
+                && d.votes & 1 << x == 0
+                && self.may_vote(&a, d.term, d.last)
+            {
                 let mut z = *s;
                 grant(&mut z, d.term);
                 z.asked[y].votes |= 1 << x;
@@ -686,9 +698,12 @@ impl Model {
             let l = s.office[t].leader as usize - 1;
             let step = pre.then(Act::Word(x, l, t as u8, j as u8 + 1));
             // In the word's own term a told store does no more than a marked one, as long as the fence
-            // is committed and in its log.
-            let silent = self.rule.committed && self.rule.holds;
-            let (z, least) = (s.told(x, t), if silent { a.term + 1 } else { 0 });
+            // is committed, and in its log or no vote is given there.
+            let silent = self.rule.committed && (self.rule.holds || self.rule.above);
+            let (mut z, least) = (s.told(x, t), if silent { a.term + 1 } else { 0 });
+            if self.rule.above {
+                z.server[x].word = t as u8;
+            }
             if self.lean {
                 self.acts(&z, x, step, least, push);
             } else {
@@ -841,7 +856,7 @@ impl Model {
                 u8::from(a.vote != 0) * 2
             };
             let mut h = mix(
-                all(&[a.store, a.term, a.role, a.marked, a.len, vote]),
+                all(&[a.word, a.store, a.term, a.role, a.marked, a.len, vote]),
                 all(&a.log),
             );
             h = mix(h, all(&[d.term, d.last.0, d.last.1]));
@@ -952,6 +967,9 @@ impl Model {
                 &mut a.len,
             ] {
                 f(v);
+            }
+            if self.rule.above {
+                f(&mut a.word);
             }
             wide(&mut a.votes, &mut f);
             a.log[..places].iter_mut().for_each(&mut f);
@@ -1328,11 +1346,16 @@ fn a_marked_store_that_echoes_lets_a_replaced_leader_read() {
     );
 }
 
-/// This part is for a change of the voters: on three servers without one nothing goes wrong.
+/// This part is for a change of the voters: on three servers without one nothing goes wrong. The row
+/// leaves out that a store holds its fence when it is told. It keeps, by [`Rule::above`], that a told
+/// store does not vote in the term of its word, which the rule that is built has from the fence. So
+/// it is not that rule with one line less. Without this too the search comes to two leaders in the
+/// word's own term, where the second is no voter yet, and the core never lets such a server stand.
 #[test]
 fn a_word_to_a_store_without_its_fence_makes_a_leader_that_lacks_an_entry() {
     let rule = Rule {
         holds: false,
+        above: true,
         ..WHOLE
     };
     breaks(Model { rule, ..CHANGE }, Wrong::ALeaderLacksACommittedEntry);
@@ -1425,6 +1448,11 @@ fn the_reductions_hide_no_fault() {
         },
         Rule {
             holds: false,
+            ..WHOLE
+        },
+        Rule {
+            holds: false,
+            above: true,
             ..WHOLE
         },
         Rule {
