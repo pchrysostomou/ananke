@@ -62,8 +62,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ananke_env::{
-    Clock, Decision, Either, Environment, File, FileSystem, MAX_FRAME_LEN, Network, OpenOptions,
-    Socket, StartOver, TraceEvent, race,
+    Clock, Decision, Either, Environment, File, FileSystem, OpenOptions, Socket, StartOver,
+    TraceEvent, race,
 };
 use ananke_raft::core::{RaftConfig, SnapshotAction};
 use ananke_raft::message::{Frame, Message, SnapshotStatus, take_mark};
@@ -76,6 +76,7 @@ use bytes::Bytes;
 
 use crate::collection::{Collection, Mark, Marks};
 use crate::descriptor::RangeDescriptor;
+use crate::identity::Named;
 use crate::merge::{self, Rules};
 use crate::offices::{Office, Offices};
 use crate::open_splits::{self, OpenSplit, OpenSplits};
@@ -420,7 +421,7 @@ impl Drop for Making {
 /// read it from.
 // PROPOSED(D-127): the node answers a chunk while its `snapshot` task is installing.
 #[must_use]
-pub fn queued(id: ServerId, range: RangeId, message: &Message) -> Option<Bytes> {
+pub fn queued(id: ServerId, range: RangeId, message: &Message, largest: usize) -> Option<Bytes> {
     let Message::InstallSnapshot {
         term,
         last_index,
@@ -436,7 +437,7 @@ pub fn queued(id: ServerId, range: RangeId, message: &Message) -> Option<Bytes> 
         message: snapshot::waiting(*term, (*last_index, *last_term, *take)),
     }
     .encode();
-    let mut builder = crate::frame::Builder::new(MAX_FRAME_LEN);
+    let mut builder = crate::frame::Builder::new(largest);
     if !builder.fits(encoded.len()) {
         return None;
     }
@@ -1351,7 +1352,7 @@ pub(crate) fn leave_the_tables<E: Environment>(
 pub struct Task<E: Environment> {
     env: E,
     id: ServerId,
-    sock: Arc<<E::Net as Network>::Socket>,
+    sock: Arc<Named<E>>,
     addrs: BTreeMap<ServerId, SocketAddr>,
     pub(crate) peer_lookup: Option<crate::registry::PeerLookup>,
     /// The ranges that this node leads, by the `raft` task's word. `None` where no such task
@@ -1474,7 +1475,7 @@ impl<E: Environment> Task<E> {
     pub fn new(
         env: E,
         id: ServerId,
-        sock: Arc<<E::Net as Network>::Socket>,
+        sock: Arc<Named<E>>,
         addrs: BTreeMap<ServerId, SocketAddr>,
         stores: Arc<std::sync::Mutex<BTreeMap<RangeId, Arc<RaftStore<E>>>>>,
         config: RaftConfig,
@@ -2313,7 +2314,7 @@ impl<E: Environment> Task<E> {
             message: chunk,
         }
         .encode();
-        let frame = match self.plan.route(range, to, &encoded) {
+        let frame = match self.plan.route(range, to, &encoded, self.sock.largest()) {
             Ok(Route::OwnFrame(frame)) => frame,
             Ok(Route::Outbox) => {
                 // The variant: the chunk goes through the per-peer outbox. The node has
@@ -2321,7 +2322,7 @@ impl<E: Environment> Task<E> {
                 // is decided — in the planner's `frames` count, which no longer moves
                 // with `chunks` — and the chunk is shipped unframed-with-others so the
                 // stream still runs and the check reads a count, not a hang.
-                let mut builder = crate::frame::Builder::new(MAX_FRAME_LEN);
+                let mut builder = crate::frame::Builder::new(self.sock.largest());
                 builder.push(range, &encoded);
                 builder.finish()
             }
@@ -4321,7 +4322,7 @@ impl<E: Environment> Task<E> {
             message,
         };
         if let Some(addr) = self.route(asker.id) {
-            let mut builder = crate::frame::Builder::new(MAX_FRAME_LEN);
+            let mut builder = crate::frame::Builder::new(self.sock.largest());
             let encoded = answer.encode();
             if builder.fits(encoded.len()) {
                 builder.push(range, &encoded);
@@ -4332,7 +4333,7 @@ impl<E: Environment> Task<E> {
         // No route: back to the sender of the chunk's frame. The question about the route has
         // range 0 asked, and the next answer goes over the route once there is one.
         // D-230: an answer without a route goes back to its request's sender.
-        let mut returns = crate::returned::Returns::new(MAX_FRAME_LEN);
+        let mut returns = crate::returned::Returns::new(self.sock.largest());
         if returns.push((asker.sender, asker.id), range, &answer) {
             self.env
                 .trace(crate::returned::event(asker.id, range, &answer));
@@ -4619,6 +4620,7 @@ pub(crate) fn fnv(bytes: &[u8]) -> u64 {
 pub(crate) mod tests {
     use super::*;
     use crate::snapshot::ONCE;
+    use ananke_env::{MAX_FRAME_LEN, Network};
 
     /// A snapshot from before the last merge of its range.
     // D-272, D-208
@@ -5666,7 +5668,8 @@ pub(crate) mod tests {
             .expect("the store opens");
         let store = Arc::new(store);
         let here = |port: u16| SocketAddr::from(([10, 0, 0, 1], port));
-        let sock = Arc::new(env.net().bind(here(port)).await.expect("a socket"));
+        let sock = env.net().bind(here(port)).await.expect("a socket");
+        let sock = Arc::new(Named::plain(env.clone(), sock));
         let at = here(port + 3);
         let follower = Arc::new(env.net().bind(at).await.expect("the follower's socket"));
         let stores = Arc::new(std::sync::Mutex::new(
@@ -6794,7 +6797,8 @@ pub(crate) mod tests {
             "an install is marked while it is made: the switch saw no mark"
         );
         assert!(!after, "and the mark goes with it");
-        let frame = queued(ServerId(1), R2, &resent_last_chunk()).expect("a chunk is answered");
+        let frame = queued(ServerId(1), R2, &resent_last_chunk(), MAX_FRAME_LEN)
+            .expect("a chunk is answered");
         let decoded = crate::frame::decode(&frame).expect("one frame");
         let [tagged] = &decoded.messages[..] else {
             panic!("one message in the frame");
@@ -6815,7 +6819,13 @@ pub(crate) mod tests {
             tagged.frame.message
         );
         assert!(
-            queued(ServerId(1), R2, &snapshot::waiting(2, (30, 2, TAKE))).is_none(),
+            queued(
+                ServerId(1),
+                R2,
+                &snapshot::waiting(2, (30, 2, TAKE)),
+                MAX_FRAME_LEN
+            )
+            .is_none(),
             "an answer is not a chunk, and is not answered"
         );
     }

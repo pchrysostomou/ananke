@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ananke_env::{
-    Clock, Either, Environment, Instant, MergeEnd, Network, RangeState, Socket, TraceEvent, race,
+    Clock, Either, Environment, Instant, MergeEnd, RangeState, Socket, TraceEvent, race,
 };
 use ananke_raft::apply::{SplitRefusal, user_key_of};
 use ananke_raft::client::{Reply, Request};
@@ -1092,7 +1092,7 @@ impl<E: Environment> ServerHost<E> {
 async fn merge_sender<E: Environment>(
     env: E,
     id: ServerId,
-    sock: Arc<<E::Net as Network>::Socket>,
+    sock: Arc<crate::identity::Named<E>>,
     addrs: BTreeMap<ServerId, SocketAddr>,
     peer_lookup: Option<PeerLookup>,
     meta: Vec<ServerId>,

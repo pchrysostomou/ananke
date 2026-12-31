@@ -15,17 +15,17 @@ use super::file::{self, FILE, FILE_NEW, Read};
 use super::step::{
     Action, End, EngineDir, EngineSays, Event, Failure, Found, NodeSays, Own, State,
 };
-use super::{NodeFile, Standing, Variant};
+use super::{NodeFile, Standing, Told, Variant, Wire};
 use crate::collection::inventory_dir;
 use crate::reseed::{FIRST_GENERATION, generation_dir, generation_of};
 
 /// How often a node that waits looks at its disk.
-const LOOK: Duration = Duration::from_secs(60);
+pub(super) const LOOK: Duration = Duration::from_secs(60);
 
 /// How a node's start has ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Began {
-    /// A server is to run on the store of this number ([`Action::Run`]).
+    /// A server is to run on this store ([`Action::Run`]).
     Runs(Option<u64>),
     /// The process ends.
     Ends(End),
@@ -58,19 +58,43 @@ impl<E: Environment> Disk<E> {
         }
     }
 
-    /// A start, up to where a server runs or the process ends. A node that waits stays here.
+    /// A start, up to where a server runs or the process ends. A node that waits stays here, and
+    /// without a socket it hears nobody.
     pub async fn begin(&self, state: &mut State) -> Began {
+        self.drive(state, None).await
+    }
+
+    /// [`Disk::begin`] of a node that hears the others and its operator at `wire` while it waits.
+    // D-309
+    pub async fn begin_at(&self, state: &mut State, wire: &mut Wire<'_, E>) -> Began {
+        let began = self.drive(state, Some(wire)).await;
+        // Who gave the order hears the end of it.
+        if let (Began::Runs(Some(_)), Some(node)) = (&began, state.node()) {
+            wire.tell(Told::Member(node.node, node.cluster)).await;
+        }
+        began
+    }
+
+    async fn drive(&self, state: &mut State, mut wire: Option<&mut Wire<'_, E>>) -> Began {
         let mut event = Event::Start;
         loop {
             let actions = state.step(event);
             // What the step has read counts for its own writes. What it writes counts once it is done.
             let last = state.node().cloned();
-            event = match self.perform(last, actions).await {
+            // A start on the disk of another node or `[cluster]` writes nothing, and says who it is all
+            // the same.
+            if let (Some(wire), Some(node)) = (wire.as_deref_mut(), state.stands()) {
+                wire.becomes(&node);
+            }
+            event = match self.perform(last, actions, wire.as_deref_mut()).await {
                 Next::Event(event) => event,
-                Next::Waits => {
-                    self.env.clock().sleep(LOOK).await;
-                    Event::Minute
-                }
+                Next::Waits => match wire.as_deref_mut() {
+                    Some(wire) => wire.next().await,
+                    None => {
+                        self.env.clock().sleep(LOOK).await;
+                        Event::Minute
+                    }
+                },
                 Next::Began(began) => {
                     state.step(Event::Done);
                     return began;
@@ -81,7 +105,12 @@ impl<E: Environment> Disk<E> {
 
     /// Does `actions` in their order, up to the first that fails. `last` is what `NODE` held when
     /// this process last read or wrote it.
-    async fn perform(&self, mut last: Option<NodeFile>, actions: Vec<Action>) -> Next {
+    async fn perform(
+        &self,
+        mut last: Option<NodeFile>,
+        actions: Vec<Action>,
+        mut wire: Option<&mut Wire<'_, E>>,
+    ) -> Next {
         let mut did = false;
         for action in actions {
             let done = match action {
@@ -89,11 +118,27 @@ impl<E: Environment> Disk<E> {
                     self.env.trace(event);
                     continue;
                 }
+                // D-309: a node without a socket has nobody to say it to.
+                Action::Send(to, packet) => {
+                    if let Some(wire) = &wire {
+                        wire.send(to, packet).await;
+                    }
+                    continue;
+                }
+                Action::Tell(told) => {
+                    if let Some(wire) = &mut wire {
+                        wire.tell(told).await;
+                    }
+                    continue;
+                }
                 Action::Look => return Next::Event(Event::Found(self.look().await)),
                 Action::Run(store) => return Next::Began(Began::Runs(store)),
                 Action::End(why) => return Next::Began(Began::Ends(why)),
                 Action::Write(node) => {
                     let written = self.write(last.as_ref(), &node).await;
+                    if let (Ok(()), Some(wire)) = (&written, &mut wire) {
+                        wire.becomes(&node);
+                    }
                     last = Some(node);
                     written
                 }
@@ -217,6 +262,7 @@ impl<E: Environment> Disk<E> {
                 Standing::Member => "member",
                 Standing::Joining(order) => order.as_str(),
             },
+            rebuilt: next.rebuilt,
             known: next.peers.keys().copied().collect(),
             counts: next.peers.values().map(|peer| peer.count).collect(),
             stores: next.peers.values().map(|peer| peer.store).collect(),

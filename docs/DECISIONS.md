@@ -54453,4 +54453,128 @@ changes.
 
 ---
 
-_Next entry: D-308. Add one before implementing anything not covered above._
+## D-308 — A packet says which store sends it and which store it is for, and inside a node the three have names
+
+**Decided 2026-12-30** as the next part of step 9 of the program that runs real nodes (D-292), for #43.
+
+**Question.** A node knew the others by their addresses alone. A packet said nothing about its sender's store, and
+nothing about whom it was for. So a yes to a vote counted for whoever was at the address when it came, and the first
+state of range 0, which every node writes by itself, held the addresses of that node's own file.
+
+**Decided.**
+- *The head.* 52 bytes stand in front of each packet of a node that knows who it is (D-306): a tag, the kind, the
+  numbers of the cluster, the node, its store and its start, the store that the packet is for, how many stores each of
+  the three has had, and a CRC-32C. Behind kind 0 stands a packet of before, byte for byte. Kinds 1 to 3 are a question,
+  its answer and "ask me"; 4 to 6 have numbers, and this version drops them and says so; 7 and 8 are an operator's. The
+  tags 0x61 to 0x6f are kept for later forms, and the log says of one that a later version sent it.
+- *What is taken* (`Book::judge`). A packet for another store is dropped before anything else is asked, and its sender
+  hears "ask me", once a second at most. One of kind 0 from a node has to name a store. Another cluster's packet is
+  dropped and nobody answers it. A client's request is taken; one that names another cluster is refused in words
+  (`AnotherCluster`), and so is each at a node that is no member yet (`NoMemberYet`). Such a node sends and takes no
+  packet of the server. A client names the cluster that answered it first.
+- *Names.* `0.0.0.N:0` stands for node N of the three, in the routes, the lookups, the collector and the records of
+  range 0. `Named` turns it into the place where the node was last heard, at each send, and gives it as the sender of
+  what the node sends. A late packet of an earlier start moves no place, by the head's count of starts. A node beyond
+  the three and a client keep their real addresses. A packet to a real address is for the last such node that was heard
+  there, and never for one of the three, whoever is there now.
+- *One bound.* `Named::largest` is the longest packet that fits with the head, and the outbox, the snapshots and the
+  installs go by it. The plans of `summary.rs` count the head always: two replicas fewer of 671,000.
+- *`identity: None`* sends what it sent: no head, no wait and no draw.
+
+**Two things are other than the design has them.**
+- *The sender asks a node beyond the three for its store first,* and drops the packet that it had for it. The design
+  asked this at the receiver alone. But such an address says no store, and a packet for no store is dropped. Raft sends
+  again.
+- *The digest of the bootstrap configuration covers the three names alone.* A file may name nodes beyond, whose entries
+  are addresses, and two files that differ in one would found two clusters.
+
+**Turned down.** Addresses as they are, with the store in each Raft message: every reader of range 0 would go on
+comparing addresses, and a node that moves would be another one. A head for `None` too: each pinned seed would move.
+
+**What this does not do.** Nothing compares the head's store with the one on file, nor its counts (rules 3 and 4 of the
+design): a second store of a node would be taken for the first, and nothing makes one yet. Who hears "ask me" does
+nothing with it. The place of a node is kept in memory and not on the disk. A node that was set back to an older copy of
+its disk (#460) and has moved as well is not found before its starts have caught up or the others start again. A member
+that runs does nothing with an operator's order (D-309). Range 0 refused a new node that gives the address of one of the
+three. It has their names now and refuses it no longer, so nobody reaches that node. `movement.rs` reads range 0 from
+outside a node and does not know the names.
+
+**Tests.**
+- `head_tests.rs` and `named_tests.rs`: each byte of the head changed to each other value, and each length that is cut;
+  later forms and unknown kinds; the table of what is taken; whose a real address is; a client that two clusters answer.
+  Nine plants are red there, each at its own words.
+- `sim/names.rs`, the right node on every seed of the tier and each broken one on 200 at most. *Two nodes exchange their
+  addresses while a yes to a vote is under way:* `NoReceiver` has two leaders in one term on 199 of 200 seeds; on seed
+  17 the first leader led in term 2 alone. The course is made by hand, with a second delivery of the packet. *A
+  collection and a lookup end:* `RealAddressAsFrom` never ends one. *Range 0's first state is the same for two files
+  that differ in addresses alone,* at a founding and at a re-seed: `AddressInTheFirstState` always shows.
+- `raft::messages_of` reads a packet behind its head, also one that is dropped for it. About a dozen places in `sim`
+  take the raw bytes. No run with such nodes uses them yet.
+- The digests of the 185 families are what they were. The night's three rows are weighed by D-206's recipe, with the
+  broken nodes on all seeds and on 200 (runs 52772860654, 52780406524). All but shard 27's are divided again.
+
+---
+
+## D-309 — Three nodes found a cluster once, over the wire, and a node on an empty disk waits and founds nothing
+
+**Decided 2026-12-30** as the next part of step 9 of the program that runs real nodes (D-292), for #43 (SHARD.md §2).
+
+**Question.** A start that goes by `NODE` waits on an empty disk (D-306). Somebody has to say when a cluster begins, and
+the three disks have to agree on it once, whatever is lost, late or doubled, however many machines run as one of them.
+
+**Decided.** Six writes (`identity/founding.rs`, W1 to W4'). *First* is the smallest of the three.
+- An operator's `init` goes to first alone. First asks the two others, and takes the order only where both answer and
+  neither is a member. It draws the cluster's number and its own store. Each other one joins with its own store.
+- First writes *the list*, the stores of all three, once for each cluster, and tells nobody before. The others make
+  their engines and write the list after it. First is a member only when both have said that they have this same list,
+  and the others when a member has it. From then on a node votes, holds ranges and answers clients.
+- Without the list one of the others may go to another founding, with a new store. With it, it leaves only on the word
+  of a first node that the cluster is given up. First says that of what its own disk drew, and of any other cluster only
+  once a person has said it (`--give-up`). A member never leaves.
+- A `NODE` of another node, or of another `[cluster]` than the file has, is written by a new founding alone. With the
+  list it is held like any other, also where the file names another three now. Without one it is as good as blank to the
+  others, so an order is taken once the files are right.
+- A node that waits hears an operator, and the identity's own packets. A client is told that nothing was done. A node
+  beyond the three founds with nobody, whatever a wrong address brings it.
+
+**What the design did not have.**
+- *`Found` is said again until the list is written.* First said it once, and a blank node asks nobody by itself. So one
+  lost packet stopped the founding until a second `init`, on 8 of 20 seeds (run 52769443269).
+- *The list goes over the wire only where the engine is whole too*, so a node that tells its list has both.
+- *First makes its engine at a start that finds the list and none.* Else each seed's founding stops (`ListAlone`).
+- *A node that was cut off behind its engine makes no second one.* `Disk::make_engine` refuses that at each start.
+
+**Shown.**
+- *The model,* each scene tried whole, up to 174,746 worlds: a lost disk, late and old answers, a second `init`, five
+  machines for the three numbers, a corrected `[cluster]`, also with another three, two machines with each other's
+  number, and two such things at once. No two clusters with two living members, no disk of a cluster that has a member
+  in another one, and a way on from each state. Tried once besides, up to 1,710,151 worlds and without a fault: files
+  put back, two machines for a number beside a corrected file or a lost disk, and right words (run 52807715580).
+- *Over the wire* (`sim/founding.rs`), a tenth of the packets lost, a tenth doubled, each up to 1.5 s late: a second
+  `init`, a crash, one behind each of the twelve writes, a lost disk, a corrected `[cluster]`, corrected numbers, and a
+  second machine as node 1, or as node 1 and as node 2. Green, also at 1,000 seeds (runs 52837397662, 52838042659).
+- *The night was red on nine seeds of two rows* (run 52817190535), the first of each by the scenario: nobody typed at a
+  first member's new disk (2021), and a run ended at a late `Founds` (1875). Both are mended.
+- *Broken nodes.* On 200 seeds, `ListAlone` and `MemberFirst` are caught on all, `LeavesWithTheList` on 81 and
+  `MemberBeforeAllHaveTheList` on 20, and on 25 where the first member's disk is lost. Planted faults are red (runs
+  52765882382, 52772148251, 52806003240, 52810780910).
+- *An empty disk* at one of the three and at a fourth node, while the cluster runs (`sim/disks.rs`, run 52805981468).
+  The right node waits and takes no step in any range, and the sweep's checks hold. Today's node loses an acknowledged
+  write on 199 and on 93 of 200 seeds. `BlankFounds`, for which a blank disk is a new node's, is caught on all.
+- The digests of the 185 families are what they were (run 52790426308). The rows are weighed at 1,000 seeds, the first
+  without its last two mishaps (runs 52794613650, 52794636816, 52796930214, 52796956448).
+
+**Not shown, and not so.**
+- *A wrong word.* `--give-up` says that the disk of a first node is gone for good. If that node lives, the others leave
+  it, but for its members (SHARD.md §2, #502). With one number doubled, on 176 of 1,000 seeds, no two clusters had two
+  living members each. With two doubled the rules allow it, and 130 seeds did not show it (run 52782715642).
+- *Two rare states have no way on by an order.* Two disks hold the lists of two foundings of other first nodes, and an
+  order gives up one. Or a node became a member after its answer to the order (7 and 6 worlds of run 52807715580). Such
+  a cluster can have served, so a person looks at its other nodes first, as SHARD.md §2 says.
+- Nothing sets an identity yet but tests. The program, and `replace` for a lost disk, come with later pieces.
+
+**Turned down.** A founding at the first start, without a word: no disk says whether it is new or not mounted.
+
+---
+
+_Next entry: D-310. Add one before implementing anything not covered above._

@@ -28,11 +28,13 @@
 //! comes with the packets.
 // D-306
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use ananke_env::TraceEvent;
 use ananke_raft::store::{Marker, joining_mark};
 
+use super::founding::{Asked, Here, Packet, To, Told};
 use super::{NodeFile, Order, Standing, Variant};
 use crate::reseed::FIRST_GENERATION;
 
@@ -43,6 +45,9 @@ pub struct Configured {
     pub node: u64,
     /// The digest of the cluster's part.
     pub founding: u32,
+    /// The nodes that found the cluster. The smallest of them begins ([`mod@super::founding`]).
+    // D-309
+    pub three: [u64; 3],
 }
 
 /// What a look at the data directory found.
@@ -157,10 +162,16 @@ pub enum Event {
     Failed(Failure),
     /// A minute has gone by.
     Minute,
-    /// An operator's order. Nothing is done with it yet.
-    Order(Order),
-    /// Another node's packet. Nothing is done with it yet.
-    Packet,
+    /// A second has gone by. The number here and in the next two is a new random one, never 0: a
+    /// cluster, a store or a question gets it, if the step needs one.
+    // D-309
+    Second(u64),
+    /// An operator's order.
+    // D-309
+    Order(Asked, u64),
+    /// Another node's packet, and the place that it came from.
+    // D-309
+    Packet(String, Packet, u64),
 }
 
 /// Why an action failed.
@@ -187,9 +198,15 @@ pub enum Action {
     RemoveEngine(u64),
     /// Make the engine of this store, up to its whole mark.
     MakeEngine(u64),
-    /// Run the server on the store of this number. `None` is a server that founds: only
-    /// [`Variant::BlankFounds`] says it.
+    /// Run the server on this store. `None` is a server that founds: only [`Variant::BlankFounds`]
+    /// says it.
     Run(Option<u64>),
+    /// Send this.
+    // D-309
+    Send(To, Packet),
+    /// Say to who gave the last order what has come of it.
+    // D-309
+    Tell(Told),
     /// End the process.
     End(End),
 }
@@ -251,13 +268,14 @@ impl fmt::Display for End {
 
 /// Where a node is.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum At {
+pub(super) enum At {
     /// Nothing is known of the disk yet.
     Starting,
     /// It waits, with a blank directory or while it joins.
     Waiting,
-    /// It does what the last step said. `NODE` holds this once that is done.
-    Doing(NodeFile),
+    /// It does what the last step said. `NODE` holds this once that is done, and the engine of this
+    /// store is whole then or it is not.
+    Doing(NodeFile, bool),
     /// A server runs, or the process ends.
     Left,
 }
@@ -265,11 +283,21 @@ enum At {
 /// A node before its server runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct State {
-    is: Configured,
-    random: u32,
-    variant: Variant,
-    node: Option<NodeFile>,
-    at: At,
+    pub(super) is: Configured,
+    pub(super) random: u32,
+    pub(super) variant: Variant,
+    pub(super) node: Option<NodeFile>,
+    pub(super) at: At,
+    /// Whether the engine of `node`'s store is whole.
+    pub(super) whole: bool,
+    /// An order that waits for the others' answers: whom it gives up, and the number of the new store.
+    pub(super) order: Option<(Option<u64>, u64)>,
+    /// The question that is open. It ends with the next write.
+    pub(super) question: Option<u64>,
+    /// What the others have answered to it that counts for something.
+    pub(super) heard: BTreeMap<u64, Here>,
+    /// For how many seconds the first of the three has said nothing of this node's cluster.
+    pub(super) silent: u32,
 }
 
 impl State {
@@ -282,6 +310,11 @@ impl State {
             variant,
             node: None,
             at: At::Starting,
+            whole: false,
+            order: None,
+            question: None,
+            heard: BTreeMap::new(),
+            silent: 0,
         }
     }
 
@@ -299,10 +332,13 @@ impl State {
             Event::Found(found) if self.at == At::Waiting => self.again(found),
             Event::Minute if self.at == At::Waiting => vec![Action::Look],
             Event::Done => {
-                if let At::Doing(node) = std::mem::replace(&mut self.at, At::Left) {
+                if let At::Doing(node, whole) = std::mem::replace(&mut self.at, At::Left) {
                     let joins = node.standing != Standing::Member;
                     self.at = if joins { At::Waiting } else { At::Left };
                     self.node = Some(node);
+                    self.whole = whole;
+                    self.question = None;
+                    self.heard.clear();
                 }
                 Vec::new()
             }
@@ -311,8 +347,13 @@ impl State {
                 Failure::NoRoom(error) => End::NoRoom(error),
                 Failure::Disk(error) => End::Disk(error),
             }),
-            // D-306: an order and a packet have their names here, and nothing behind them yet.
-            Event::Found(_) | Event::Minute | Event::Order(_) | Event::Packet => Vec::new(),
+            // D-309
+            Event::Packet(at, packet, fresh) => self.packet(&at, packet, fresh),
+            Event::Second(fresh) if self.at == At::Waiting => self.second(fresh),
+            Event::Order(asked, fresh) if matches!(self.at, At::Waiting | At::Left) => {
+                self.order(asked, fresh)
+            }
+            Event::Found(_) | Event::Minute | Event::Second(_) | Event::Order(..) => Vec::new(),
         }
     }
 
@@ -358,8 +399,9 @@ impl State {
         if own == Own::Foreign {
             return self.end(End::AnotherEngine);
         }
-        if (node.node, node.founding) != (self.is.node, self.is.founding) {
+        if !self.is_of(&node) {
             // It can only take a new order, and until then it writes nothing.
+            self.whole = own == Own::Whole;
             let says = self.says("joining, of another file", "waits", Some(&node));
             self.node = Some(node);
             self.at = At::Waiting;
@@ -373,9 +415,15 @@ impl State {
         ];
         if own == Own::Cut {
             actions.push(Action::RemoveEngine(node.store));
+        }
+        // The first of the three writes the list before it makes its engine.
+        let late = own == Own::None && self.list(&node).is_some();
+        let pairs = [Variant::MemberFirst, Variant::ListAlone];
+        let makes = own == Own::Cut || (late && !pairs.contains(&self.variant));
+        if makes {
             actions.push(Action::MakeEngine(node.store));
         }
-        self.at = At::Doing(node);
+        self.at = At::Doing(node, makes || own == Own::Whole);
         actions
     }
 
@@ -400,13 +448,20 @@ impl State {
             Some(_) => "runs",
         };
         self.node = Some(node.clone());
-        let node = node.started(self.random);
+        let mut node = node.started(self.random);
+        // A re-seed builds a generation of its own, and one that this start will see to is known by
+        // the mark. So the start that finds either writes it down, and from then on it stays: an
+        // engine can stand in the configured directory and be one that was built after a loss. A
+        // server that has to re-seed for another reason knows it by itself until the next start.
+        // D-309
+        let built = does != "runs" || !matches!(engine.newest, Some((FIRST_GENERATION, _)));
+        node.rebuilt = built || (node.rebuilt && self.variant != Variant::RebuiltByName);
         let actions = vec![
             self.says("member", does, Some(&node)),
             Action::Write(node.clone()),
             Action::Run(Some(node.store)),
         ];
-        self.at = At::Doing(node);
+        self.at = At::Doing(node, true);
         actions
     }
 

@@ -46,6 +46,7 @@ fn joining(store: u64) -> NodeFile {
         count: 1,
         run: Run::default(),
         standing: Standing::Joining(Order::Init),
+        rebuilt: false,
         founding: 0x1a2b_3c4d,
         peers: BTreeMap::new(),
         gave_up: Vec::new(),
@@ -63,6 +64,7 @@ fn state(variant: Variant) -> State {
     let is = Configured {
         node: 3,
         founding: 0x1a2b_3c4d,
+        three: [1, 2, 3],
     };
     State::new(is, 7, variant)
 }
@@ -228,7 +230,7 @@ fn an_engine_goes_before_the_new_number_is_written() {
                 };
                 env.fs().refuse_after(skip, KIND);
                 let actions = vec![Action::RemoveEngine(STORE), Action::Write(joining(OTHER))];
-                disk.perform(Some(there), actions).await;
+                disk.perform(Some(there), actions, None).await;
                 env.fs().refused()
             });
             cut(&mut sim, node, true);
@@ -306,6 +308,14 @@ fn a_changed_digit_in_the_marker_is_a_loss_and_makes_no_other_store() {
             put(&env, "RAFT-STORE", mark).await;
         });
         assert_eq!(start(&mut sim, node, variant, None), Some(expected));
+        // D-309: what the re-seed builds is an engine that was built after a loss.
+        let there = on(&mut sim, node, |env| async move {
+            disk(&env, Variant::Correct).node().await.unwrap()
+        });
+        let Some(Read::Whole(there)) = there else {
+            panic!("NODE is whole");
+        };
+        assert_eq!(there.rebuilt, variant == Variant::Correct);
     }
 }
 
@@ -433,7 +443,9 @@ fn an_engine_that_took_the_place_since_the_look_is_left_alone() {
                 let theirs = disk(&env, Variant::Correct);
                 theirs.make_engine(Some(&mine), OTHER).await.unwrap();
                 let before = files(&env).await;
-                let next = disk(&env, variant).perform(Some(mine), vec![does]).await;
+                let next = disk(&env, variant)
+                    .perform(Some(mine), vec![does], None)
+                    .await;
                 let failed = matches!(next, Next::Event(Event::Failed(Failure::NotMine)));
                 (failed, before == files(&env).await)
             });

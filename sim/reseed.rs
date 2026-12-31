@@ -86,9 +86,10 @@ use ananke_raft::apply::Command;
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::{RaftConfig, Variants};
 use ananke_raft::message::Message;
-use ananke_raft::store::{STORE_MARKER, is_marked_lost, mark_store_lost, marker_path};
+use ananke_raft::store::{Marker, STORE_MARKER, is_marked_lost, mark_store_lost, marker_path};
 use ananke_shard::client::{RangedRequest, RangedResponse};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
+use ananke_shard::identity::{self, Named};
 use ananke_shard::invariants::{Held, installs_compared};
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
@@ -1249,6 +1250,32 @@ pub(crate) async fn padded_writer<E: Environment>(
     let Ok(sock) = env.net().bind(client_addr(client)).await else {
         return;
     };
+    let sock = Named::plain(env.clone(), sock);
+    write_over(env, sock, range, committed, size).await;
+}
+
+/// [`writer`] to nodes that know who they are: its packets have a client's head.
+// D-308
+pub(crate) async fn named_writer<E: Environment>(
+    env: E,
+    client: u64,
+    range: u64,
+    committed: Arc<Mutex<u64>>,
+) {
+    let Ok(sock) = env.net().bind(client_addr(client)).await else {
+        return;
+    };
+    let sock = Named::client(env.clone(), sock);
+    write_over(env, sock, range, committed, 0).await;
+}
+
+async fn write_over<E: Environment>(
+    env: E,
+    sock: Named<E>,
+    range: u64,
+    committed: Arc<Mutex<u64>>,
+    size: usize,
+) {
     let mut leaders: BTreeMap<u64, u64> = BTreeMap::new();
     let mut seq = 0u64;
     loop {
@@ -2758,10 +2785,11 @@ pub fn versions_of(audit: &DirAudit, range: u64) -> BTreeSet<String> {
 
 /// The run's writer: puts to P's left half's key, routed by the scenario's fixed map,
 /// which the split leaves true for that key, and following `NotLeader`.
-async fn left_writer<E: Environment>(env: E) {
+async fn left_writer<E: Environment>(env: E, named: bool) {
     let Ok(sock) = env.net().bind(client_addr(1)).await else {
         return;
     };
+    let sock = of_a_client(&env, sock, named);
     let mut leader: Option<u64> = None;
     let mut seq = 0u64;
     loop {
@@ -2813,10 +2841,25 @@ async fn left_writer<E: Environment>(env: E) {
 /// `RangeMismatch` names the range that holds the key, as a client's cache would learn
 /// it (SHARD.md §3), which needs no fixed map for a range the run's split makes.
 // D-128
-async fn right_writer<E: Environment>(env: E) {
+/// A client's socket: with heads where the nodes know who they are.
+// D-309
+fn of_a_client<E: Environment>(
+    env: &E,
+    sock: <E::Net as Network>::Socket,
+    named: bool,
+) -> Named<E> {
+    if named {
+        Named::client(env.clone(), sock)
+    } else {
+        Named::plain(env.clone(), sock)
+    }
+}
+
+async fn right_writer<E: Environment>(env: E, named: bool) {
     let Ok(sock) = env.net().bind(client_addr(2)).await else {
         return;
     };
+    let sock = of_a_client(&env, sock, named);
     let mut leader: Option<u64> = None;
     let mut range = RangeId(SPLIT_PARENT);
     let mut generation = FIRST_GENERATION;
@@ -2941,10 +2984,12 @@ async fn split_operator<E: Environment>(
     operator: u64,
     range: u64,
     key: &'static str,
+    named: bool,
 ) {
     let Ok(sock) = env.net().bind(crate::raft::admin_addr(operator)).await else {
         return;
     };
+    let sock = of_a_client(&env, sock, named);
     for _ in 0..SERVERS * 4 {
         let request = RangedRequest {
             generation: FIRST_GENERATION,
@@ -2989,10 +3034,17 @@ async fn split_operator<E: Environment>(
 /// to grow that replica's log while it leads. Client 3, on its own address: client 2 is
 /// [`right_writer`], which may still be retrying its last key.
 // D-117
-async fn second_right_writer<E: Environment>(env: E, range: u64, to: u64, key: &'static str) {
+async fn second_right_writer<E: Environment>(
+    env: E,
+    range: u64,
+    to: u64,
+    key: &'static str,
+    named: bool,
+) {
     let Ok(sock) = env.net().bind(client_addr(3)).await else {
         return;
     };
+    let sock = of_a_client(&env, sock, named);
     let mut seq = 0u64;
     loop {
         seq += 1;
@@ -3123,6 +3175,47 @@ enum Again {
     LeftHalf,
     /// A split of a range `x` got back by its log: [`run_split_of_a_replayed_range`].
     Replayed,
+    /// `x` crashes once its re-seed is whole and before anything has come to it, what it rebuilt is
+    /// moved into the configured directory, and it starts again: [`run_moved_after_reseed`].
+    // D-309
+    Moved(identity::Variant),
+}
+
+/// Crashes `x` at the first moment at which the engine that its re-seed builds is marked whole. While
+/// `x` is down a person gives that engine's directory the name of the configured one, whose own is
+/// taken away: an engine that was built after a loss, under the name of one that was not. `x` is up
+/// again then, with no server. The answer is why that could not be done.
+// D-309
+fn move_the_rebuilt(sim: &mut Sim, at: NodeId, x: u64) -> Option<String> {
+    let base = PathBuf::from(DIR);
+    let built = generation_dir(&base, 1);
+    let marked = Marker::Whole(Some(crate::identity::store(x)));
+    let marker = marker_path(&built);
+    let deadline = sim.now() + SPLIT_BUDGET;
+    while Marker::of(sim.durable_contents(at, &marker).as_deref()) != marked {
+        if sim.now() >= deadline {
+            return Some(format!(
+                "node {x}'s re-seed was not whole in {SPLIT_BUDGET:?}"
+            ));
+        }
+        sim.run_for(ARM_STEP);
+    }
+    sim.crash(at);
+    let mut disk = sim.take_disk(at);
+    disk.move_dir(&built, &base);
+    sim.put_disk(at, disk);
+    sim.run_for(GONE);
+    sim.restart(at);
+    None
+}
+
+/// [`run_after_split`] at three nodes that know who they are and go by `rules`, where the engine that
+/// `x` has rebuilt stands in the configured directory from its second start on.
+/// The right half comes back to it only then.
+// D-309
+#[must_use]
+pub fn run_moved_after_reseed(seed: u64, rules: identity::Variant) -> AfterSplit {
+    after_split(seed, NodeVariants::correct(), Again::Moved(rules))
 }
 
 /// The runs above; `again` says which.
@@ -3131,22 +3224,41 @@ fn after_split(seed: u64, node_variants: NodeVariants, again: Again) -> AfterSpl
     let nodes: Vec<NodeId> = (0..SERVERS as usize).map(|_| sim.add_node()).collect();
     let client = sim.add_node();
     let variants = Variants::default();
+    let named = matches!(again, Again::Moved(_));
+    let start = |sim: &Sim, id: u64, loses: bool| {
+        let at = nodes[id as usize - 1];
+        let Again::Moved(rules) = again else {
+            return spawn(sim, at, id, variants, node_variants, loses);
+        };
+        // D-309: a node with a name.
+        let (env, config) = (sim.env(at), server_config(id, variants, node_variants));
+        env.clone().spawn("node", async move {
+            let lost = "the scenario lost this node's store";
+            if !loses || mark_store_lost(&env, Path::new(DIR), lost).await.is_ok() {
+                crate::identity::process(env, config, rules).await;
+            }
+        });
+    };
+    if let Again::Moved(_) = again {
+        for id in 1..=SERVERS {
+            let env = sim.env(nodes[id as usize - 1]);
+            let config = server_config(id, variants, node_variants);
+            env.clone().spawn("found", async move {
+                let made = crate::identity::found(env, &config).await;
+                made.expect("the disk takes it");
+            });
+        }
+        sim.run_for(SPLIT_SETTLE);
+    }
     for id in 1..=SERVERS {
-        spawn(
-            &sim,
-            nodes[id as usize - 1],
-            id,
-            variants,
-            node_variants,
-            false,
-        );
+        start(&sim, id, false);
     }
     {
         let env = sim.env(client);
         let inner = env.clone();
-        env.spawn("writer", left_writer(inner));
+        env.spawn("writer", left_writer(inner, named));
         let inner = env.clone();
-        env.spawn("right-writer", right_writer(inner));
+        env.spawn("right-writer", right_writer(inner, named));
     }
     sim.run_for(SPLIT_SETTLE);
     let leader = leader_of(&sim.trace(), SPLIT_PARENT).unwrap_or(1);
@@ -3171,7 +3283,7 @@ fn after_split(seed: u64, node_variants: NodeVariants, again: Again) -> AfterSpl
         let inner = env.clone();
         env.spawn(
             "split",
-            split_operator(inner, leader, 1, SPLIT_PARENT, SPLIT_KEY),
+            split_operator(inner, leader, 1, SPLIT_PARENT, SPLIT_KEY, named),
         );
     }
     let deadline = sim.now() + SPLIT_BUDGET;
@@ -3233,7 +3345,15 @@ fn after_split(seed: u64, node_variants: NodeVariants, again: Again) -> AfterSpl
     // refusal's own marker is written after it, and nothing else may be (D-117).
     report.refused_before = audit_tree(&mut sim, at, Path::new(DIR));
     sim.restart(at);
-    spawn(&sim, at, x, variants, node_variants, true);
+    start(&sim, x, true);
+    if let Again::Moved(_) = again {
+        report.unbuilt = move_the_rebuilt(&mut sim, at, x);
+        if report.unbuilt.is_some() {
+            report.records = sim.trace();
+            return report;
+        }
+        start(&sim, x, false);
+    }
     sim.run_for(SPLIT_AFTER);
     if again == Again::Replayed {
         // PROPOSED(D-138): a split of a range `x` got back by its log (#199). `x` made no
@@ -3243,7 +3363,7 @@ fn after_split(seed: u64, node_variants: NodeVariants, again: Again) -> AfterSpl
         let inner = env.clone();
         env.spawn(
             "split-replayed",
-            split_operator(inner, target, 2, REPLAYED_RANGE, REPLAYED_SPLIT_KEY),
+            split_operator(inner, target, 2, REPLAYED_RANGE, REPLAYED_SPLIT_KEY, named),
         );
         let deadline = sim.now() + SECOND_SPLIT_BUDGET;
         while sim.now() < deadline && report.second_right.is_none() {
@@ -3261,7 +3381,7 @@ fn after_split(seed: u64, node_variants: NodeVariants, again: Again) -> AfterSpl
         let inner = env.clone();
         env.spawn(
             "split-again",
-            split_operator(inner, target, 2, SPLIT_PARENT, LEFT_SPLIT_KEY),
+            split_operator(inner, target, 2, SPLIT_PARENT, LEFT_SPLIT_KEY, named),
         );
         let deadline = sim.now() + SECOND_SPLIT_BUDGET;
         while sim.now() < deadline && report.second_right.is_none() {
@@ -3294,7 +3414,7 @@ fn after_split(seed: u64, node_variants: NodeVariants, again: Again) -> AfterSpl
             let inner = env.clone();
             env.spawn(
                 "second-right-writer",
-                second_right_writer(inner, right, x, LEFT_RIGHT_KEY),
+                second_right_writer(inner, right, x, LEFT_RIGHT_KEY, named),
             );
             sim.run_for(TAKES_FOR);
         }

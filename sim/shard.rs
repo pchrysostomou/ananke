@@ -1264,7 +1264,9 @@ fn asks_again(reason: SplitRefusal, opened: bool) -> bool {
         | SplitRefusal::SystemRange
         | SplitRefusal::NoMergeWait
         | SplitRefusal::SplitOpen
-        | SplitRefusal::TooLarge => false,
+        | SplitRefusal::TooLarge
+        | SplitRefusal::AnotherCluster
+        | SplitRefusal::NoMemberYet => false,
     }
 }
 

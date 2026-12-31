@@ -42,6 +42,8 @@
 //! | `OrphanRemoved` / `WalSegmentDeleted`    | `log` `ananke.fs.orphan-removed` / `ananke.wal.segment-deleted` |
 //! | `RaftTerm` / `RaftVote` / `RaftLeader` / `RaftAppend` / `RaftTruncate` / `RaftCommit` / `RaftApply` | `log` `ananke.raft.term` / `.vote` / `.leader` / `.append` / `.truncate` / `.commit` / `.apply` |
 //! | `NodeIs` / `NodeWritten` | `log` `ananke.node.is` / `.written` |
+//! | `NodeOrdered` / `NodeTold` | `log` `ananke.node.ordered` / `.told` |
+//! | `NodeHears` / `NodeDrops` | `log` `ananke.node.hears` / `.drops` |
 //! | `RaftRecovered` / `RaftProposed` / `RaftRefused` / `RaftServerFailed` / `RaftInboxDropped` | `log` `ananke.raft.recovered` / `.proposed` / `.refused` / `.failed` / `.inbox-dropped` |
 //! | `RaftReplicaRefused`                     | `log` `ananke.raft.replica-refused`           |
 //! | `RaftReadsOutstanding` / `RaftReadsFull` | `log` `ananke.raft.reads-outstanding` / `.reads-full` |
@@ -1184,12 +1186,71 @@ fn convert(
                 ("run", int(*run)),
             ])),
         ),
+        TraceEvent::NodeOrdered {
+            node,
+            order,
+            gives_up,
+        } => log(
+            "ananke.node.ordered",
+            Some(Json::obj(vec![
+                ("node", int(*node)),
+                ("order", Json::str(order)),
+                ("gives_up", drawn(*gives_up)),
+            ])),
+        ),
+        TraceEvent::NodeTold {
+            node,
+            told,
+            about,
+            cluster,
+        } => log(
+            "ananke.node.told",
+            Some(Json::obj(vec![
+                ("node", int(*node)),
+                ("told", Json::str(told)),
+                ("about", int(*about)),
+                ("cluster", drawn(*cluster)),
+            ])),
+        ),
+        TraceEvent::NodeHears {
+            node,
+            from,
+            store,
+            at,
+        } => log(
+            "ananke.node.hears",
+            Some(Json::obj(vec![
+                ("node", int(*node)),
+                ("from", int(*from)),
+                ("store", drawn(*store)),
+                ("at", Json::str(&at.to_string())),
+            ])),
+        ),
+        TraceEvent::NodeDrops {
+            node,
+            at,
+            from,
+            store,
+            cluster,
+            why,
+        } => log(
+            "ananke.node.drops",
+            Some(Json::obj(vec![
+                ("node", int(*node)),
+                ("at", Json::str(&at.to_string())),
+                ("from", int(*from)),
+                ("store", drawn(*store)),
+                ("cluster", drawn(*cluster)),
+                ("why", Json::str(why)),
+            ])),
+        ),
         TraceEvent::NodeWritten {
             node,
             cluster,
             store,
             run,
             state,
+            rebuilt,
             known,
             counts,
             stores,
@@ -1201,6 +1262,7 @@ fn convert(
                 ("store", drawn(*store)),
                 ("run", int(*run)),
                 ("state", Json::str(state)),
+                ("rebuilt", Json::Bool(*rebuilt)),
                 ("known", ids(known)),
                 ("counts", ids(counts)),
                 (

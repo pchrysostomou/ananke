@@ -56,7 +56,7 @@ use std::ops::Range as KeyRange;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ananke_env::{Environment, FileSystem, Instant, MAX_FRAME_LEN};
+use ananke_env::{Environment, FileSystem, Instant};
 use ananke_raft::types::{Index, ServerId, Term};
 use bytes::Bytes;
 
@@ -915,6 +915,7 @@ impl Snapshots {
         range: RangeId,
         to: ServerId,
         chunk: &[u8],
+        largest: usize,
     ) -> Result<Route, Oversized> {
         assert!(
             self.sending.contains_key(&(range, to)),
@@ -924,7 +925,7 @@ impl Snapshots {
             !chunk.is_empty(),
             "a chunk of {range} for {to} carries no bytes"
         );
-        if encoded_len(chunk.len()) > MAX_FRAME_LEN {
+        if encoded_len(chunk.len()) > largest {
             return Err(Oversized {
                 to,
                 range,
@@ -938,7 +939,7 @@ impl Snapshots {
             // chunk spends the frame a round's heartbeats needed (Q41, §10).
             return Ok(Route::Outbox);
         }
-        let mut builder = Builder::new(MAX_FRAME_LEN);
+        let mut builder = Builder::new(largest);
         builder.push(range, chunk);
         self.meters.frames += 1;
         Ok(Route::OwnFrame(builder.finish()))
@@ -1387,6 +1388,7 @@ pub(crate) const ONCE: Moment<'static> = Moment {
 
 #[cfg(test)]
 mod tests {
+    use ananke_env::MAX_FRAME_LEN;
     use std::path::Path;
 
     use super::*;
@@ -1836,7 +1838,7 @@ mod tests {
         for (n, size) in sizes.iter().enumerate() {
             let chunk = vec![7u8; *size];
             let route = correct
-                .route(R1, S2, &chunk)
+                .route(R1, S2, &chunk, MAX_FRAME_LEN)
                 .expect("a chunk that fits a frame");
             let Route::OwnFrame(frame) = route else {
                 panic!("a chunk goes in a frame of its own: {route:?}");
@@ -1855,7 +1857,9 @@ mod tests {
         buggy.stream(R1, S2, AT);
         let chunk = vec![7u8; 256 * 1024];
         assert_eq!(
-            buggy.route(R1, S2, &chunk).expect("under the cap"),
+            buggy
+                .route(R1, S2, &chunk, MAX_FRAME_LEN)
+                .expect("under the cap"),
             Route::Outbox,
             "the variant is meant to put chunks through the per-peer outbox"
         );
@@ -1867,7 +1871,9 @@ mod tests {
         let mut task = correct();
         task.stream(R1, S2, AT);
         let chunk = vec![7u8; MAX_FRAME_LEN];
-        let refused = task.route(R1, S2, &chunk).expect_err("over a frame");
+        let refused = task
+            .route(R1, S2, &chunk, MAX_FRAME_LEN)
+            .expect_err("over a frame");
         assert_eq!(refused.range, R1);
         assert_eq!(refused.to, S2);
         assert_eq!(refused.len, MAX_FRAME_LEN);
@@ -1876,7 +1882,7 @@ mod tests {
         // hand this chunk to `Builder::push`, whose own `fits` assertion panics on it.
         let over = MAX_FRAME_LEN - encoded_len(0) + 1;
         let refused = task
-            .route(R1, S2, &vec![7u8; over])
+            .route(R1, S2, &vec![7u8; over], MAX_FRAME_LEN)
             .expect_err("one byte over what fits a frame");
         assert_eq!(refused.len, over);
         assert_eq!(task.meters().frames, 0);
@@ -1890,7 +1896,7 @@ mod tests {
         // an oversized chunk of length 0 would name the wrong thing entirely.
         let mut task = correct();
         task.stream(R1, S2, AT);
-        let _ = task.route(R1, S2, &[]);
+        let _ = task.route(R1, S2, &[], MAX_FRAME_LEN);
     }
 
     #[test]
@@ -1900,7 +1906,7 @@ mod tests {
         // stream, and a frame built for a follower nothing is being streamed to is the
         // two halves having come apart.
         let mut task = correct();
-        let _ = task.route(R1, S2, &[7u8; 64]);
+        let _ = task.route(R1, S2, &[7u8; 64], MAX_FRAME_LEN);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use ananke_raft::store::Marker;
 
 use super::collection_tests::{at, servers};
 use super::*;
-use crate::identity::Identity as NodeIdentity;
+use crate::identity::{self, NodeFile, Run, Standing};
 use crate::open_splits::{OpenSplit, record_into, record_key};
 
 const DIR: &str = "/n";
@@ -36,19 +36,38 @@ fn engine() -> EngineConfig {
     engine
 }
 
+/// Who node 1 is with this store. The first state has the addresses of the configuration, as the one that
+/// a node without an identity founds, so the two start on one engine here.
+fn member(config: &ServerConfig, store: u64) -> identity::Identity {
+    let node = NodeFile {
+        node: 1,
+        cluster: 5,
+        store,
+        count: 1,
+        run: Run::default(),
+        standing: Standing::Member,
+        rebuilt: false,
+        founding: 0,
+        peers: BTreeMap::new(),
+        gave_up: Vec::new(),
+    };
+    let rules = identity::Variant::AddressInTheFirstState;
+    identity::Identity::new(config, node, rules).expect("three nodes with addresses")
+}
+
 /// Starts node 1. The error with which its `run` returns goes where this says.
 fn starts(
     sim: &Sim,
     node: NodeId,
     variants: Variants,
-    identity: Option<NodeIdentity>,
+    store: Option<u64>,
 ) -> Arc<Mutex<Option<String>>> {
     let span = |id, start: &'static [u8], end: &'static [u8]| Range {
         id,
         start: Bytes::from_static(start),
         end: Bytes::from_static(end),
     };
-    let config = ServerConfig {
+    let mut config = ServerConfig {
         id: ServerId(1),
         listen: at(1),
         servers: [1, 2, 3].map(|id| (ServerId(id), at(id))).to_vec(),
@@ -71,8 +90,9 @@ fn starts(
         range_variants: RangeVariants::correct(),
         rebalance: None,
         trace_rounds: false,
-        identity,
+        identity: None,
     };
+    config.identity = store.map(|store| member(&config, store));
     let ended: Arc<Mutex<Option<String>>> = Arc::default();
     let (env, told) = (sim.env(node), ended.clone());
     env.clone().spawn("node", async move {
@@ -110,21 +130,21 @@ fn one_start(sim: &mut Sim, node: NodeId, variants: Variants, refuse: Option<u64
     one_start_as(sim, node, variants, refuse, None)
 }
 
-/// [`one_start`], where `identity` says who the node is, if it knows.
+/// [`one_start`], where `store` is the number of the node's store, if it knows who it is.
 // D-306
 fn one_start_as(
     sim: &mut Sim,
     node: NodeId,
     variants: Variants,
     refuse: Option<u64>,
-    identity: Option<NodeIdentity>,
+    store: Option<u64>,
 ) -> Course {
     let begin = sim.trace_len();
     if let Some(skip) = refuse {
         let kind = KINDS[skip as usize % KINDS.len()];
         sim.env(node).fs().refuse_after(skip, kind);
     }
-    let error = starts(sim, node, variants, identity);
+    let error = starts(sim, node, variants, store);
     let mut from = begin;
     let mut restated = false;
     while !restated && error.lock().expect("the error").is_none() {
@@ -453,7 +473,7 @@ fn an_error_of_the_disk_at_a_nodes_first_start_costs_the_start_and_the_next_foun
 fn a_node_that_knows_who_it_is_founds_nothing_where_its_first_state_is_gone() {
     let mut sim = Sim::new(SimConfig::new(30_601));
     let node = sim.add_node();
-    let who = Some(NodeIdentity { store: 7 });
+    let who = Some(7);
     for start in 1..=2 {
         let known = one_start_as(&mut sim, node, Variants::correct(), None, who);
         let why = NoFirstState.to_string();
@@ -466,11 +486,11 @@ fn a_node_that_knows_who_it_is_founds_nothing_where_its_first_state_is_gone() {
     assert_eq!((unknown.ended, unknown.founded), (None, true));
     let ranges: Vec<u64> = unknown.held.keys().copied().collect();
     assert_eq!(ranges, [0, 1, 2, 3]);
-    for (identity, records) in [(who, true), (None, false)] {
+    for (store, records) in [(who, true), (None, false)] {
         stop(&mut sim, node, false);
-        let next = one_start_as(&mut sim, node, Variants::correct(), None, identity);
-        assert_eq!((next.ended, next.founded), (None, records), "{identity:?}");
-        assert_eq!(next.held, unknown.held, "{identity:?}");
+        let next = one_start_as(&mut sim, node, Variants::correct(), None, store);
+        assert_eq!((next.ended, next.founded), (None, records), "{store:?}");
+        assert_eq!(next.held, unknown.held, "{store:?}");
     }
     // A replica that has voted has done something, and nobody records it as new again.
     stop(&mut sim, node, false);

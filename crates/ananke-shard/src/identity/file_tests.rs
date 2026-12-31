@@ -23,6 +23,7 @@ fn node(standing: Standing) -> NodeFile {
             random: 0x03fa_77b0,
         },
         standing,
+        rebuilt: standing == Standing::Joining(Order::Replace),
         founding: 0x1a2b_3c4d,
         peers: (1..=3).map(|node| (node, peer(node))).collect(),
         gave_up: vec![0x81c0_de55_11aa_9f02],
