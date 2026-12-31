@@ -2306,10 +2306,12 @@ where
     I: IntoIterator<Item = T>,
     T: Into<Traced<'a>>,
 {
+    type Replica = (u64, u64);
+    type Log = (u64, BTreeMap<u64, u64>);
     // Of each replica since its server's last loss: the fences, each by its leader, term and index, and the log, through
     // where a snapshot covers it and the term of each entry.
-    let mut fences: BTreeMap<(u64, u64), Vec<(u64, u64, u64)>> = BTreeMap::new();
-    let mut logs: BTreeMap<(u64, u64), (u64, BTreeMap<u64, u64>)> = BTreeMap::new();
+    let mut fences: BTreeMap<Replica, Vec<(u64, u64, u64)>> = BTreeMap::new();
+    let mut logs: BTreeMap<Replica, Log> = BTreeMap::new();
     let mut commits: BTreeMap<(u64, u64, u64), u64> = BTreeMap::new();
     for traced in events {
         match traced.into().event {
