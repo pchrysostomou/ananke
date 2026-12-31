@@ -751,7 +751,8 @@ fn scene(nodes: &'static [u8], orders: u8, wipes: u8, counts: u8) -> Scene {
 }
 
 /// The right rules, each scene tried whole. A model that stops at its first world would find no fault either,
-/// so each has a least number of worlds.
+/// so each has a least number of worlds. Two orders with two lost disks have more than 400,000 worlds and are
+/// left out.
 #[test]
 fn no_order_of_events_gives_one_place_to_two_stores() {
     let word = |scene| Scene {
@@ -762,7 +763,7 @@ fn no_order_of_events_gives_one_place_to_two_stores() {
     for (name, scene, least) in [
         ("one order", scene(ONE, 1, 0, 2), 15),
         ("a lost disk", scene(ONE, 1, 1, 3), 400),
-        ("two lost disks", scene(ONE, 2, 2, 3), 1),
+        ("two lost disks", scene(ONE, 2, 2, 3), 12_000),
         ("typed again, a lost disk", scene(ONE, 2, 1, 3), 600),
         ("the word, a lost disk", word(scene(ONE, 2, 1, 3)), 9_000),
         ("two machines", scene(TWO_MACHINES, 1, 0, 3), 1_700),
@@ -777,7 +778,6 @@ fn no_order_of_events_gives_one_place_to_two_stores() {
             scene(TWO_ORDERS, 1, 1, 3),
             40_000,
         ),
-        ("two orders, two lost disks", scene(TWO_ORDERS, 1, 2, 3), 1),
         (
             "two orders, the word",
             word(scene(TWO_ORDERS, 1, 0, 3)),
