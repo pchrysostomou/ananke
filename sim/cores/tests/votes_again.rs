@@ -288,6 +288,9 @@ fn a_change_waits_for_a_follower_that_a_new_leader_has_not_heard() {
         let mut group = Group::again(&[1, 2, 3], &[], variants);
         group.lose(2);
         assert!(group.wins(3, &[1, 3]), "{}", group.show());
+        // A leader takes a change only once it has committed an entry of its term.
+        group.beat(3, &[1, 3]);
+        assert!(group.has_committed_all(3), "{}", group.show());
         group.step(3, Input::Change(ids(&[2, 3])));
         assert_eq!(
             group.has_a_joint_entry(3),
@@ -314,6 +317,8 @@ fn a_server_that_is_gone_does_not_hold_up_its_own_removal() {
         group.drop_all_of(2);
         let leader = if later { 3 } else { 1 };
         assert!(!later || group.wins(3, &[1, 3]), "{}", group.show());
+        group.beat(leader, &[1, 3]);
+        assert!(group.has_committed_all(leader), "{}", group.show());
         group.step(leader, Input::Change(ids(&[1, 3, 4])));
         group.pass(&[1, 3, 4], 6 * WINDOW);
         assert!(
