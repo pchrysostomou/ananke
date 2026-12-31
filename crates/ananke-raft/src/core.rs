@@ -4476,6 +4476,7 @@ impl Raft {
         if let Some(round) = round {
             self.trace(round);
         }
+        // D-317: whoever answered, since a change can have waited for a voter too.
         self.propose_joint();
     }
 
@@ -5366,10 +5367,6 @@ impl Raft {
                 self.note_learner_round(from, match_index);
             }
             self.maybe_commit();
-            // D-317: a change can have waited for this answer alone.
-            if self.config.votes_again() {
-                self.propose_joint();
-            }
             self.maybe_compact();
             self.serve_reads();
             // What came before this can have appended an entry of the leader's own: the joint
