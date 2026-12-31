@@ -151,6 +151,8 @@ pub async fn run<E: Environment>(
         bound.becomes(identity.clone());
     }
     config.identity = Some(identity);
+    // D-312: a vote, its answer and the word name the store that they are for.
+    config.raft.names_stores = true;
     crate::server::run_at(env, config, bound).await
 }
 

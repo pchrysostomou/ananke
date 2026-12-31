@@ -116,6 +116,8 @@ struct Group {
     variants: Variants,
     /// Whether no lease answers a read and reads share their rounds (D-297).
     shares: bool,
+    /// Whether the messages name the store that they are for (D-312). A core reads it at its start.
+    names: bool,
     /// How many voters the group starts with: servers 1 to this.
     voters: usize,
     cores: BTreeMap<u64, Raft>,
@@ -175,6 +177,7 @@ impl Group {
         let mut group = Self {
             variants,
             shares,
+            names: false,
             voters: voters.len(),
             cores: BTreeMap::new(),
             stores: BTreeMap::new(),
@@ -225,6 +228,7 @@ impl Group {
             RaftConfig {
                 variants: self.variants,
                 reads_share_rounds: self.shares,
+                names_stores: self.names,
                 ..RaftConfig::default()
             },
             id * 7919 + self.numbers,
@@ -379,7 +383,7 @@ impl Group {
     /// Puts a message on the wire with the stamps that a server gives it.
     fn send(&mut self, from: u64, to: u64, mut message: Message) {
         match &mut message {
-            Message::AppendEntries { sent, .. } => {
+            Message::AppendEntries { sent, .. } | Message::SettledAppend { sent, .. } => {
                 *sent = self.clock.max(*sent);
                 let last = self.stamped.entry(from).or_default();
                 *last = (*last).max(*sent);
@@ -390,6 +394,10 @@ impl Group {
                 *incarnation = self.stores[&from].incarnation;
                 *local = self.clock;
             }
+            // D-312: as both servers do it, and `deliver` is their other half.
+            Message::RequestVote {
+                asker: Some(asker), ..
+            } => asker.0 = self.stores[&from].incarnation,
             _ => {}
         }
         self.wire.push((from, to, message));
@@ -490,6 +498,11 @@ impl Group {
     }
 
     fn deliver(&mut self, from: u64, to: u64, message: Message) {
+        // D-312
+        let mine = self.stores[&to].incarnation;
+        let Some(message) = message.heard_by(self.core(to).config(), || mine) else {
+            return;
+        };
         // D-215: a leader takes nothing from an answer to an append of an earlier term, and so
         // it does not hear a mark in it either.
         if !message.answers_an_earlier_term()

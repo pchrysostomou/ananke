@@ -19,7 +19,7 @@ use std::fmt;
 use ananke_env::TraceEvent;
 use bytes::Bytes;
 
-use crate::message::{Message, NO_STORE};
+use crate::message::{Incarnation, Message, NO_STORE};
 use crate::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 
 /// The known-buggy variants beside the correct one (RAFT.md §5). Each breaks one
@@ -413,6 +413,18 @@ pub enum Variant {
     /// Without that setting nothing differs.
     // D-301: a copy is taken when one has to be sent.
     CutsAndHasNothingToSend,
+    /// With [`RaftConfig::names_stores`], a candidate counts a yes that was said to another store than its own:
+    /// to the one that its node had before. That is the server's business ([`Message::heard_by`]), as the next
+    /// two are, and the core ignores all three.
+    // D-312: a vote, its answer and the word name the store that they are for.
+    VoteForAnotherStoreCounts,
+    /// With that setting, a candidate counts a yes that names no store.
+    // D-312
+    VoteForNoStoreCounts,
+    /// With that setting, a store takes the word that a loss is settled where the word names another store:
+    /// the one that a re-seed built before it on the same node. Its own loss is not settled then.
+    // D-312
+    WordForAnotherStoreTaken,
 }
 
 impl Variant {
@@ -476,6 +488,9 @@ impl Variant {
         Variant::ReplacedEngineWorksOn,
         Variant::FailedOpenIsLoss,
         Variant::CutsAndHasNothingToSend,
+        Variant::VoteForAnotherStoreCounts,
+        Variant::VoteForNoStoreCounts,
+        Variant::WordForAnotherStoreTaken,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -540,6 +555,9 @@ impl Variant {
             Variant::ReplacedEngineWorksOn => 1 << 52,
             Variant::FailedOpenIsLoss => 1 << 53,
             Variant::CutsAndHasNothingToSend => 1 << 54,
+            Variant::VoteForAnotherStoreCounts => 1 << 55,
+            Variant::VoteForNoStoreCounts => 1 << 56,
+            Variant::WordForAnotherStoreTaken => 1 << 57,
         }
     }
 }
@@ -784,6 +802,13 @@ pub struct RaftConfig {
     /// from what an append carries, and that can be ahead of the clock here.
     // D-297
     pub reads_share_rounds: bool,
+    /// Whether three messages name the store that they are for ([`Incarnation`]): a request for a vote and its
+    /// answer the one that asks, and an append with the word that a loss is settled the one whose loss it is.
+    /// The server drops then what is for another store ([`Message::heard_by`]). One node can have two stores
+    /// after each other, and a late packet of the first can come to the second. Each of the three is 8 bytes
+    /// longer. Off, every frame is what it was, and nothing is dropped. A program that runs real nodes sets it.
+    // D-312: a vote, its answer and the word name the store that they are for.
+    pub names_stores: bool,
 }
 
 impl Default for RaftConfig {
@@ -807,6 +832,7 @@ impl Default for RaftConfig {
             round_before_the_noop: false,
             host_tells_addresses: false,
             reads_share_rounds: false,
+            names_stores: false,
         }
     }
 }
@@ -3036,6 +3062,8 @@ impl Raft {
             last_index: self.last_index(),
             last_term: self.last_term(),
             transfer,
+            // D-312: the server puts its store's number there.
+            asker: self.config.names_stores.then_some(Incarnation(0)),
         };
         for peer in self.vote_peers() {
             self.send(peer, message.clone());
@@ -4294,6 +4322,15 @@ impl Raft {
         let settled = progress
             .fence
             .is_some_and(|fence| at_once || commit >= fence);
+        // D-312: the word is for the store that this follower's last answer came from.
+        let store = progress
+            .incarnation
+            .filter(|_| settled && self.config.names_stores)
+            .map(Incarnation);
+        let named = |message: Message| match store {
+            Some(store) => message.for_store(store),
+            None => message,
+        };
         if progress.installing || self.waits_for_a_copy(progress) {
             // D-301: a copy is taken when one has to be sent. The log is cut in a tick, so an answer
             // that came since the last one is of a follower that is there and needs the copy. One that
@@ -4338,7 +4375,7 @@ impl Raft {
                     sent,
                     settled,
                 };
-                self.send(to, message);
+                self.send(to, named(message));
             }
             return;
         }
@@ -4390,7 +4427,7 @@ impl Raft {
             progress.inflight = inflight;
         }
         for message in sends {
-            self.send(to, message);
+            self.send(to, named(message));
         }
     }
 
@@ -4424,6 +4461,12 @@ impl Raft {
         if self.config.variants.contains(Variant::ResetTimerOnAnyRpc) {
             self.election_elapsed = 0;
         }
+        // D-312: no server gives its core this one. One that did would have looked at no number, so it is
+        // taken without its word.
+        let message = match message {
+            Message::SettledAppend { .. } => message.with_the_word(false),
+            other => other,
+        };
         let term = message.term();
         // A vote request while this server has heard from its leader is ignored,
         // term and all (RAFT.md §1, thesis §6.4.1): it promised its leader as much,
@@ -4501,12 +4544,13 @@ impl Raft {
                     // Stale: a request gets our term back so the sender steps down;
                     // a response is ignored (moirae rule 6).
                     match message {
-                        Message::RequestVote { .. } => {
+                        Message::RequestVote { asker, .. } => {
                             self.send(
                                 from,
                                 Message::RequestVoteResponse {
                                     term: self.term,
                                     granted: false,
+                                    asker,
                                 },
                             );
                         }
@@ -4562,9 +4606,12 @@ impl Raft {
             Message::RequestVote {
                 last_index,
                 last_term,
+                asker,
                 ..
-            } => self.on_request_vote(from, last_index, last_term),
+            } => self.on_request_vote(from, last_index, last_term, asker),
             Message::TimeoutNow { .. } => self.on_timeout_now(from),
+            // D-312: an AppendEntries was made of it above.
+            Message::SettledAppend { .. } => {}
             Message::RequestVoteResponse { granted, .. } => {
                 self.on_request_vote_response(from, granted)
             }
@@ -4690,7 +4737,13 @@ impl Raft {
     /// Figure 2's RequestVote handler: one vote per term, only for a log at least as
     /// up to date; the vote is persisted before the response leaves, and granting it
     /// resets the election timer (moirae rule 5).
-    fn on_request_vote(&mut self, from: ServerId, last_index: Index, last_term: Term) {
+    fn on_request_vote(
+        &mut self,
+        from: ServerId,
+        last_index: Index,
+        last_term: Term,
+        asker: Option<Incarnation>,
+    ) {
         let granted = !self.refuses_votes()
             && self.vote.is_none_or(|v| v == from)
             && self.log_up_to_date(last_index, last_term);
@@ -4714,6 +4767,7 @@ impl Raft {
             Message::RequestVoteResponse {
                 term: self.term,
                 granted,
+                asker,
             },
         );
     }

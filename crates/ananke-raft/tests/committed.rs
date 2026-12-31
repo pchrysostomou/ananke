@@ -110,6 +110,7 @@ fn a_leader_takes_nothing_from_the_word() {
                 Message::RequestVote { term, .. } => Message::RequestVoteResponse {
                     term,
                     granted: true,
+                    asker: None,
                 },
                 _ => continue,
             };
@@ -127,6 +128,7 @@ fn a_leader_takes_nothing_from_the_word() {
                     let granted = Message::RequestVoteResponse {
                         term,
                         granted: true,
+                        asker: None,
                     };
                     core.step(Input::Message {
                         from: to,

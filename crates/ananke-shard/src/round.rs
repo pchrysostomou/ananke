@@ -1530,7 +1530,11 @@ mod tests {
             let (term, granted) = (1, true);
             for message in [
                 Message::PreVoteResponse { term, granted },
-                Message::RequestVoteResponse { term, granted },
+                Message::RequestVoteResponse {
+                    term,
+                    granted,
+                    asker: None,
+                },
             ] {
                 for from in [2, 3].map(ServerId) {
                     let (message, now) = (message.clone(), 0);

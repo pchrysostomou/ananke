@@ -60,6 +60,7 @@ fn elect(core: &mut Raft) {
                 Message::RequestVoteResponse {
                     term,
                     granted: true,
+                    asker: None,
                 },
             ),
             _ => continue,
@@ -475,6 +476,7 @@ fn a_new_term_starts_without_a_fence() {
             message: Message::RequestVoteResponse {
                 term,
                 granted: false,
+                asker: None,
             },
             now: 1,
         });
@@ -984,6 +986,7 @@ fn a_told_replica_is_quarantined_still() {
             last_index: 9,
             last_term: 6,
             transfer: false,
+            asker: None,
         },
     ];
     for message in asks {

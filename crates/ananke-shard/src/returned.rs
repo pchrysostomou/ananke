@@ -66,7 +66,7 @@ impl Asked {
         let kind = match message {
             Message::PreVote { .. } => Kind::PreVote,
             Message::RequestVote { .. } => Kind::Vote,
-            Message::AppendEntries { .. } => Kind::Append,
+            Message::AppendEntries { .. } | Message::SettledAppend { .. } => Kind::Append,
             Message::InstallSnapshot { .. } => Kind::Chunk,
             _ => return None,
         };
@@ -218,6 +218,7 @@ mod tests {
                 last_index: 11,
                 last_term: 2,
                 transfer: false,
+                asker: None,
             },
             Message::AppendEntries {
                 term: 3,
@@ -248,6 +249,7 @@ mod tests {
             Message::RequestVoteResponse {
                 term: 3,
                 granted: true,
+                asker: None,
             },
             refusal(),
             installed(3, (11, 2, 0)),

@@ -1310,6 +1310,7 @@ mod tests {
             last_index: 0,
             last_term: 0,
             transfer,
+            asker: None,
         };
         sent(ms, 3, 2, request)
     }
