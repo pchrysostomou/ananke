@@ -294,6 +294,9 @@ fn the_two_that_stay_go_on_by_the_new_list_and_never_hear_the_old_store() {
     /// A start asks at once. This is the time to the next start.
     // D-318
     const AGAIN: Duration = Duration::from_millis(500);
+    /// Half of the fewest that came on 1,000 seeds.
+    // D-318
+    const LATE: usize = 50;
     let (starts, longest) = (Mutex::new(BTreeMap::new()), Mutex::new([Duration::ZERO; 4]));
     let least = Mutex::new(usize::MAX);
     let (failed, all, first) = failing(seeds(), |seed| {
@@ -355,8 +358,11 @@ fn the_two_that_stay_go_on_by_the_new_list_and_never_hear_the_old_store() {
         if ran.beside == 0 {
             return fails("no old store is left that anybody could hear".to_owned());
         }
-        if ran.late_of_old == 0 {
-            return fails("nothing that the old store sent before it ended comes later".to_owned());
+        if ran.late_of_old < LATE {
+            let late = ran.late_of_old;
+            return fails(format!(
+                "{late} packets from before the old store's end come later"
+            ));
         }
         let mut least = least.lock().unwrap();
         *least = ran.late_of_old.min(*least);
