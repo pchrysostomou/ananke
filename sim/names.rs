@@ -409,10 +409,15 @@ pub fn moved(seed: u64, rules: Variant) -> Moved {
         sim.block(a, b);
         sim.block(b, a);
     };
+    // What was on its way is lost with the power. Else a node hears after its start who sent before it.
+    let power_goes = |sim: &mut Sim| {
+        for at in [one, two, three] {
+            sim.crash(at);
+        }
+        sim.run_for(Duration::from_millis(5));
+    };
     let (sim, while_a_link_is_cut) = (&mut cluster.sim, Duration::from_millis(1500));
-    for at in [one, two, three] {
-        sim.crash(at);
-    }
+    power_goes(sim);
     comes(sim, two, file(2, |id| id));
     comes(sim, three, file(3, |id| id));
     sim.run_for(raft::ELECTION_MIN / 2);
@@ -456,9 +461,7 @@ pub fn moved(seed: u64, rules: Variant) -> Moved {
     sim.run_for(FOUNDED);
     let wrong = sim.trace_from(mark).iter().filter_map(wrong).collect();
 
-    for at in [one, two, three] {
-        sim.crash(at);
-    }
+    power_goes(sim);
     let mark = sim.trace_len();
     for (id, at) in [(1, one), (2, two), (3, three)] {
         comes(sim, at, its_file(id));

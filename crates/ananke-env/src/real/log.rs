@@ -99,18 +99,6 @@ impl ReadsRefused {
             ));
             false
         });
-        // D-311: in words, since a person has to set an address right.
-        if let TraceEvent::NodeElsewhere {
-            thought,
-            at,
-            answers,
-            ..
-        } = event
-        {
-            ended.push(format!(
-                "node {thought} was thought to be at {at}, and node {answers} answers there"
-            ));
-        }
         let mut level = level(event);
         if let TraceEvent::RaftReadsFull { server, range, .. } = event {
             match ranges.entry((*server, *range)) {
@@ -129,6 +117,23 @@ impl ReadsRefused {
         }
         (level, ended)
     }
+}
+
+/// What the log says in words before `event`, at the event's own level: a person has to set an address right.
+// D-311
+pub(super) fn words(event: &TraceEvent) -> Option<String> {
+    let TraceEvent::NodeElsewhere {
+        thought,
+        at,
+        answers,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    Some(format!(
+        "node {thought} was thought to be at {at}, and node {answers} answers there"
+    ))
 }
 
 /// Writes the events of `ananke`'s crates to the standard error output from now on, those at `most` and
