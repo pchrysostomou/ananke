@@ -54885,6 +54885,65 @@ check asked for both sets. Now it forgets the configuration with the store (run 
   weighed at 1,000 seeds on two machines (run 52992830838).
 - *No check got weaker.* `no_vote_after_a_loss` lets a store vote after its `RaftVotesAgain`, which has a check.
 
+## D-317 — A change of the voters waits for voters that vote, and a server without a store does not hold up its own removal
+
+**Decided 2026-12-31** for the point that D-315 left open, in step 13 of the program that runs real nodes (D-292).
+
+**Question.** A server that lost its store and answers without one held up the change that takes it out. That change can go
+in, but what must a leader know of the voters first? From the joint entry on both sets have to commit and to elect (thesis
+§4.3), and a set of voters in which no majority votes stops the group for good.
+
+**Decided,** only where each store has a fence of its own (D-315):
+- *Who goes holds nothing up:* a follower that answers without a store and is not among the new voters. One that stays
+  holds the change up until it has a store that counts. An open fence holds it up as before.
+- *Whom the change counts on.* The joint entry goes in once a majority of the voters in force and one of the new voters
+  have taken an entry that the leader appended as it took the change, give no mark, and have been heard within two minimum
+  election timeouts. The leader counts itself where it is a voter. A change that adds nobody gets such a no-op too.
+- *The wait has an end.* Where voters that stay are silent and the others are no majority of the new ones, the change is
+  given up after ten maximum election timeouts, as for a new server that is silent (D-245), with the same trace. A silent
+  voter that the others can do without holds nothing up: of two that are gone each held up the other's replacement.
+
+**Why each of the three.** An older answer can be older than the loss of the store that gave it, and the leader has not
+heard of it. A store behind its committed fence counts for this leader and does not vote before it has the word: a leader
+that restarts between the two can leave new voters of whom no majority votes. One that is silent may have lost its store
+since. The half of the voters in force keeps no group going, by reading: without a majority of them nothing is committed
+with the entry or without it. It keeps an entry out of the log that nobody can commit yet.
+
+**What it amends.** D-315: its open point. D-231: what a change waits for. D-245: the silence of a voter in force ends a
+change in one case. D-196: a change that adds nobody gets a no-op too.
+
+**Turned down.**
+- *A fence for the number 0,* after which the change goes in. The voters in force commit it without that server, and it
+  says nothing of the new voters. Two courses stopped the group (run 52997252442).
+- *Voters that count and were heard a moment ago,* without an entry of the change. Under the limit below that stopped 1,129
+  of 100,000 groups of three voters (run 53008608884).
+
+**The limit on losses.** In the new worlds no store is lost where more than a minority of a set of voters would then be
+without a vote. That is asked of each set in force and of the voters for which a leader has a change under way: these can
+come into force at any moment, and no leader knows of a loss that nobody told it. With the sets in force alone 222 of
+100,000 groups of three voters stood still (run 53008608884). The older worlds keep their limit, their draws and their floors.
+
+**Open.** A server that stays and answers without a store for good keeps the change waiting for as long as it answers, and
+with it the one that would take it out. By reading, the balancer can ask for such a change: of two rebuilt replicas it takes
+out one without asking which has a store. By reading too, a node with many ranges whose store is refused opens a new one at
+once, or its start ends with the error, and the ranges 0 and 1 have theirs before they answer. A user range answers without
+one until a copy from its leader is installed, and no limit was found for that. No host with many ranges sets the switch yet.
+
+**Shown.**
+- *Random schedules* (`schedules::BARE`), 100,000 in each of two worlds in which a server answers without a store for a while,
+  a change asks for one voter fewer, or a server is silent for longer than a change waits. After each the group goes on, and
+  none is broken. 32,197 changes kept such a server, 12,225 joint entries took one out, and 794 changes were given up for a
+  silent voter (run 53011321230).
+- *The older worlds* (`schedules::AGAIN`) and the other tests of that binary are green at 1,000 seeds (run 53011321230).
+- *The broken way,* a leader that asks nobody whom a change keeps, stops 76 of 4,000 groups in the same run.
+  The one that takes a store without a fence for one that needs none (`UnknownStoreCounts`, D-315) put no joint entry in early
+  any more on its older course. Its test has a new course and asks the same.
+- *Plants,* each red at its words beside a green control: each half of the majority and each of the three
+  conditions (run 53008086963), who holds a change up and the end of the wait (run 53009494189), the check of a change that
+  is given up (run 53005648385), the answer that brings the entry in (run 53011321230), and the floors of the schedules (runs
+  53008608884 and 53010386479).
+- *With the switch off* the digests of the 185 families are what they were (run 53011320779).
+
 ---
 
-_Next entry: D-316. Add one before implementing anything not covered above._
+_Next entry: D-318. Add one before implementing anything not covered above._
