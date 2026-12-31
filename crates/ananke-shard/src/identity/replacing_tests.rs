@@ -11,7 +11,7 @@ fn head(node: u64, list: [(u16, u64); 3]) -> Head {
         kind: Kind::Here,
         cluster: 7,
         node,
-        store: list[at(node)].1,
+        store: list[index(node)].1,
         run: Run::default(),
         to: 0,
         counts: list.map(|(count, _)| count),
@@ -35,7 +35,7 @@ fn here(list: [(u16, u64); 3]) -> Here {
     }
 }
 
-fn at(node: u64) -> usize {
+fn index(node: u64) -> usize {
     usize::try_from(node).expect("small") - 1
 }
 
@@ -81,6 +81,46 @@ fn in_s3() -> Replacing {
     order.done();
     assert!(order.takes, "it has written its list");
     order
+}
+
+/// An order by `rules` in S1, in S3, or in S3 behind a new start.
+fn begins(at: &str, rules: Variant) -> Replacing {
+    if at == "S1" {
+        return Replacing { rules, ..order() };
+    }
+    let order = Replacing { rules, ..in_s3() };
+    if at == "S3" {
+        return order;
+    }
+    let none = EngineSays {
+        newest: None,
+        first: None,
+        others: false,
+    };
+    let node = order.node().expect("written").clone();
+    let goes = Replacing::goes_on(three(3), node, &none, 2, rules);
+    let (mut order, _) = goes.expect("its own disk");
+    order.done();
+    order
+}
+
+/// In which second `order` does something first, to whom it says `Take` then, and for what it has waited. `says`
+/// is what a node answers in a second. An order that never does anything has the second 0.
+fn first(
+    mut order: Replacing,
+    says: &dyn Fn(u32, u64) -> Option<Heard>,
+) -> (u32, Vec<u64>, Vec<Waits>) {
+    let mut waited = Vec::new();
+    for second in 1..40 {
+        let both: Vec<Heard> = [1, 2].iter().filter_map(|it| says(second, *it)).collect();
+        let actions = a_second(&mut order, &both);
+        if !actions.is_empty() {
+            return (second, to(&actions), waited);
+        }
+        waited.extend(order.waits());
+        waited.dedup();
+    }
+    (0, Vec::new(), waited)
 }
 
 /// Each reason for which an order waits before its first write, or ends.
@@ -216,31 +256,23 @@ fn a_take_goes_out_only_by_what_both_have_said_since_the_last_one() {
 fn no_take_goes_out_while_somebody_hears_the_old_store() {
     let mut taken = LIST;
     taken[2] = Z;
-    let begins = |start: bool, rules| {
-        let order = Replacing { rules, ..in_s3() };
-        if !start {
-            return order;
-        }
-        let none = EngineSays {
-            newest: None,
-            first: None,
-            others: false,
-        };
-        let node = order.node().expect("written").clone();
-        let goes = Replacing::goes_on(three(3), node, &none, 2, rules);
-        let (mut order, _) = goes.expect("its own disk");
-        order.done();
-        order
-    };
     // By which lists 1 and 2 answer, in which second node 2 hears the old store, in which one the order does
     // something, to whom it says `Take` then, and for what it has waited.
     let (quiet, runs) = (Waits::Quiet, Waits::OldRuns(2));
-    for (name, start, lists, heard, does, takes, waited) in [
-        ("behind S2", false, [LIST; 2], 0, 1, vec![1, 2], vec![]),
-        ("a start", true, [LIST; 2], 0, 11, vec![1, 2], vec![quiet]),
+    for (name, at, lists, heard, does, takes, waited) in [
+        ("behind S2", "S3", [LIST; 2], 0, 1, vec![1, 2], vec![]),
+        (
+            "a start",
+            "a start",
+            [LIST; 2],
+            0,
+            11,
+            vec![1, 2],
+            vec![quiet],
+        ),
         (
             "one has it",
-            false,
+            "S3",
             [taken, LIST],
             1,
             11,
@@ -249,43 +281,98 @@ fn no_take_goes_out_while_somebody_hears_the_old_store() {
         ),
         (
             "a start, and one has it",
-            true,
+            "a start",
             [taken, LIST],
             6,
             16,
             vec![2],
             vec![quiet, runs],
         ),
-        ("both have it", true, [taken; 2], 0, 1, vec![], vec![]),
+        ("both have it", "a start", [taken; 2], 0, 1, vec![], vec![]),
     ] {
-        let goes = |rules| {
-            let (mut order, mut waited) = (begins(start, rules), Vec::new());
-            for second in 1..30 {
-                let answer = |node| (head(node, lists[at(node)]), here(lists[at(node)]));
-                let mut both = [1, 2].map(answer);
-                if second == heard {
-                    both[1].1.list[2].heard = Some(0);
-                }
-                let actions = a_second(&mut order, &both);
-                if !actions.is_empty() {
-                    return (second, to(&actions), waited);
-                }
-                waited.extend(order.waits());
-                waited.dedup();
+        let says = |second, node: u64| {
+            let list = lists[index(node)];
+            let mut here = here(list);
+            if (second, node) == (heard, 2) {
+                here.list[2].heard = Some(0);
             }
-            (0, Vec::new(), waited)
+            Some((head(node, list), here))
         };
-        let right = goes(Variant::Correct);
+        let right = first(begins(at, Variant::Correct), &says);
         assert_eq!(
             right,
             (does, takes.clone(), waited),
             "{name}: the right order"
         );
-        let broken = goes(Variant::TakesBesideTheOld);
+        let broken = first(begins(at, Variant::TakesBesideTheOld), &says);
         assert_eq!(
             broken,
             (1, takes, vec![]),
             "{name}: the broken one waits for nobody"
+        );
+    }
+}
+
+/// Both are asked each second, so whoever gave an answer that is older than three seconds is silent since. Node 1 is
+/// settled late, and node 2 does not answer any more by then.
+#[test]
+fn an_answer_counts_for_three_seconds() {
+    // Where the order stands, the last answer of node 2, since when node 1 is settled, and when the order goes on.
+    for (at, last, settled, does) in [
+        ("S3", 3, 6, 6),
+        ("S3", 3, 7, 0),
+        ("a start", 12, 15, 15),
+        ("a start", 12, 16, 0),
+        ("S1", 12, 15, 15),
+        ("S1", 12, 16, 0),
+    ] {
+        let says = |second, node| {
+            let mut here = here(LIST);
+            here.unsettled = Some(u32::from(node == 1 && second < settled));
+            (node == 1 || second <= last).then(|| (head(node, LIST), here))
+        };
+        let (second, _, waited) = first(begins(at, Variant::Correct), &says);
+        let silent = settled - last;
+        assert_eq!(second, does, "{at}: node 2 is silent for {silent} seconds");
+        let waits = if does == 0 {
+            Waits::Answer(2)
+        } else {
+            Waits::Unsettled(1, Some(1))
+        };
+        assert_eq!(
+            waited.last(),
+            Some(&waits),
+            "{at}: for whom it waits at last"
+        );
+    }
+}
+
+/// Whoever was away or has just started says that it has never heard the old store, and has not listened yet.
+#[test]
+fn the_ten_seconds_begin_anew_with_whoever_was_away_or_has_just_started() {
+    // Where the order stands, the first answer of node 2, the first one of its next start, and when the order goes on.
+    for (at, from, anew, does) in [
+        ("S1", 9, None, 19),
+        ("S3", 9, None, 19),
+        ("a start", 9, None, 19),
+        ("S1", 1, Some(5), 15),
+        ("S3", 1, Some(1), 11),
+        ("a start", 1, Some(5), 15),
+    ] {
+        let says = |second, node| {
+            let mut head = head(node, LIST);
+            if node == 2 && anew.is_some_and(|anew| second >= anew) {
+                head.run = Run {
+                    count: 2,
+                    random: 9,
+                };
+            }
+            (node == 1 || second >= from).then(|| (head, here(LIST)))
+        };
+        let (second, ..) = first(begins(at, Variant::Correct), &says);
+        assert_eq!(
+            second, does,
+            "{at}: node 2 answers from {from} on, by a new start from {anew:?} on"
         );
     }
 }

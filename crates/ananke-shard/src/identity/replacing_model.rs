@@ -1,6 +1,7 @@
 //! Every order of events of a `replace`, on [`Replacing`] and [`asked`] themselves. A `Take` can be heard at
 //! any later time and any number of times, also behind the end of who said it. An answer is one that was given
-//! since the question was opened, so it can be older than another disk's end or its next write. A process can
+//! since the question was opened, so it can be older than another disk's end or its next write. The code counts it
+//! for three seconds only, so the model tries more than the code allows. A process can
 //! end behind each write, disks can be lost, orders are given at any moment and on any blank machine, and
 //! members tell each other their lists.
 //!
@@ -275,6 +276,19 @@ fn here(disk: &Disk) -> Here {
     }
 }
 
+/// `steps` hear what `disk` says as `node`. It has listened for the ten seconds by then.
+fn hears(steps: &mut Replacing, node: u8, disk: &Disk, fresh: u64) -> Vec<Action> {
+    let head = head(node, disk);
+    let listens = Listens {
+        run: head.run,
+        from: 0,
+        last: QUIET,
+        old: false,
+    };
+    steps.listens.insert((head.node, head.store), listens);
+    steps.hears(&head, &here(disk), fresh)
+}
+
 impl Taking {
     /// What the member of `disk` says to it, by the rules of the node.
     fn asks<'a>(&self, said: &'a mut Known, node: u8, disk: &Disk, rules: Variant) -> &'a Answer {
@@ -309,7 +323,7 @@ impl Machine {
         let mut steps = Replacing::new(self.is(), 1, self.gone, rules);
         steps.node = (self.disk.store != 0).then(|| file(self.node, &self.disk));
         steps.takes = self.does == Does::Takes;
-        (steps.question, steps.quiet, steps.last) = (Some(1), Some(QUIET), true);
+        (steps.now, steps.question) = (QUIET, Some((1, QUIET)));
         steps
     }
 
@@ -609,7 +623,7 @@ impl World {
                 let mut says = (Vec::new(), steps.takes);
                 for (node, disk) in &answers {
                     if says.0.is_empty() {
-                        let actions = steps.hears(&head(*node, disk), &here(disk), fresh);
+                        let actions = hears(&mut steps, *node, disk, fresh);
                         says = (actions, steps.takes);
                     }
                 }
@@ -776,8 +790,7 @@ impl World {
                 if other.ended || other.node == machine.node {
                     continue;
                 }
-                let (head, here) = (head(other.node, &other.disk), here(&other.disk));
-                let actions = steps.hears(&head, &here, 1);
+                let actions = hears(&mut steps, other.node, &other.disk, 1);
                 // A step beyond the highest count of the scene is one all the same.
                 if actions.iter().any(|it| matches!(it, Action::Write(_))) {
                     return Ok(0);

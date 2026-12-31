@@ -25,6 +25,10 @@
 //! But a node can lose what it has between S2 and S4 and keep its list. So no `Take` goes out by what a node has
 //! said before the last one.
 //!
+//! *The ten seconds are ten on end in which both have answered.* Both are asked each second, and an answer counts
+//! for three. Whoever was away, has just started or falls silent begins them anew: it says that it has never heard
+//! Y, and has not listened yet.
+//!
 //! *The ten seconds hold for each `Take`, and behind a start they begin anew.* Whoever has Z tells Y so, and Y
 //! ends (D-318). Where Y does not reach that node, the other one says that it hears Y, and the order waits. And a
 //! member that was cut off may not know of a range that the two others have split off. That split needs Y, so it
@@ -46,8 +50,11 @@ use super::lists::{Places, joined, places, stands, told};
 use super::step::{Action, Configured, End, EngineSays, Own};
 use super::{NodeFile, Order, Peer, Run, Standing, Variant};
 
-/// For how many seconds nobody may have heard the old store before the first write.
+/// For how many seconds nobody may have heard the old store before the first write and before each `Take`.
 const QUIET: u32 = 10;
+
+/// For how many seconds an answer counts. Both are asked each second, so whoever gave an older one is silent since.
+const ANSWERS: u32 = 3;
 
 /// What a node does with a [`Take`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,7 +137,7 @@ pub enum Waits {
     NoCluster,
     /// The two others are members of two clusters. The order ends.
     TwoClusters,
-    /// This node has not answered.
+    /// This node has not answered, or not for three seconds.
     Answer(u64),
     /// This node is no member: it founds a cluster, or takes a place itself.
     NoMember(u64),
@@ -167,6 +174,26 @@ fn is_member(heard: &&Heard) -> bool {
     heard.1.is == Is::Stands(Standing::Member)
 }
 
+/// One who answers, as long as it does so on end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Listens {
+    /// The start of its process. Another one has not listened before.
+    run: Run,
+    /// The second since which it has answered and has not heard the old store.
+    from: u32,
+    /// The second of its last answer.
+    last: u32,
+    /// Whether it has said that it heard the old store less than ten seconds ago.
+    old: bool,
+}
+
+impl Listens {
+    /// The second in which its ten seconds are over.
+    fn over(&self) -> u32 {
+        self.from.saturating_add(QUIET)
+    }
+}
+
 /// What the answers of both others come to.
 struct Both {
     /// Their lists, joined.
@@ -190,20 +217,20 @@ pub struct Replacing {
     gone: bool,
     /// Whether `NODE` has the newest list that it knows of, so that it may say `Take` (S3). Else this is S1.
     takes: bool,
-    /// The question that is open. It ends with the next write, with a newer list, with the ten seconds, and with
-    /// each `Take`.
-    question: Option<u64>,
+    /// The seconds since this process has the order.
+    now: u32,
+    /// The question that is open, and the second in which it was opened. It ends with the next write, with a newer
+    /// list, with the ten seconds of one who answers, and with each `Take`.
+    question: Option<(u64, u32)>,
     /// The answers to it that count for something, by the nodes and the stores that gave them. All blank disks
     /// have the store 0.
     heard: BTreeMap<(u64, u64), Heard>,
-    /// Who has said no to it, and why.
-    refused: BTreeMap<u64, No>,
-    /// For how many seconds nobody has heard the old store since the first question.
-    quiet: Option<u32>,
-    /// Whether the open question was asked after the ten seconds. Only its answers count for S2 and for a `Take`.
-    last: bool,
-    /// Who has heard the old store in that time, and who has a second new one.
-    old_runs: Option<u64>,
+    /// Who has said no to it, why, and in which second.
+    refused: BTreeMap<u64, (No, u32)>,
+    /// Who answers on end, by the nodes and the stores. For S2 and for a `Take` the ten seconds of both have to be
+    /// over when the open question is asked.
+    listens: BTreeMap<(u64, u64), Listens>,
+    /// Who has a second new store.
     another: Option<u64>,
 }
 
@@ -220,12 +247,11 @@ impl Replacing {
             next: None,
             gone,
             takes: false,
+            now: 0,
             question: None,
             heard: BTreeMap::new(),
             refused: BTreeMap::new(),
-            quiet: None,
-            last: false,
-            old_runs: None,
+            listens: BTreeMap::new(),
             another: None,
         }
     }
@@ -284,15 +310,22 @@ impl Replacing {
 
     /// A second has gone by. `fresh` is a new random number, never 0.
     pub fn second(&mut self, fresh: u64) -> Vec<Action> {
+        self.now = self.now.saturating_add(1);
         if self.rests() {
             return Vec::new();
         }
-        self.quiet = Some(self.quiet.map_or(0, |quiet| quiet.saturating_add(1)));
-        if self.quiet >= Some(QUIET) && !self.last {
-            (self.question, self.last) = (None, true);
+        let now = self.now;
+        self.listens.retain(|_, it| now - it.last <= ANSWERS);
+        self.refused.retain(|_, (_, at)| now - *at <= ANSWERS);
+        self.heard.retain(|who, _| self.listens.contains_key(who));
+        let asked = self.question.map_or(now, |(_, asked)| asked);
+        let mut over = self.listens.values().map(Listens::over);
+        if over.any(|over| asked < over && over <= now) {
+            // Only what is said behind the ten seconds counts.
+            self.question = None;
             self.heard.clear();
         }
-        let question = *self.question.get_or_insert(fresh);
+        let (question, _) = *self.question.get_or_insert((fresh, now));
         let cluster = self.node.as_ref().map_or(0, |node| node.cluster);
         let says = if self.takes && self.rules == Variant::TakesUnasked {
             let gone = self.gone;
@@ -307,23 +340,15 @@ impl Replacing {
     /// An answer to a question. `fresh` is a new random number, never 0: Z gets it if this is S2, and the next
     /// question if this is S3.
     pub fn hears(&mut self, head: &Head, here: &Here, fresh: u64) -> Vec<Action> {
-        let open = !self.rests() && self.question == Some(here.question);
-        if !open || !self.others().contains(&head.node) {
+        let open = self.question.is_some_and(|(open, _)| open == here.question);
+        if self.rests() || !open || !self.others().contains(&head.node) {
             return Vec::new();
         }
         if self.takes && self.is_behind(head, here) {
             self.back(None);
             return Vec::new();
         }
-        let mine = self.node.as_ref().map_or(0, |node| node.store);
-        let old = here.list.iter().find(|one| one.node == self.is.node);
-        let ago = old.filter(|one| one.store != 0 && one.store != mine);
-        if let (Some(ago), Some(quiet)) = (ago.and_then(|one| one.heard), self.quiet)
-            && u64::from(ago) < u64::from(quiet) * 1000
-        {
-            (self.quiet, self.last) = (Some(ago / 1000), false);
-            self.old_runs = Some(head.node);
-        }
+        self.notes(head, here);
         self.refused.remove(&head.node);
         self.heard.insert((head.node, head.store), (*head, *here));
         match self.fits() {
@@ -331,6 +356,27 @@ impl Replacing {
             Ok(both) => self.draws(both.list, both.cluster, fresh),
             Err(_) => Vec::new(),
         }
+    }
+
+    /// Takes note that whoever sent `head` goes on answering, and when it has heard the old store.
+    fn notes(&mut self, head: &Head, here: &Here) {
+        let (now, who) = (self.now, (head.node, head.store));
+        let before = self.listens.get(&who).filter(|it| it.run == head.run);
+        let mut listens = before.copied().unwrap_or(Listens {
+            run: head.run,
+            from: now,
+            last: now,
+            old: false,
+        });
+        listens.last = now;
+        let mine = self.node.as_ref().map_or(0, |node| node.store);
+        let old = here.list.iter().find(|one| one.node == self.is.node);
+        let old = old.filter(|one| one.store != 0 && one.store != mine);
+        if let Some(ago) = old.and_then(|one| one.heard) {
+            listens.from = listens.from.max(now.saturating_sub(ago / 1000));
+            listens.old = ago < QUIET * 1000;
+        }
+        self.listens.insert(who, listens);
     }
 
     /// Whether `here` has a store that `NODE` does not have, under a higher count or under the same one. Only the
@@ -385,6 +431,8 @@ impl Replacing {
                 both.extend(of(other).filter(is_member).map(|other| (one, other)));
             }
         }
+        let asked = self.question.map_or(self.now, |(_, asked)| asked);
+        let listens = |it: &Heard| self.listens.get(&(it.0.node, it.0.store)).copied();
         // More than one store can answer as one node, so any two that fit are enough.
         let mut why = Waits::Answer(one);
         let mine = self.node.as_ref().map(places).unwrap_or_default();
@@ -420,9 +468,13 @@ impl Replacing {
             }
             // Nobody asks for the old one any more once both have the new one.
             let any = lack.is_empty() || self.rules == Variant::TakesBesideTheOld;
-            if !self.last && !(self.takes && any) {
+            let over = |it| listens(it).is_some_and(|it| it.over() <= asked);
+            if !(over(one) && over(other)) && !(self.takes && any) {
+                let hears =
+                    |it: &&Heard| listens(it).is_some_and(|it| it.old && it.over() > self.now);
+                let old = [one, other].into_iter().find(hears);
                 let another = self.another.map(Waits::AnotherStore);
-                let waits = another.or(self.old_runs.map(Waits::OldRuns));
+                let waits = another.or(old.map(|it| Waits::OldRuns(it.0.node)));
                 return Err(waits.unwrap_or(Waits::Quiet));
             }
             let cluster = one.0.cluster;
@@ -487,7 +539,7 @@ impl Replacing {
         let one = self.rules == Variant::RunsAfterOneAnswer && both.lack.len() < 2;
         if !both.lack.is_empty() && !one {
             // The next one goes out by what both say after this one.
-            self.question = Some(fresh);
+            self.question = Some((fresh, self.now));
             self.heard.clear();
             let (question, gone) = (fresh, self.gone);
             let to = |node| Action::Send(To::Node(node), Packet::Take(Take { question, gone }));
@@ -509,7 +561,8 @@ impl Replacing {
 
     /// One of the two others has said no to a [`Take`].
     pub fn refused(&mut self, head: &Head, no: &Refused) {
-        let open = !self.rests() && self.takes && self.question == Some(no.question);
+        let open = self.question.is_some_and(|(open, _)| open == no.question);
+        let open = open && self.takes && !self.rests();
         let Some(node) = self.node.as_ref().filter(|_| open) else {
             return;
         };
@@ -524,15 +577,15 @@ impl Replacing {
             No::AnotherStore => self.back(Some(head.node)),
             No::AnotherList if newer => self.back(None),
             why => {
-                self.refused.insert(head.node, why);
+                self.refused.insert(head.node, (why, self.now));
             }
         }
     }
 
     /// Back to S1 with the store that it has: its list is not the newest one, or its count is given away.
     fn back(&mut self, another: Option<u64>) {
-        (self.takes, self.last, self.question) = (false, false, None);
-        (self.quiet, self.old_runs, self.another) = (None, None, another);
+        (self.takes, self.question, self.another) = (false, None, another);
+        self.listens.clear();
         self.heard.clear();
         self.refused.clear();
     }
@@ -541,9 +594,9 @@ impl Replacing {
     pub fn done(&mut self) {
         if let Some(node) = self.next.take() {
             // The ten seconds of S1 go on in S3.
-            let (quiet, last) = (self.quiet, self.last);
+            let listens = std::mem::take(&mut self.listens);
             self.back(None);
-            (self.takes, self.quiet, self.last) = (true, quiet, last);
+            (self.takes, self.listens) = (true, listens);
             self.node = Some(node);
         }
     }
@@ -559,7 +612,7 @@ impl Replacing {
         let Waits::Answer(node) = why else {
             return Some(why);
         };
-        Some(match self.refused.get(&node) {
+        Some(match self.refused.get(&node).map(|(no, _)| no) {
             None => why,
             Some(No::NoMember) => Waits::NoMember(node),
             Some(No::AnotherStore) => Waits::AnotherStore(node),
