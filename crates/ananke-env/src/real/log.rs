@@ -354,6 +354,41 @@ mod tests {
         );
     }
 
+    /// A second store under a node's number is a warning in words, which name each store with its number, and
+    /// the event itself follows.
+    // D-314
+    #[test]
+    fn a_second_store_of_a_number_is_told_in_words() {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&lines);
+        let say = move |level: Level, text: &str| {
+            let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+            kept.push(format!("{level} {text}"));
+        };
+        let most = Level::INFO;
+        tracing::subscriber::with_default(Log { most, say }, || {
+            RealEnv::run(|env| async move {
+                let event = TraceEvent::NodeTwoStores {
+                    node: 2,
+                    of: 3,
+                    at: "10.0.0.1:7101".parse().expect("an address"),
+                    count: 5,
+                    store: 0x2a,
+                    kept_count: 4,
+                    kept: 0x1b,
+                };
+                env.trace_at(Instant::from_nanos(1), event);
+            });
+        });
+        let expected = [
+            "WARN node 3 has another store by what 10.0.0.1:7101 says: its store number 5 is \
+             000000000000002a, and here its store number 4 is 000000000000001b",
+            "WARN NodeTwoStores { node: 2, of: 3, at: 10.0.0.1:7101, count: 5, store: 42, \
+             kept_count: 4, kept: 27 }",
+        ];
+        assert_eq!(*lines.lock().expect("the lines"), expected);
+    }
+
     #[test]
     fn a_time_is_written_as_the_calendar_has_it() {
         for (seconds, text) in [

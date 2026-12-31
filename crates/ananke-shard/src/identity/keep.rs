@@ -12,9 +12,9 @@ use super::{Disk, End, Named};
 const BEAT: Duration = Duration::from_secs(1);
 
 /// Writes `NODE` for as long as the server runs, and nobody else does. What the socket's book has to say
-/// that is not in the file goes there, once a second at most and a new list at once, and is synced; only then the node goes by it
-/// ([`Named::wrote`]). While nothing is new it writes nothing. And it asks where the others are, at once and
-/// then each second, until each has answered.
+/// that is not in the file goes there, once a second at most and a new list at once, and is synced; only
+/// then the node goes by it ([`Named::wrote`]). While nothing is new it writes nothing. And it asks where the
+/// others are, at once and then each second, until each has answered.
 ///
 /// It ends only with a write that fails.
 pub(super) async fn keep<E: Environment>(env: &E, named: &Named<E>, disk: &Disk<E>) -> End {
