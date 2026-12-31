@@ -38,6 +38,7 @@ pub use wire::Wire;
 use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddr;
+use std::pin::pin;
 use std::sync::Arc;
 
 use ananke_env::{Either, Environment, race};
@@ -164,9 +165,13 @@ pub async fn run<E: Environment>(
     };
     let sock = Arc::new(sock);
     let disk = Disk::new(env.clone(), config.engine.clone(), None, rules);
-    let keeps = keep::keep(&env, &sock, &disk);
+    let keeps = pin!(keep::keep(&env, &sock, &disk));
     config.identity = Some(identity);
-    let server = crate::server::run_at(env.clone(), config, Some(sock.clone()));
+    let server = pin!(crate::server::run_at(
+        env.clone(),
+        config,
+        Some(sock.clone())
+    ));
     match race(&env, server, keeps).await {
         Either::Left(ended) => ended,
         Either::Right(why) => Err(io::Error::other(why)),
