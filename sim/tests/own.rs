@@ -35,9 +35,10 @@ fn what_the_program_runs_keeps_its_word_under_faults() {
     verdict(&checked).expect("every check holds on every seed");
 }
 
-/// What each broken way says on the seeds that it is caught on.
+/// Measures only: it prints what each broken way says on the seeds that it is caught on, and asks for nothing
+/// yet. A floor for each comes from these figures.
 #[test]
-fn the_broken_ways_are_caught() {
+fn what_the_broken_ways_come_to_is_measured() {
     let with = |variant: Variant| Setup {
         variants: variant.into(),
         ..Setup::default()
