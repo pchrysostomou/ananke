@@ -51,9 +51,14 @@ fn append(settled: bool) -> Message {
 }
 
 fn word(store: u64) -> Message {
+    word_that(store, false)
+}
+
+/// The word to the store with this number, and whether it says that this store holds its fence (D-315).
+fn word_that(store: u64, holds: bool) -> Message {
     Message::SettledAppend {
         store: Incarnation(store),
-        holds: false,
+        holds,
         term: 5,
         prev_index: 9,
         prev_term: 4,
@@ -93,7 +98,8 @@ fn the_number_stands_behind_the_body_of_before_and_the_kind_says_that_it_is_ther
     let old = [
         (ask, request(mine), 12),
         (yes, answer(mine), 13),
-        (told, word(MINE), 14),
+        (told.clone(), word(MINE), 14),
+        (told, word_that(MINE, true), 15),
     ];
     for (before, message, kind) in old {
         let after = [&[kind], &before[1..], &MINE.to_le_bytes()].concat();
@@ -118,6 +124,7 @@ fn each_form_is_read_back_and_a_cut_or_longer_frame_is_refused() {
         append(false),
         append(true),
         word(MINE),
+        word_that(MINE, true),
     ];
     for message in forms {
         let whole = bytes_of(message.clone());
@@ -222,6 +229,33 @@ fn a_store_takes_the_word_that_names_it_and_the_append_in_any_case() {
         of(append(false), Variant::Correct),
         Some(append(false)),
         "an append"
+    );
+}
+
+/// Where the word gives a store its vote back (D-315), only the one is taken that says that the store holds its fence, and
+/// by the store that it names. Where it does not, both say the same.
+#[test]
+fn where_a_store_votes_again_only_the_word_that_it_holds_its_fence_is_taken() {
+    let taken = |rebuilt_stores_vote, message: Message| {
+        let config = RaftConfig {
+            names_stores: true,
+            rebuilt_stores_vote,
+            ..RaftConfig::default()
+        };
+        message.heard_by(&config, || MINE) == Some(append(true))
+    };
+    assert!(taken(true, word_that(MINE, true)), "its own word");
+    assert!(
+        !taken(true, word(MINE)),
+        "a word that says less gives a vote"
+    );
+    assert!(
+        !taken(true, word_that(BEFORE, true)),
+        "the word for the store before gives a vote"
+    );
+    assert!(
+        taken(false, word(MINE)) && taken(false, word_that(MINE, true)),
+        "a store that does not vote again takes both"
     );
 }
 

@@ -58,7 +58,7 @@ impl Group {
     }
 
     /// Whether `id` is elected by these, who have heard no leader for a while. Nothing but the election arrives.
-    fn wins(&mut self, id: u64, by: &[u64]) -> bool {
+    pub(super) fn wins(&mut self, id: u64, by: &[u64]) -> bool {
         // A leader asks once in a window whom it has heard, so it can take two of them until it leads no longer. As long
         // as it does, it votes for nobody.
         for &each in by {
