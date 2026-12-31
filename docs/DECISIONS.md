@@ -54885,6 +54885,8 @@ check asked for both sets. Now it forgets the configuration with the store (run 
   weighed at 1,000 seeds on two machines (run 52992830838).
 - *No check got weaker.* `no_vote_after_a_loss` lets a store vote after its `RaftVotesAgain`, which has a check.
 
+---
+
 ## D-317 — A change of the voters waits for voters that vote, and for no server that has no store
 
 **Decided 2026-12-31** for the point that D-315 left open, in step 13 of the program that runs real nodes (D-292).
@@ -54924,7 +54926,7 @@ an entry out of the log that nobody can commit yet.
 without a vote. That is asked of each set in force and of the voters of a change under way, since no leader knows of a
 loss that nobody told it. With the sets in force alone 265 of 100,000 groups of three voters and 136 of five stood still
 (run 53029621382), and 222 and 57 where a server that stays without a store held the change up (runs 53008608884 and
-53015320025). The price: a change beside such a server has one loss less to spare until the server has its next store.
+53015320025). The price: a change beside such a server has one loss less to spare until its next store votes again.
 
 **Open.** By reading, a user range of a node whose store was refused answers without one until a copy from its leader is
 installed, and no limit was found for that. No host with many ranges sets the switch yet.
