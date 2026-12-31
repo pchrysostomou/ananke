@@ -157,17 +157,6 @@ impl Group {
         }
     }
 
-    /// The store of `id` is lost, and the server answers without one until it gets the next.
-    fn without_a_store(&mut self, id: u64) {
-        self.lose(id);
-        self.bare.insert(id, 0);
-    }
-
-    fn gets_a_store(&mut self, id: u64) {
-        self.bare.remove(&id);
-        self.restart(id);
-    }
-
     /// The servers whose silence ended a change, in the order of the trace.
     fn given_up(&self) -> Vec<u64> {
         let of = |event: &TraceEvent| match event {
