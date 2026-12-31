@@ -54692,7 +54692,8 @@ an earlier round are late, and the program's client asks first who leads, which 
 own tests. The number of waiting reads is not checked: four clients never come near 4,096, and D-295 tests that bound.
 
 **Floors.** Elections, reads by a round, cuts, copies taken and installed, flushes and both aims are asked for at every
-number of seeds. A seed that fails leaves its trace in `out/`.
+number of seeds. A seed that fails leaves its trace in `out/`. The five rows of the night are weighed on two machines
+(run 52976045086). The sweep's own would make its machine the heaviest, so machines 1 to 26 are divided again.
 
 **Turned down.** Damage to a disk and a lost store: a piece of their own, with #495.
 
