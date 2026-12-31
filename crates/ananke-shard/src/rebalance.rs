@@ -52,6 +52,10 @@ pub struct NodeView {
     /// such an engine is quarantined and stays so: it never votes and never leads (D-035). One
     /// that a move brought there would be too. So every replica leaves the node and none goes
     /// there.
+    ///
+    /// Where such a store votes again ([`Settings::heals`]) it says that one of the node's replicas has not been told
+    /// so yet. Nothing goes there until all have been, and nothing has to leave.
+    // D-316: a rebuilt node is not emptied where its stores vote again.
     pub reseeded: bool,
     /// Whether it did not say what it holds. What it leads, what is left on it and whether its
     /// store was rebuilt are not known then. Nothing goes to such a node, no leader is handed to
@@ -262,6 +266,12 @@ pub struct Settings {
     /// `RebalancerIgnoresQuarantine`, a broken policy.
     // D-277
     pub quarantine: bool,
+    /// Whether a store that was built after a loss votes again once it holds its committed fence. Then the replicas of
+    /// such a node get well by themselves, and none has to leave it. A replica that comes to it stands on a rebuilt
+    /// store too, so the node is out of use again until that one is told. A policy that empties a node for it would take
+    /// from the node what the balance has just brought there, and never rest.
+    // D-316: a rebuilt node is not emptied where its stores vote again.
+    pub heals: bool,
 }
 
 impl Settings {
@@ -288,6 +298,7 @@ impl Default for Settings {
             counts: true,
             drains: true,
             quarantine: true,
+            heals: false,
         }
     }
 }
@@ -347,6 +358,8 @@ struct Plan<'a> {
     per_node: usize,
     /// How many more transfers may be asked for.
     transfers: usize,
+    /// [`Settings::heals`].
+    heals: bool,
     /// Whether a replica moves: a change of voters is under way, or this step begins one or the
     /// hand-over before it. A hand-over that an earlier step asked for does not count, since the
     /// view does not say what it was for.
@@ -400,6 +413,7 @@ impl<'a> Plan<'a> {
             hung,
             per_node: settings.per_node,
             transfers: settings.transfers,
+            heals: settings.heals,
             moving,
             actions: Vec::new(),
         }
@@ -428,7 +442,9 @@ impl<'a> Plan<'a> {
     /// loses its leader while two of its replicas are quarantined has none for good (#44).
     // D-277: that nothing begins in the place of one that waits.
     fn next_move(&mut self) -> bool {
-        for least in [2, 1] {
+        // D-316: where the stores vote again nothing has to leave such a node.
+        let of_a_loss: &[usize] = if self.heals { &[] } else { &[2, 1] };
+        for &least in of_a_loss {
             if self.clear(least, |node| node.reseeded) {
                 return true;
             }
@@ -525,7 +541,7 @@ impl<'a> Plan<'a> {
     /// and what the balance took from one of them comes back to it.
     // D-277
     fn has_one_to_go(&self, range: &RangeView) -> bool {
-        let goes = |node: &NodeView| node.draining || node.reseeded;
+        let goes = |node: &NodeView| node.draining || node.reseeded && !self.heals;
         let mut voters = range.voters.iter();
         voters.any(|voter| self.view.nodes.get(voter).is_some_and(goes))
     }
@@ -1109,6 +1125,84 @@ mod tests {
     ///
     /// Range 7 does not wait, and the balance goes on, where no node can take it, and where its leader
     /// has two moves that were given up.
+    /// Node 4 has a new engine and holds nothing. Each replica that comes to it stands on a rebuilt store, so the node
+    /// is out of use until that one is told, two steps later. Where such a store votes again the policy brings it its
+    /// share, takes none of it back, and rests. A policy that empties a node for what it now says goes back and forth:
+    /// it takes away what the balance brought, and does not come to rest.
+    // D-316: a rebuilt node is not emptied where its stores vote again.
+    #[test]
+    fn a_rebuilt_node_gets_its_share_and_keeps_it_where_its_stores_vote_again() {
+        let walk = |heals| {
+            let settings = Settings {
+                heals,
+                ..Settings::default()
+            };
+            let mut view = led(4, 8, |_| N1);
+            // The steps until the last of node 4's replicas is told, and what came and went there.
+            let (mut untold, mut came, mut left, mut rested) = (0, 0, 0, 0);
+            for _ in 0..200 {
+                node(&mut view, N4).reseeded = untold > 0;
+                untold = usize::saturating_sub(untold, 1);
+                let actions = step(&view, &settings);
+                rested = if actions.is_empty() { rested + 1 } else { 0 };
+                for action in actions {
+                    match action {
+                        Action::Move { range, from, to } => {
+                            came += usize::from(to == N4);
+                            left += usize::from(from == N4);
+                            untold = if to == N4 { 2 } else { untold };
+                            change(&mut view, range.get(), |range| {
+                                range.voters.remove(&from);
+                                range.voters.insert(to);
+                            });
+                        }
+                        Action::Transfer { range, to, .. } => {
+                            change(&mut view, range.get(), |range| range.leader = Some(to));
+                        }
+                    }
+                }
+            }
+            (came, left, rested > 100)
+        };
+        let (came, left, rests) = walk(true);
+        assert!(
+            came > 2 && left == 0 && rests,
+            "came {came}, left {left}, rests {rests}"
+        );
+        let (came, left, rests) = walk(false);
+        assert!(
+            came > 20 && left > 20 && !rests,
+            "came {came}, left {left}, rests {rests}"
+        );
+    }
+
+    /// A node with a replica that has not been told is given nothing, and no leader, and what it has stays. Once all are
+    /// told it is a node like any other.
+    // D-316
+    #[test]
+    fn a_node_with_a_replica_that_is_not_told_is_given_nothing_and_keeps_what_it_has() {
+        let settings = Settings {
+            heals: true,
+            ..Settings::default()
+        };
+        let mut view = led(4, 6, |_| N1);
+        node(&mut view, N3).reseeded = true;
+        let to_or_from_3 = |action: &Action| match action {
+            Action::Move { from, to, .. } => *from == N3 || *to == N3,
+            Action::Transfer { to, .. } => *to == N3,
+        };
+        let begun = step(&view, &settings);
+        assert!(
+            !begun.is_empty() && !begun.iter().any(to_or_from_3),
+            "{begun:?}"
+        );
+        let emptied = step(&view, &Settings::default());
+        assert!(
+            emptied.iter().any(to_or_from_3),
+            "without the rule: {emptied:?}"
+        );
+    }
+
     // D-277
     #[test]
     fn while_a_quarantined_replica_waits_nothing_less_urgent_begins() {

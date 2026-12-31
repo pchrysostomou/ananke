@@ -472,6 +472,8 @@ impl<E: Environment> Rebalancer<E> {
                 counts: knows(RangeVariant::RebalancerIgnoresTheCap),
                 drains: knows(RangeVariant::RebalancerIgnoresDrains),
                 quarantine: knows(RangeVariant::RebalancerIgnoresQuarantine),
+                // D-316: a rebuilt node is not emptied where its stores vote again.
+                heals: host.raft.votes_again(),
                 ..Settings::default()
             },
             never_retried: host.range_variants.contains(RangeVariant::MoveNeverRetried),

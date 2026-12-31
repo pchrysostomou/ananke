@@ -79,7 +79,8 @@ pub struct ReplicaSummary {
     /// Whether it leads its range. It says so of itself, by its own role, and not of the leader
     /// that it last heard of.
     pub leads: bool,
-    /// Whether it is quarantined: a re-seed built its store, and it never votes (D-035).
+    /// Whether it is quarantined: a re-seed built its store, and it never votes (D-035), or not before its leader has
+    /// told it that it votes again (D-316).
     pub quarantined: bool,
     /// Whether a change of voters is under way as this replica knows it: until it has applied the
     /// change's last configuration. [`Raft::changing`](ananke_raft::Raft::changing) ends with the
@@ -181,6 +182,9 @@ impl NodeSummary {
     ///
     /// `described` is the word of the node's tables for a range, and `None` where they have the
     /// replica no more. Its state is deleted then, and its core is about to go.
+    ///
+    /// Where a store that was built after a loss votes again, its node says that it was rebuilt only while one of the
+    /// replicas that it names has not been told so ([`NodeSummary::heals`]).
     pub(crate) fn read(
         cores: &Cores,
         reseeded: bool,
@@ -200,7 +204,7 @@ impl NodeSummary {
                 term: core.term(),
                 generation: if unsaid { 0 } else { generation },
                 leads: core.role() == Role::Leader,
-                quarantined: core.quarantined(),
+                quarantined: core.quarantined() && !core.votes_again(),
                 changing: core.changing() || !by_commit && core.membership_index() > core.applied(),
                 swaps: swapped(core, &voters),
                 handing_over: core.handing_over(),
@@ -211,6 +215,13 @@ impl NodeSummary {
             reseeded,
             replicas: replicas.collect(),
         }
+    }
+
+    /// The same of a node whose rebuilt stores vote again, one by one as their leaders tell them.
+    // D-316: a rebuilt node is not emptied where its stores vote again.
+    pub(crate) fn heals(mut self) -> Self {
+        self.reseeded &= self.replicas.iter().any(|replica| replica.quarantined);
+        self
     }
 
     /// The bytes. `None` for more than a frame holds, which is [`MOST_REPLICAS`] replicas with no
@@ -713,6 +724,49 @@ mod tests {
             let said_by = said(&core(RangeId(2), &voters, quarantined), live_at_7(&voters));
             assert_eq!(said_by.expect("held").quarantined, quarantined);
         }
+    }
+
+    /// Where a store that was built after a loss votes again, its node says that it was rebuilt until the last of its
+    /// replicas has been told, and a told replica says that it votes.
+    // D-316
+    #[test]
+    fn a_rebuilt_node_says_so_until_its_last_replica_is_told() {
+        let voters = [ME, OTHER, ServerId(3)];
+        let says = |told: [bool; 2]| {
+            let mut cores = Cores::new(NodeVariants::correct());
+            for (told, range) in told.into_iter().zip([2, 3]) {
+                let config = RaftConfig {
+                    range,
+                    names_stores: true,
+                    rebuilt_stores_vote: true,
+                    ..RaftConfig::default()
+                };
+                let mut core = Raft::restore_compacted(
+                    ME,
+                    Configuration::of(&voters),
+                    config,
+                    7,
+                    1,
+                    None,
+                    0,
+                    0,
+                    None,
+                    Vec::new(),
+                    true,
+                );
+                if told {
+                    core.vote_again(5);
+                }
+                cores.insert(RangeId(range), core);
+            }
+            let live = |_| live_at_7(&voters);
+            let summary = NodeSummary::read(&cores, true, RangeVariants::correct(), live);
+            let each: Vec<bool> = summary.replicas.iter().map(|it| it.quarantined).collect();
+            (each, summary.reseeded, summary.heals().reseeded)
+        };
+        assert_eq!(says([false, false]), (vec![true, true], true, true));
+        assert_eq!(says([true, false]), (vec![false, true], true, true));
+        assert_eq!(says([true, true]), (vec![false, false], true, false));
     }
 
     /// A replica whose state is deleted is named no more, though its core is still there. One
