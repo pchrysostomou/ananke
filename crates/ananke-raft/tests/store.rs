@@ -1012,7 +1012,8 @@ fn a_quarantine_value_that_no_build_writes_is_not_the_word() {
             assert_eq!(word.as_deref(), Some(&[2][..]), "the word's value");
 
             let mut batch = WriteBatch::new();
-            batch.put(key, Bytes::from_static(&[3]));
+            // 3 is a word since D-315, so a value that still nobody writes stands here.
+            batch.put(key, Bytes::from_static(&[4]));
             store.engine().write(batch, true).await.unwrap();
             let (_, recovered) = store.open_sibling(prefix()).await.unwrap();
             assert!(recovered.quarantined && !recovered.settled);
