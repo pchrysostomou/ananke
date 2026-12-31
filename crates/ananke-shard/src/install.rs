@@ -2809,6 +2809,15 @@ impl<E: Environment> Task<E> {
         self.install_onto(range, from, repair, held, cores).await;
     }
 
+    /// An install can leave a range behind that no answer has named yet. So a rebuilt node does not know in how many
+    /// ranges it is not settled, until it counts again after it.
+    // D-320
+    fn leaves_the_count(&self) {
+        if self.on_a_reseed {
+            self.sock.unsettled(None);
+        }
+    }
+
     /// The install onto a replica that is here, with the cores that it has so far of the replicas
     /// that it ends (`install/ended.rs`).
     async fn install_onto(
@@ -2822,6 +2831,7 @@ impl<E: Environment> Task<E> {
         // Until this returns, the task answers nothing, and the `net` task answers for it.
         // PROPOSED(D-127): the node answers a chunk while its `snapshot` task is installing.
         let _making = self.installing.mark();
+        self.leaves_the_count();
         let Some((install, sender)) = self
             .receiving
             .get_mut(&(range, from))
@@ -3453,6 +3463,7 @@ impl<E: Environment> Task<E> {
         let from = asker.id;
         // PROPOSED(D-127): the node answers a chunk while its `snapshot` task is installing.
         let _making = self.installing.mark();
+        self.leaves_the_count();
         let installing = self.env.decision();
         let prefix = KeyPrefix::group(range.get());
         let at = install.at;

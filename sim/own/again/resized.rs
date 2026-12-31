@@ -43,6 +43,8 @@ use crate::identity::{FOUNDING, found_by, founder};
 use crate::own::{KEYS, NODES, addr, client_addr, file, pick, usual};
 use crate::tally;
 
+pub mod settled;
+
 /// The node that loses its engine first.
 const FIRST: u64 = 3;
 /// Where the operator cuts the user range.
@@ -123,6 +125,14 @@ async fn operator(env: SimEnv, wanted: Wanted, wait: Duration) {
     }
 }
 
+/// The split that the operator asks for. The node that makes it draws the number of the right half.
+fn split() -> Command {
+    Command::Split {
+        key: Bytes::from_static(CUT.as_bytes()),
+        right: 0,
+    }
+}
+
 /// What the run has seen of the trace so far. A node goes by the number that its file gives it.
 #[derive(Default)]
 struct Seen {
@@ -148,6 +158,9 @@ struct Seen {
     /// How many merges a rebuilt node applied while one of the two stores had not been told, and how many
     /// once both had.
     joined: [usize; 2],
+    /// In how many ranges the first node says that it is not settled.
+    // D-320
+    unsettled: Option<u32>,
 }
 
 impl Seen {
@@ -155,6 +168,10 @@ impl Seen {
         let fresh = sim.trace_from(self.records);
         self.records += fresh.len();
         for record in &fresh {
+            if matches!(record.event, TraceEvent::NodeCrashed { node } if node == nodes[pick(FIRST - 1)])
+            {
+                self.unsettled = None;
+            }
             let on = nodes.iter().position(|node| Some(*node) == record.node);
             let Some(on) = on.map(|at| at as u64 + 1) else {
                 continue;
@@ -182,6 +199,7 @@ impl Seen {
                 TraceEvent::RaftVotesAgain { range, .. } => {
                     self.told.insert((on, *range));
                 }
+                TraceEvent::NodeUnsettled { ranges, .. } if on == FIRST => self.unsettled = *ranges,
                 TraceEvent::RangeDescriptor {
                     range, generation, ..
                 } => {
@@ -266,6 +284,8 @@ type Late = &'static str;
 
 /// A run while it goes on.
 struct Stage {
+    /// The rules by which the nodes go.
+    rules: Variant,
     sim: Sim,
     seen: Seen,
     nodes: Vec<NodeId>,
@@ -315,7 +335,7 @@ impl Stage {
     fn loses_its_engine(&mut self, id: u64, what: Late) -> Result<(), Late> {
         let at = pick(id - 1);
         let (node, config) = (self.nodes[at], &self.configs[at]);
-        loses_its_engine(&mut self.sim, node, config, self.timeout, RULES);
+        loses_its_engine(&mut self.sim, node, config, self.timeout, self.rules);
         self.until(what, |seen| seen.lost.contains(&id))
     }
 
@@ -332,15 +352,11 @@ impl Stage {
         self.sim.restart(self.nodes[first]);
         let (env, config) = (self.sim.env(self.nodes[first]), self.configs[first].clone());
         env.clone()
-            .spawn("node", founder(env, config, FOUNDING, RULES));
+            .spawn("node", founder(env, config, FOUNDING, self.rules));
     }
 
     /// Every step of a run by `course`.
     fn goes(&mut self, course: Course) -> Result<(), Late> {
-        let split = || Command::Split {
-            key: Bytes::from_static(CUT.as_bytes()),
-            right: 0,
-        };
         self.until("the start", |seen| {
             seen.leaders.contains_key(&FIRST_USER_RANGE) && seen.all_vote()
         })?;
@@ -452,6 +468,49 @@ pub struct Report {
 /// If the settings do not fit, or a disk does not take what a start needs.
 #[must_use]
 pub fn run(seed: u64, course: Course, bug: Option<NodeVariant>) -> Report {
+    let mut stage = staged(seed, course, bug, RULES, CLIENTS);
+    let late = stage.goes(course).err();
+    let Stage {
+        sim, seen, alone, ..
+    } = stage;
+    let (run, records) = (sim.run_header(), sim.trace());
+    let leads = |record: &&TraceRecord| matches!(record.event, TraceEvent::RaftLeader { .. });
+    let mut marked = BTreeSet::new();
+    for record in &records {
+        if let TraceEvent::RaftReseeded { server, range } = record.event {
+            marked.insert((server, range));
+        }
+    }
+    let mut halves = Halves::default();
+    for (half, told) in &seen.halves {
+        *match (told, marked.contains(half)) {
+            (false, _) => &mut halves.untold,
+            (true, true) => &mut halves.before,
+            (true, false) => &mut halves.behind,
+        } += 1;
+    }
+    Report {
+        seed,
+        course,
+        when: when(seed),
+        late,
+        halves,
+        found: seen.found,
+        merges: seen.joined,
+        led: alone.map_or(0, |from| records[from..].iter().filter(leads).count()),
+        run,
+        records,
+    }
+}
+
+/// The nodes, the clients and the operator of the run of `seed`, as they begin.
+fn staged(
+    seed: u64,
+    course: Course,
+    bug: Option<NodeVariant>,
+    rules: Variant,
+    clients: usize,
+) -> Stage {
     let file = file(seed);
     let timeout = Duration::from_millis(file.election_timeout_ms);
     let mut drawn = moirae_sched::stream(seed, "again-resized");
@@ -484,7 +543,7 @@ pub fn run(seed: u64, course: Course, bug: Option<NodeVariant>) -> Report {
     });
     let configs: Vec<ServerConfig> = configs.collect();
     let shared = Arc::new(Mutex::new(Shared::default()));
-    for i in 0..CLIENTS {
+    for i in 0..clients {
         let config = ClientConfig {
             patience: timeout * 10,
             named: true,
@@ -505,13 +564,14 @@ pub fn run(seed: u64, course: Course, bug: Option<NodeVariant>) -> Report {
         env.clone().spawn("node", async move {
             let made = env.fs().create_dir_all(&config.engine.dir).await;
             made.expect("a directory");
-            let written = found_by(env.clone(), &config, RULES).await;
+            let written = found_by(env.clone(), &config, rules).await;
             written.expect("the disk takes it");
-            founder(env, config, FOUNDING, RULES).await;
+            founder(env, config, FOUNDING, rules).await;
         });
     }
 
-    let mut stage = Stage {
+    Stage {
+        rules,
         sim,
         seen: Seen::default(),
         nodes,
@@ -522,38 +582,6 @@ pub fn run(seed: u64, course: Course, bug: Option<NodeVariant>) -> Report {
         wanted,
         shared,
         alone: None,
-    };
-    let late = stage.goes(course).err();
-    let Stage {
-        sim, seen, alone, ..
-    } = stage;
-    let (run, records) = (sim.run_header(), sim.trace());
-    let leads = |record: &&TraceRecord| matches!(record.event, TraceEvent::RaftLeader { .. });
-    let mut marked = BTreeSet::new();
-    for record in &records {
-        if let TraceEvent::RaftReseeded { server, range } = record.event {
-            marked.insert((server, range));
-        }
-    }
-    let mut halves = Halves::default();
-    for (half, told) in &seen.halves {
-        *match (told, marked.contains(half)) {
-            (false, _) => &mut halves.untold,
-            (true, true) => &mut halves.before,
-            (true, false) => &mut halves.behind,
-        } += 1;
-    }
-    Report {
-        seed,
-        course,
-        when: when(seed),
-        late,
-        halves,
-        found: seen.found,
-        merges: seen.joined,
-        led: alone.map_or(0, |from| records[from..].iter().filter(leads).count()),
-        run,
-        records,
     }
 }
 

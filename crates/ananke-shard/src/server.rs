@@ -1230,6 +1230,9 @@ pub enum Local {
     /// with this error, whatever range stands still ([`Host::ends`]).
     // D-294: an error of the flusher or of an apply ends the server.
     Failed(io::Error),
+    /// The node is to count in how many ranges it is not settled.
+    // D-320
+    Settles(settled::Placed),
 }
 
 /// The node's host: its socket, its engine, and a store and a replica per range.
@@ -2311,8 +2314,9 @@ impl<E: Environment> Host for ServerHost<E> {
             | Local::MergeFinished { range, .. }
             | Local::RemovalAppended { range } => *range,
             Local::MergeAsks { right, .. } | Local::InstallAsks { right, .. } => *right,
-            // It is the node's, and the loop ends before it asks for a range (`ends`).
-            Local::Failed(_) => ROOT_RANGE,
+            // It is the node's, and the loop ends before it asks for a range (`ends`), or has counted by then
+            // (`inspect_local`).
+            Local::Failed(_) | Local::Settles(_) => ROOT_RANGE,
         }
     }
 
@@ -2325,6 +2329,10 @@ impl<E: Environment> Host for ServerHost<E> {
     }
 
     fn inspect_local(&self, local: &Self::Local, cores: &Cores) -> bool {
+        if let Local::Settles(placed) = local {
+            self.settles(cores, placed);
+            return true;
+        }
         let Local::Request {
             range,
             from,
@@ -2651,6 +2659,7 @@ impl<E: Environment> Host for ServerHost<E> {
             | Local::MergeAsks { .. }
             | Local::InstallAsks { .. }
             | Local::MergeFinished { .. }
+            | Local::Settles(_)
             | Local::Failed(_) => return None,
             // The four answers that are a step of the range's core, as the `apply`
             // task's `Applied` is. The other three are not inputs at all and were
@@ -6229,8 +6238,11 @@ pub(crate) async fn run_at<E: Environment>(
     // D-257: what the rebalancer's task shares with the host and with the `net` task.
     let office = rebalance.map(|_| rebalance::Office::default());
     let rebalance_answers = rebalance.map(|_| Queue::new());
+    // D-320: those of the task that counts in how many ranges the node is not settled.
+    let settled_answers: Queue<RangedResponse> = Queue::new();
     env.spawn("net", {
         let rebalance_answers = rebalance_answers.clone();
+        let settled_answers = settled_answers.clone();
         let env = env.clone();
         let sock = sock.clone();
         let inbox = inbox.clone();
@@ -6305,6 +6317,8 @@ pub(crate) async fn run_at<E: Environment>(
                         {
                             // D-257
                             answers.push(answered);
+                        } else if answered.response.client == settled::settled_client(id) {
+                            settled_answers.push(answered);
                         }
                     }
                     continue;
@@ -7020,6 +7034,28 @@ pub(crate) async fn run_at<E: Environment>(
             rebalance::Rebalancer::new(&host, office, answers.clone(), config, resend, nonce);
         env.spawn("rebalance", task.run());
     }
+    // D-320: a node that knows who it is says in how many ranges it is not settled. One whose engine was never rebuilt
+    // is settled, and asks nobody.
+    if let Some(identity) = identity.as_ref().filter(|_| on_a_reseed) {
+        let others = identity.three.iter().filter(|other| **other != server);
+        let others = others.filter_map(|other| addrs.get(&ServerId(*other)).copied());
+        let whole: Vec<_> = ranges.iter().map(Range::span).collect();
+        let nonce = lock(&ids).run();
+        let task = settled::asks(
+            env.clone(),
+            id,
+            sock.clone(),
+            others.collect(),
+            whole.into(),
+            installing.clone(),
+            settled_answers.clone(),
+            local.clone(),
+            nonce,
+        );
+        env.spawn("settled", task);
+    } else {
+        sock.never_rebuilt();
+    }
     let jobs = host.jobs.clone();
     env.spawn("apply", {
         let applier = ServerApplier {
@@ -7138,6 +7174,7 @@ pub(crate) async fn run_at<E: Environment>(
     if let Some(answers) = rebalance_answers {
         answers.close();
     }
+    settled_answers.close();
     // D-294: the engine lets go of the queue, in which an input can hold a store, and so the
     // engine.
     engine_of_node.on_failure(drop);
@@ -7893,6 +7930,9 @@ pub(crate) async fn take_made<E: Environment>(
 }
 
 mod rebalance;
+/// How a node says in how many ranges it is not settled.
+// D-320
+mod settled;
 pub use rebalance::RebalanceConfig;
 mod votes;
 

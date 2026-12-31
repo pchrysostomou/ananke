@@ -1,0 +1,347 @@
+//! A rebuilt node says that it is settled, and each time it is.
+//!
+//! Node 3 loses its engine, as in [`super`], and says from then on in how many ranges it is not settled
+//! ([`TraceEvent::NodeUnsettled`]). Whenever that is none, the check looks at what the *others* hold by the trace: each
+//! of those ranges is on node 3 as well, or lies in the span of a range there that has yet to apply its split, and no
+//! replica of node 3 waits for its word. In the end node 3 has to say none by itself. On half of the seeds no client
+//! writes at all.
+// D-320
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use ananke_env::sim::TraceRecord;
+use ananke_env::{Environment, Instant, NodeId, TraceEvent};
+use ananke_raft::Command;
+use ananke_shard::identity::Variant;
+use ananke_shard::system::FIRST_USER_RANGE;
+use bytes::Bytes;
+
+use super::{CLIENTS, FIRST, Late, Seen, Stage, staged};
+use crate::identity::{FOUNDING, founder};
+use crate::own::pick;
+
+/// Longer than an answer of another node counts.
+const LONG: Duration = Duration::from_secs(15);
+
+/// What happens while node 3 is not settled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Course {
+    /// Nothing else.
+    Filled,
+    /// It goes down once more.
+    Crashes,
+    /// One of the two that it asks goes down for a while.
+    AskedAway,
+    /// It does not hear the leader of the user range for a while.
+    Unheard,
+    /// The user range is split, and the halves are merged.
+    Resized,
+    /// Once it is settled the others go down in turn, and it starts again while both are away.
+    Alone,
+}
+
+/// Every course, in the order in which the seeds take them.
+pub const COURSES: [Course; 6] = [
+    Course::Filled,
+    Course::Crashes,
+    Course::AskedAway,
+    Course::Unheard,
+    Course::Resized,
+    Course::Alone,
+];
+
+/// What the nodes hold by the trace, and what node 3 says.
+#[derive(Default)]
+struct World {
+    /// What each replica spans, by the node and the range.
+    spans: BTreeMap<(u64, u64), (Bytes, Bytes)>,
+    marked: BTreeSet<(u64, u64)>,
+    told: BTreeSet<(u64, u64)>,
+    says: Option<u32>,
+}
+
+impl World {
+    fn drops(&mut self, gone: impl Fn(&(u64, u64)) -> bool) {
+        self.spans.retain(|at, _| !gone(at));
+        self.marked.retain(|at| !gone(at));
+        self.told.retain(|at| !gone(at));
+    }
+
+    fn reads(&mut self, on: u64, event: &TraceEvent) {
+        match event {
+            TraceEvent::RaftRefused { .. } => self.drops(|(node, _)| *node == on),
+            TraceEvent::RangeCreated {
+                range, start, end, ..
+            } => {
+                self.drops(|at| *at == (on, *range));
+                self.spans
+                    .insert((on, *range), (start.clone(), end.clone()));
+            }
+            TraceEvent::RangeDescriptor {
+                range, start, end, ..
+            } => {
+                self.spans
+                    .insert((on, *range), (start.clone(), end.clone()));
+            }
+            TraceEvent::RangeRemoved { range, .. } => self.drops(|at| *at == (on, *range)),
+            TraceEvent::RangeMerged { right, .. } => self.drops(|at| *at == (on, *right)),
+            TraceEvent::RaftReseeded { range, .. } => {
+                self.marked.insert((on, *range));
+            }
+            TraceEvent::RaftVotesAgain { range, .. } => {
+                self.told.insert((on, *range));
+            }
+            TraceEvent::NodeUnsettled { ranges, .. } if on == FIRST => self.says = *ranges,
+            _ => {}
+        }
+    }
+
+    /// Whether `start` to `end` lies in what the replicas of node 3 span.
+    fn covers(&self, start: &Bytes, end: &Bytes) -> bool {
+        let own = self.spans.range((FIRST, 0)..=(FIRST, u64::MAX));
+        let mut own: Vec<_> = own.map(|(_, span)| span).collect();
+        own.sort();
+        let mut reached = start;
+        for (from, to) in own {
+            if from <= reached && to > reached {
+                reached = to;
+            }
+        }
+        reached >= end
+    }
+
+    /// What has to hold while node 3 says that it is settled.
+    fn holds(&self) -> Result<(), String> {
+        if self.says != Some(0) {
+            return Ok(());
+        }
+        let fail = |range: &u64, what| {
+            let says = "node 3 says that it is settled";
+            Err(format!("{says}, and range {range} {what}"))
+        };
+        let own = self.marked.range((FIRST, 0)..=(FIRST, u64::MAX));
+        if let Some((_, range)) = own.clone().find(|at| !self.told.contains(at)) {
+            return fail(range, "waits for its word");
+        }
+        for ((node, range), (start, end)) in &self.spans {
+            let there = *node != FIRST;
+            if there && !self.spans.contains_key(&(FIRST, *range)) && !self.covers(start, end) {
+                return fail(range, "is not there");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Looks after each instant of `records` whether node 3 is settled where it says so, and gives how often it came to say
+/// so.
+///
+/// # Errors
+///
+/// The first instant at which it says so and is not.
+fn settled_where_it_says_so(records: &[TraceRecord], nodes: &[NodeId]) -> Result<usize, String> {
+    let mut world = World::default();
+    let mut said = 0;
+    for (i, record) in records.iter().enumerate() {
+        if matches!(record.event, TraceEvent::NodeCrashed { node } if node == nodes[pick(FIRST - 1)])
+        {
+            world.says = None;
+        }
+        let on = nodes.iter().position(|node| Some(*node) == record.node);
+        if let Some(on) = on {
+            let before = world.says;
+            world.reads(on as u64 + 1, &record.event);
+            said += usize::from(world.says == Some(0) && before != Some(0));
+        }
+        if records.get(i + 1).is_none_or(|next| next.at != record.at) {
+            world
+                .holds()
+                .map_err(|why| format!("{why}, at {:?}", record.at))?;
+        }
+    }
+    Ok(said)
+}
+
+impl Stage {
+    fn goes_down(&mut self, id: u64) {
+        self.sim.crash(self.nodes[pick(id - 1)]);
+    }
+
+    fn comes_back(&mut self, id: u64) {
+        let node = self.nodes[pick(id - 1)];
+        self.sim.restart(node);
+        let (env, config) = (self.sim.env(node), self.configs[pick(id - 1)].clone());
+        let work = founder(env.clone(), config, FOUNDING, self.rules);
+        env.spawn("node", work);
+    }
+
+    /// Goes on until node 3 says that it is settled.
+    fn until_settled(&mut self, what: Late) -> Result<(), Late> {
+        self.until(what, |seen| seen.unsettled == Some(0))
+    }
+
+    /// Every step of a run by `course`.
+    fn settles(&mut self, course: Course) -> Result<(), Late> {
+        let start = |seen: &Seen| seen.leaders.contains_key(&FIRST_USER_RANGE) && seen.all_vote();
+        self.until("the start", start)?;
+        self.sim.run_for(self.timeout * 5);
+        self.loses_its_engine(FIRST, "the first loss")?;
+        let pause = u32::try_from(self.drawn.below(300)).expect("small");
+        let other = 1 + self.drawn.below(2);
+        match course {
+            Course::Filled | Course::Alone => {}
+            Course::Crashes => {
+                self.sim.run_for(self.timeout * pause / 100);
+                self.goes_down(FIRST);
+                self.sim.run_for(self.timeout);
+                self.comes_back(FIRST);
+            }
+            Course::AskedAway => {
+                self.sim.run_for(self.timeout * pause / 100);
+                self.goes_down(other);
+                self.sim.run_for(LONG);
+                self.comes_back(other);
+            }
+            Course::Unheard => {
+                self.until("another leader of the user range", |seen| {
+                    seen.leaders[&FIRST_USER_RANGE].1 != FIRST
+                })?;
+                let (_, leads) = self.seen.leaders[&FIRST_USER_RANGE];
+                let (own, leads) = (self.nodes[pick(FIRST - 1)], self.nodes[pick(leads - 1)]);
+                self.sim.partition(&[own], &[leads]);
+                self.sim.run_for(LONG);
+                self.sim.heal();
+            }
+            Course::Resized => {
+                self.asks(super::split());
+                self.until_done("the split", Seen::is_split)?;
+                self.sim.run_for(self.timeout * pause / 100);
+                let right = self.seen.right().unwrap_or_default();
+                self.asks(Command::RequestMerge { right });
+                self.until_done("the merge", Seen::is_merged)?;
+            }
+        }
+        self.until_settled("node 3 settles")?;
+        if course == Course::Alone {
+            self.goes_down(other);
+            self.sim.run_for(self.timeout * 5);
+            self.goes_down(FIRST);
+            self.goes_down(3 - other);
+            self.comes_back(FIRST);
+            self.seen.read(&self.sim, &self.nodes);
+            self.seen.unsettled = None;
+            self.alone = Some(self.sim.trace_len());
+            self.sim.run_for(LONG);
+            self.seen.read(&self.sim, &self.nodes);
+            if self.seen.unsettled.is_some() {
+                return Err("node 3 names a number, and nobody has answered it since its start");
+            }
+            self.comes_back(other);
+            self.sim.run_for(self.timeout * 5);
+            self.comes_back(3 - other);
+            self.until_settled("node 3 is settled again")?;
+        }
+        Ok(())
+    }
+}
+
+/// What came of a run.
+pub struct Report {
+    /// The seed.
+    pub seed: u64,
+    /// What happened to node 3.
+    pub course: Course,
+    /// How long it took from the loss until node 3 last came to say that it is settled.
+    pub took: Duration,
+    /// How often it came to say so, or what does not hold.
+    pub checked: Result<usize, String>,
+}
+
+/// Runs `seed` on nodes that go by `rules`, by the course that its number gives it.
+#[must_use]
+pub fn run(seed: u64, rules: Variant) -> Report {
+    let course = COURSES[pick(seed % 6)];
+    let clients = if (seed / 6).is_multiple_of(2) {
+        CLIENTS
+    } else {
+        0
+    };
+    let sizes = match course {
+        Course::Resized => super::Course::Merge,
+        _ => super::Course::Split,
+    };
+    let mut stage = staged(seed, sizes, None, rules, clients);
+    let late = stage.settles(course).err();
+    let records = stage.sim.trace();
+    let checked = settled_where_it_says_so(&records, &stage.nodes);
+    let checked = checked.and_then(|said| match late {
+        Some(late) => Err(format!("not in time or wrong: {late}")),
+        None => Ok(said),
+    });
+    let checked = checked.and_then(|said| super::holds(&records).map(|()| said));
+    let took = took(&records);
+    Report {
+        seed,
+        course,
+        took,
+        checked: checked.map_err(|why| format!("seed {seed}, {course:?}: {why}")),
+    }
+}
+
+/// How long lies between the loss of node 3's engine and the last time that it came to say that it is settled.
+fn took(records: &[TraceRecord]) -> Duration {
+    let at = |is: &dyn Fn(&TraceEvent) -> bool| -> Vec<Instant> {
+        let those = records.iter().filter(|record| is(&record.event));
+        those.map(|record| record.at).collect()
+    };
+    let lost = at(&|event| matches!(event, TraceEvent::RaftRefused { server: FIRST, .. }));
+    let settled = |event: &TraceEvent| {
+        matches!(
+            event,
+            TraceEvent::NodeUnsettled {
+                ranges: Some(0),
+                ..
+            }
+        )
+    };
+    let settled = at(&settled);
+    match (lost.first(), settled.last()) {
+        (Some(lost), Some(settled)) => settled.duration_since(*lost),
+        _ => Duration::ZERO,
+    }
+}
+
+/// Runs a cluster with `ranges` user ranges and no client, and gives how long node 3 took to be settled after its loss.
+///
+/// # Errors
+///
+/// What was not done in time, or does not hold.
+pub fn idle(seed: u64, ranges: u64) -> Result<Duration, String> {
+    let mut stage = staged(seed, super::Course::Split, None, Variant::Correct, 0);
+    let mut goes = || {
+        let start = |seen: &Seen| seen.leaders.contains_key(&FIRST_USER_RANGE) && seen.all_vote();
+        stage.until("the start", start)?;
+        for cut in (1..ranges).rev() {
+            let key = Bytes::from(format!("k{cut:04}"));
+            let made = pick(ranges - cut);
+            stage.asks(Command::Split { key, right: 0 });
+            stage.until_done("a split", |seen| seen.splits.len() >= made)?;
+            stage.until("a right half", Seen::all_vote)?;
+        }
+        stage.loses_its_engine(FIRST, "the loss")?;
+        stage.until_settled("an idle node settles")
+    };
+    let late = goes().err();
+    let records = stage.sim.trace();
+    settled_where_it_says_so(&records, &stage.nodes)?;
+    late.map_or_else(
+        || Ok(took(&records)),
+        |late| {
+            Err(format!(
+                "seed {seed}, {ranges} ranges: not in time: {late}, {:?}",
+                stage.seen.unsettled
+            ))
+        },
+    )
+}

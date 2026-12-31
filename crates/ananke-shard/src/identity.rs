@@ -282,6 +282,12 @@ pub enum Variant {
     /// Known-buggy: a node runs on whose number has another store by now, as before D-318.
     // D-318
     OldStoreStays,
+    /// Known-buggy: a rebuilt node counts its own replicas alone, and asks nobody which ranges it lacks.
+    // D-320
+    RangeNotComeIsSettled,
+    /// Known-buggy: a rebuilt node that does not know in how many ranges it is not settled says 0.
+    // D-320
+    UnknownIsSettled,
 }
 
 impl Variant {

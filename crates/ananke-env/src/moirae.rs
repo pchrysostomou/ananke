@@ -47,6 +47,7 @@
 //! | `NodeHears` / `NodeDrops` | `log` `ananke.node.hears` / `.drops` |
 //! | `NodeElsewhere` / `NodeOlder` | `log` `ananke.node.elsewhere` / `.older` |
 //! | `NodeTwoStores` | `log` `ananke.node.two-stores` |
+//! | `NodeUnsettled` | `log` `ananke.node.unsettled` |
 //! | `RaftRecovered` / `RaftProposed` / `RaftRefused` / `RaftServerFailed` / `RaftInboxDropped` | `log` `ananke.raft.recovered` / `.proposed` / `.refused` / `.failed` / `.inbox-dropped` |
 //! | `RaftReplicaRefused`                     | `log` `ananke.raft.replica-refused`           |
 //! | `RaftReadsOutstanding` / `RaftReadsFull` | `log` `ananke.raft.reads-outstanding` / `.reads-full` |
@@ -1280,6 +1281,17 @@ fn convert(
                 ("store", drawn(*store)),
                 ("kept_count", int(*kept_count)),
                 ("kept", drawn(*kept)),
+            ])),
+        ),
+        TraceEvent::NodeUnsettled { node, ranges, loud } => log(
+            "ananke.node.unsettled",
+            Some(Json::obj(vec![
+                ("node", int(*node)),
+                (
+                    "ranges",
+                    ranges.map_or(Json::Null, |ranges| int(u64::from(ranges))),
+                ),
+                ("loud", Json::Bool(*loud)),
             ])),
         ),
         TraceEvent::NodeElsewhere {

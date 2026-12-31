@@ -47,6 +47,8 @@ pub(super) fn level(event: &TraceEvent) -> Level {
         // Who the node is, or what it waits for (D-306).
         | TraceEvent::NodeIs { .. }
         | TraceEvent::NodeWaits { .. }
+        // Whether another node's disk may be replaced now (D-320).
+        | TraceEvent::NodeUnsettled { loud: true, .. }
         | TraceEvent::PeerReached { .. }
         | TraceEvent::RaftLeader { .. }
         | TraceEvent::RaftReseedSettled { .. }
@@ -156,6 +158,15 @@ pub(super) fn words(event: &TraceEvent) -> Option<String> {
             "node {of} has another store by what {at} says: its store number {count} is {store:016x}, and here \
              its store number {kept_count} is {kept:016x}"
         )),
+        TraceEvent::NodeUnsettled {
+            node,
+            ranges: Some(ranges),
+            ..
+        } => Some(match ranges {
+            0 => format!("node {node} is settled"),
+            1 => format!("node {node} waits for its word in 1 range"),
+            _ => format!("node {node} waits for its word in {ranges} ranges"),
+        }),
         _ => None,
     }
 }

@@ -216,6 +216,11 @@ pub struct Book {
     /// How many stores this node's number has had by now, where another disk has its place.
     // D-318
     replaced: Option<u64>,
+    /// In how many ranges the node is not settled, as its server last said, and `None` while nobody knows.
+    // D-320
+    unsettled: Option<u32>,
+    /// What the log last said of that number, and when.
+    unsettled_line: Option<(Instant, u32)>,
     /// Whether the node has ended ([`Named::ends`]).
     // D-311
     ended: bool,
@@ -324,6 +329,8 @@ impl Book {
             two_stores: Vec::new(),
             said_two: BTreeSet::new(),
             replaced: None,
+            unsettled: None,
+            unsettled_line: None,
             ended: false,
         }
     }
@@ -757,10 +764,29 @@ impl Book {
             reads: head::FORM,
             given_up: of != 0 && node.gave_up.contains(&of),
             founding: node.founding,
-            // Nobody counts them yet.
-            unsettled: None,
+            unsettled: self.unsettled,
             list,
         }
+    }
+
+    /// Takes `ranges` as the number of the ranges in which the node is not settled. Gives it with whether the log
+    /// says it, where it is another one than before or the log has not said it yet and does now.
+    // D-320
+    fn counts(&mut self, ranges: Option<u32>, now: Instant) -> Option<(Option<u32>, bool)> {
+        let unknown = (self.is.rules == Variant::UnknownIsSettled).then_some(0);
+        let ranges = ranges.or(unknown);
+        let changed = self.unsettled != ranges;
+        self.unsettled = ranges;
+        let line = self.unsettled_line;
+        let loud = ranges.is_some_and(|ranges| match line {
+            None => true,
+            Some((_, last)) if ranges == 0 => last != 0,
+            Some((at, last)) => last != ranges && now.duration_since(at) >= SAID,
+        });
+        if let Some(ranges) = ranges.filter(|_| loud) {
+            self.unsettled_line = Some((now, ranges));
+        }
+        (changed || loud).then_some((ranges, loud))
     }
 
     /// What the node does with the packet of `head` and `body` that came from `at`.
@@ -1026,6 +1052,42 @@ impl<E: Environment> Named<E> {
     // D-314
     pub(super) async fn new_list(&self) {
         self.wakes.pop().await;
+    }
+
+    /// Says from now on that the node is not settled in `ranges` ranges, and `None` where it does not know
+    /// ([`Here::unsettled`]).
+    // D-320
+    pub(crate) fn unsettled(&self, ranges: Option<u32>) {
+        let Speaks::Node(book) = &self.speaks else {
+            return;
+        };
+        let (node, said) = {
+            let mut book = lock(book);
+            let now = self.env.clock().now();
+            (book.is.node.node, book.counts(ranges, now))
+        };
+        if let Some((ranges, loud)) = said {
+            self.env
+                .trace(TraceEvent::NodeUnsettled { node, ranges, loud });
+        }
+    }
+
+    /// The rules that a node goes by, and the right ones where the socket is of none.
+    // D-320
+    pub(crate) fn rules(&self) -> Variant {
+        match &self.speaks {
+            Speaks::Node(book) => lock(book).is.rules,
+            _ => Variant::Correct,
+        }
+    }
+
+    /// Says from now on that the node is settled, since its engine was never rebuilt. No replica of it can wait for
+    /// a word then. Nothing is traced: it was so from the start.
+    // D-320
+    pub(crate) fn never_rebuilt(&self) {
+        if let Speaks::Node(book) = &self.speaks {
+            lock(book).unsettled = Some(0);
+        }
     }
 
     /// The node has ended. Some tasks of its server live on where its process does (D-294), and from here on

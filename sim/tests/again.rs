@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use ananke_shard::identity::Variant;
 use ananke_shard::variant::NodeVariant;
+use ananke_sim::own::again::resized::settled::{self, Report as Settled};
 use ananke_sim::own::again::resized::{self, Course};
 use ananke_sim::own::again::{Report, run};
 use ananke_sim::{seeds, sweep, write_trace};
@@ -184,4 +185,78 @@ fn a_right_half_that_trusts_its_parents_word_votes_too_early() {
 #[test]
 fn a_merged_range_goes_on_by_the_votes_of_two_rebuilt_stores() {
     right("merge", Course::Merge, &MERGES);
+}
+
+/// The first `seeds` runs of a rebuilt node that says in how many ranges it is not settled, on nodes that go by `rules`.
+// D-320
+fn settled(name: &str, seeds: u64, rules: Variant) -> Vec<Settled> {
+    let runs = sweep(seeds, |seed| settled::run(seed, rules));
+    for course in settled::COURSES {
+        let of: Vec<_> = runs.iter().filter(|run| run.course == course).collect();
+        let took: Vec<_> = of.iter().filter(|run| run.checked.is_ok()).collect();
+        let most = took.iter().map(|run| run.took).max();
+        println!(
+            "{name}, {course:?}: {} seeds, {} right, at most {most:?}",
+            of.len(),
+            took.len()
+        );
+    }
+    runs
+}
+
+/// Whenever a rebuilt node says that it is settled, it holds what the others hold, and none of its replicas waits for its
+/// word. It comes to say so by itself, whatever happens meanwhile and without a client too.
+#[test]
+fn a_rebuilt_node_says_that_it_is_settled_only_where_it_is() {
+    let runs = settled("settled", seeds().max(60), Variant::Correct);
+    let wrong: Vec<_> = runs
+        .iter()
+        .filter_map(|run| run.checked.as_ref().err())
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "{} seeds, the first: {}",
+        wrong.len(),
+        wrong[0]
+    );
+}
+
+/// How many seeds of `rules` say that node 3 is settled where a range is as `what` has it.
+fn says_too_early(name: &str, rules: Variant, what: &str) -> usize {
+    let runs = settled(name, 60, rules);
+    let early = |why: &&String| {
+        why.contains("node 3 says that it is settled, and range") && why.contains(what)
+    };
+    let wrong = runs.iter().filter_map(|run| run.checked.as_ref().err());
+    let caught = wrong.filter(early).count();
+    println!("{name}: caught on {caught} of {} seeds", runs.len());
+    caught
+}
+
+/// A node that counts its own replicas alone says that it is settled while a range has not come to it.
+#[test]
+fn a_node_that_counts_its_own_replicas_alone_says_too_early_that_it_is_settled() {
+    let caught = says_too_early("own", Variant::RangeNotComeIsSettled, "is not there");
+    assert!(caught > 0, "no seed has caught it");
+}
+
+/// A node that says 0 where it does not know says so at the start on its new engine.
+#[test]
+fn a_node_that_takes_not_known_for_none_says_too_early_that_it_is_settled() {
+    let caught = says_too_early("unknown", Variant::UnknownIsSettled, "waits for its word");
+    assert!(caught > 0, "no seed has caught it");
+}
+
+/// A node without a client is settled by itself, and with more ranges too. The times are in the log of the run.
+#[test]
+fn an_idle_node_is_settled_by_itself_with_many_ranges() {
+    for ranges in [1, 8, 24] {
+        let took: Vec<_> = sweep(20, |seed| settled::idle(seed, ranges));
+        let took: Vec<_> = took
+            .into_iter()
+            .map(|run| run.unwrap_or_else(|why| panic!("{why}")))
+            .collect();
+        let (least, most) = (took.iter().min(), took.iter().max());
+        println!("idle, {ranges} user ranges: settled after {least:?} to {most:?}");
+    }
 }
