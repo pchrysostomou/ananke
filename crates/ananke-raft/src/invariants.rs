@@ -2300,16 +2300,23 @@ impl Voices {
     /// The index behind which each entry in the log of `range` on `server` was made after the loss. None where the
     /// replica does not vote.
     fn of(&self, server: u64, range: u64) -> Option<u64> {
+        self.of_a_half(server, range, self.splits.len())
+    }
+
+    /// The same, by no more than `splits` steps from a right half to its parent. The numbers do not say which of the two
+    /// is older: each node takes those of its splits from a lease of its own, and the next split can be under a leader
+    /// on another node. So the end is counted. No range stands twice on the way up, and where one does, since a trace
+    /// that is wrong can say so, nobody voted.
+    fn of_a_half(&self, server: u64, range: u64, splits: usize) -> Option<u64> {
         let replica = (server, range);
         if let Some(told_at) = self.again.get(&replica) {
             return Some(*told_at);
         }
         let (parent, index) = self.splits.get(&range)?;
-        // A right half has a later number than its parent, so this ends.
-        if self.marked.contains(&replica) || *parent >= range {
+        if self.marked.contains(&replica) {
             return None;
         }
-        let told_at = self.of(server, *parent)?;
+        let told_at = self.of_a_half(server, *parent, splits.checked_sub(1)?)?;
         (*index > told_at).then_some(0)
     }
 

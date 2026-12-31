@@ -303,6 +303,49 @@ fn a_right_half_votes_without_a_word_where_the_split_lies_behind_its_parents() {
     }
 }
 
+/// Range 7 was split under a leader whose node had the numbers from 12 on, and range 12 under one whose node had those
+/// from 9 on. So the last right half has a lower number than its parent. Both splits lie behind the word, and it votes.
+/// It does not where the first of the two lies before the word, nor where the splits go round in a ring, as only a wrong
+/// trace has them: the way up has an end there too.
+// D-316: each node takes the numbers of its splits from a lease of its own.
+#[test]
+fn a_right_half_with_a_lower_number_than_its_parent_votes_by_the_word_above_them() {
+    let split = |range, right, index| TraceEvent::RangeSplit {
+        range,
+        right,
+        key: b"m".to_vec().into(),
+        index,
+    };
+    let yes = TraceEvent::RaftVote {
+        server: 2,
+        range: 9,
+        term: 4,
+        candidate: 3,
+        granted: true,
+        pre: false,
+    };
+    let asked = |splits: [TraceEvent; 2]| {
+        let [first, second] = splits;
+        // The word was said at index 5, and server 1 has the records of both splits.
+        let events = [lost(), again(7), first, second, yes.clone()];
+        let on = [2, 2, 1, 1, 2].map(Some);
+        no_vote_after_a_loss(
+            on.into_iter()
+                .zip(&events)
+                .map(|(on, it)| Traced::new(on, it)),
+        )
+    };
+    assert_eq!(asked([split(7, 12, 6), split(12, 9, 1)]), Ok(()));
+    for (which, splits) in [
+        ("before the word", [split(7, 12, 5), split(12, 9, 1)]),
+        ("in a ring", [split(12, 9, 6), split(9, 12, 6)]),
+    ] {
+        let why = asked(splits).expect_err(which);
+        let words = "gave server 3 its vote in term 4 of group 9";
+        assert!(why.contains(words), "{which}: {why}");
+    }
+}
+
 /// A start that reads the word from its disk is asked for the fence as its leader is. The disk does not say the leader's
 /// term, so a fence of an earlier one will do, and it lies no further than the index that the store keeps.
 // D-316
