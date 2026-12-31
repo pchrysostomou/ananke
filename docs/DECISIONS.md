@@ -54691,9 +54691,10 @@ to hand over.
   of `WordForAnotherStoreTaken` takes it on each seed (run 52956048689). The leader stays, so one fence stands behind
   both losses: the store in between has voted for nobody.
 - *The host's half* has a test in `server.rs`: which number a request leaves with, and what the core hears once
-  another store stands in the table. Three plants in the server are red there (run 52955153653).
-- *The sweeps with an identity,* where the switch is on: `names.rs` and `disks.rs` are green on 300 seeds each, and so
-  are the tests of `ananke-raft`, `ananke-shard` and the program (run 52954171601).
+  another store stands in the table. Three plants there are red (run 52955153653), and one in the placeholder's answer
+  (run 52956048689).
+- *The sweeps with an identity,* where the switch is on: `names.rs`, `disks.rs` and `founding.rs` are green on 300
+  seeds each, and so are the tests of `ananke-raft`, `ananke-shard` and the program (run 52954171601).
 
 *No check got weaker,* and no rule of voting changes: a store that a re-seed rebuilt still votes for nobody (#457).
 
