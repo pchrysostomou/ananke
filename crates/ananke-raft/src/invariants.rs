@@ -2185,6 +2185,9 @@ where
 /// # Errors
 ///
 /// The first vote, pre-vote or leader of a server after it lost its store.
+///
+/// Where such a store votes again (D-315) it is silent from the loss to its [`TraceEvent::RaftVotesAgain`], and
+/// [`votes_again_behind_a_fence`] asks whether that one came too early. The next loss of the server ends it.
 // D-212
 pub fn no_vote_after_a_loss<'a, I, T>(events: I) -> Result<(), String>
 where
@@ -2285,9 +2288,122 @@ where
     Ok(())
 }
 
+/// A store that was built after a loss gets its vote back only behind its fence (D-315): a leader of that term has put a
+/// fence behind the loss, that entry is committed, and the store holds it. A store that votes with less can elect a
+/// leader that lacks a committed entry.
+///
+/// It goes by the trace alone. The commit is the one of the leader that raised the fence. What the store holds is what it
+/// has appended since the loss, or a snapshot that it has installed. A fence that was raised for the store before the last
+/// loss is none for the next one, so the server's [`TraceEvent::RaftRefused`] ends what was known of both. That such a
+/// store is silent before the word is asked by [`no_vote_after_a_loss`].
+///
+/// # Errors
+///
+/// The first store that votes again too early, with what was missing.
+// D-315: a store that was built after a loss votes again.
+pub fn votes_again_behind_a_fence<'a, I, T>(events: I) -> Result<(), String>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<Traced<'a>>,
+{
+    // Of each replica since its server's last loss: the fences, each by its leader, term and index, and the log, through
+    // where a snapshot covers it and the term of each entry.
+    let mut fences: BTreeMap<(u64, u64), Vec<(u64, u64, u64)>> = BTreeMap::new();
+    let mut logs: BTreeMap<(u64, u64), (u64, BTreeMap<u64, u64>)> = BTreeMap::new();
+    let mut commits: BTreeMap<(u64, u64, u64), u64> = BTreeMap::new();
+    for traced in events {
+        match traced.into().event {
+            TraceEvent::RaftRefused { server, .. } => {
+                fences.retain(|&(replica, _), _| replica != *server);
+                logs.retain(|&(replica, _), _| replica != *server);
+            }
+            TraceEvent::RaftFenced {
+                server,
+                range,
+                term,
+                follower,
+                index,
+            } => {
+                let of = fences.entry((*follower, *range)).or_default();
+                of.push((*server, *term, *index));
+            }
+            TraceEvent::RaftCommit {
+                server,
+                range,
+                term,
+                index,
+            } => {
+                let known = commits.entry((*server, *range, *term)).or_default();
+                *known = (*known).max(*index);
+            }
+            TraceEvent::RaftAppend {
+                server,
+                range,
+                index,
+                entry_term,
+                ..
+            } => {
+                let log = logs.entry((*server, *range)).or_default();
+                log.1.insert(*index, *entry_term);
+            }
+            TraceEvent::RaftTruncate {
+                server,
+                range,
+                from_index,
+            } => {
+                let log = logs.entry((*server, *range)).or_default();
+                log.1.retain(|index, _| index < from_index);
+            }
+            TraceEvent::RaftSnapshot {
+                server,
+                range,
+                last_index,
+                taken: false,
+                ..
+            } => {
+                let log = logs.entry((*server, *range)).or_default();
+                log.0 = log.0.max(*last_index);
+            }
+            TraceEvent::RaftVotesAgain {
+                server,
+                range,
+                term,
+                ..
+            } => {
+                let of = (*server, *range);
+                let raised = fences.get(&of).into_iter().flatten();
+                let raised: Vec<_> = raised.filter(|(_, at, _)| at == term).collect();
+                let committed = |&(leader, at, index): &(u64, u64, u64)| {
+                    let known = commits.get(&(leader, *range, at));
+                    known.is_some_and(|&known| known >= index)
+                };
+                let log = logs.entry(of).or_default();
+                let holds = |&(_, at, index): &(u64, u64, u64)| {
+                    log.0 >= index || log.1.get(&index) == Some(&at)
+                };
+                let missing = if raised.is_empty() {
+                    "no fence stands behind its loss"
+                } else if !raised.iter().any(|fence| committed(fence)) {
+                    "its fence is not committed"
+                } else if !raised.iter().any(|fence| committed(fence) && holds(fence)) {
+                    "the store does not hold its fence"
+                } else {
+                    continue;
+                };
+                return Err(format!(
+                    "a lost store: server {server} votes again in term {term} of group {range}, and {missing}"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Every log invariant at once, the first violation in the order above; the
 /// majority check needs the cluster size and is [`commit_majority`], and
-/// [`no_vote_after_a_loss`] and [`settled_once`] are asked on their own.
+/// [`no_vote_after_a_loss`], [`settled_once`] and [`votes_again_behind_a_fence`] are asked on
+/// their own.
 ///
 /// # Errors
 ///
