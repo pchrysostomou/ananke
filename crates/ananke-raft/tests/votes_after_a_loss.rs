@@ -843,7 +843,10 @@ impl Model {
 
     /// Orders the servers by what they hold, so that states that differ only in names are one state.
     /// Where two servers look alike here and are not, one state can count twice. That costs time and
-    /// hides nothing. The servers that a change takes out and in keep their places.
+    /// hides nothing. So from four servers on the number of states hangs on the hash as well: beside a
+    /// change it is 12,575,677 here and 12,575,607 with another hash, and 12,574,881 with both where all
+    /// orders of servers that look alike are tried; on five servers 31,321,768, 31,321,798 and
+    /// 31,313,257 (run 53048226333). The servers that a change takes out and in keep their places.
     #[expect(
         clippy::needless_range_loop,
         reason = "a server is its number in every array"

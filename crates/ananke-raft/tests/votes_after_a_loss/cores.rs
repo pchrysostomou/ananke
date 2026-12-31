@@ -175,10 +175,11 @@ impl Cores {
     fn append(&mut self, l: usize, x: usize, upto: u64) {
         self.ticks(l);
         let first = std::mem::replace(&mut self.passed[x], self.sent.len());
-        for (from, to, mut message) in self.sent[first..].to_vec() {
-            if (from, to) != (l, x) {
-                continue;
-            }
+        let new = self.sent[first..]
+            .iter()
+            .filter(|(a, b, _)| (*a, *b) == (l, x));
+        let new: Vec<Message> = new.map(|(_, _, message)| message.clone()).collect();
+        for mut message in new {
             if let Message::AppendEntries { entries, .. } | Message::SettledAppend { entries, .. } =
                 &mut message
             {
