@@ -681,6 +681,9 @@ pub fn rebuilt(seed: u64) -> Rebuilt {
 /// The second store of node 3 in [`replaced`].
 const SECOND: u64 = 0x37d1_5b0e_88a4_c26f;
 
+/// How long each step of a slow disk takes. While a node writes its `NODE` there, it asks for votes.
+const SLOW: Duration = Duration::from_millis(100);
+
 /// What the nodes do in whose cluster one of the three has a second store.
 #[derive(Clone, Debug)]
 pub struct Replaced {
@@ -728,7 +731,8 @@ fn second_store(sim: &Sim, at: NodeId, config: &ServerConfig, rules: Variant) {
 /// Node 3 has a second store, and the first one runs on at address 13. Only the second store itself says so.
 ///
 /// 1. A client writes, and all power goes. Node 1 and the second store are cut off from node 2 and the old
-///    store. Node 1 asks who is at address 3, and has the new list from there. Then the second store goes.
+///    store. Node 1 asks who is at address 3, and has the new list from there. Its disk is slow then, so it
+///    speaks for a while between the answer and the end of the write. Then the second store goes.
 /// 2. Node 2 and the old store go by the old list. They elect, and a client writes.
 /// 3. For a second node 1 hears the two, and they do not hear it. The network keeps a second delivery of the
 ///    last that they say.
@@ -769,6 +773,7 @@ pub fn replaced(seed: u64, rules: Variant) -> Replaced {
         sim.block(here, there);
         sim.block(there, here);
     }
+    let mark = sim.trace_len();
     comes(sim, one, file(1, |id| id));
     comes(sim, two, file(2, |id| id));
     comes(sim, old, file(3, place));
@@ -779,8 +784,18 @@ pub fn replaced(seed: u64, rules: Variant) -> Replaced {
                 if *node == of && counts[..] == [1, 1, 2])
         }
     };
+    let asks = |of: u64, whom: u64| {
+        move |record: &TraceRecord| {
+            matches!(&record.event, TraceEvent::MessageSent { from, to, payload, .. }
+            if (*from, *to) == (server_addr(of), server_addr(whom))
+                && matches!(Head::read(payload.bytes()), Read::Whole(head, _) if head.kind == Kind::Ask))
+        }
+    };
+    since(sim, mark, STEP, asks(1, 3));
+    sim.set_disk_delay(one, SLOW, SLOW);
     let told = until(sim, has(1));
     assert!(told.is_some(), "seed {seed}: node 1 has the new list");
+    sim.set_disk_delay(one, Duration::ZERO, Duration::ZERO);
     sim.crash(new);
     sim.run_for(FOUNDED);
     let leads = raft::leader_of_range(sim, FIRST_RANGE);
@@ -818,12 +833,7 @@ pub fn replaced(seed: u64, rules: Variant) -> Replaced {
 
     let mark = sim.trace_len();
     sim.heal();
-    let asks = |record: &TraceRecord| {
-        matches!(&record.event, TraceEvent::MessageSent { from, to, payload, .. }
-            if (*from, *to) == (server_addr(2), server_addr(1))
-                && matches!(Head::read(payload.bytes()), Read::Whole(head, _) if head.kind == Kind::Ask))
-    };
-    since(sim, mark, STEP, asks);
+    since(sim, mark, STEP, asks(2, 1));
     // The seed says how long after that. Some of the crashes come before the list is written, and some after.
     sim.run_for(STEP * u32::try_from(seed % 64).unwrap_or_default());
     sim.crash(two);
