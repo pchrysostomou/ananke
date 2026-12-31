@@ -192,7 +192,9 @@ fn a_member_says_who_it_is() {
             ..from(2, Kind::Ask, 0)
         };
         let member = is(Standing::Member, Variant::Correct);
-        let verdict = judged(member, place(9), question, &ask(77));
+        // D-314: a node of this cluster gets no answer at a new address before that is on the disk.
+        let at = place(if of == CLUSTER { 2 } else { 9 });
+        let verdict = judged(member, at, question, &ask(77));
         let Verdict::Answer(Kind::Here, 102, body) = verdict else {
             panic!("no answer to a question about {of}: {verdict:?}");
         };

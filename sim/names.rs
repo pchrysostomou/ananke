@@ -936,8 +936,9 @@ pub fn newcomer(seed: u64, rules: Variant) -> Result<Duration, u64> {
     };
     let (id, at) = [(1, one), (2, two)][usize::from(seed % 2 == 1)];
     let mut longest = hears(sim, id, mark)?.duration_since(begins);
-    // Its next write of `NODE` comes within a second, and has the address of the second store.
-    sim.run_for(Duration::from_millis(seed / 2 % 64));
+    // Its next write of `NODE` has the address of the second store. It can come within a millisecond, since both
+    // nodes do something once a second. So the seed says in small steps when the crash comes.
+    sim.run_for(STEP * u32::try_from(seed / 2 % 64).unwrap_or_default());
     sim.crash(at);
     sim.restart(at);
     let (again, begins) = (sim.trace_len(), sim.now());
