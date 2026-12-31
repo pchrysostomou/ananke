@@ -54677,4 +54677,11 @@ find the others then?
 - To let a node pass on where a third one is: two nodes that moved and know only old addresses of each other do not find
   each other. `docs/RUNNING.md` says what to do.
 
-TESTED
+**How it is tested.**
+- A unit test for each rule, beside the node that leaves it out. Six planted faults each turn the test red that is
+  meant for it, beside a green control (52953850006).
+- In the simulator (`names::moved`) all three move, with crashes, cut links, a late second delivery and a client. The
+  same course runs with `PlaceNotKept`, `LatePacketMovesAt`, `AskMovesNothing` and `WrongOneStays`.
+- A write of `NODE` that fails while the server runs: in the simulator the node ends and its socket says nothing any
+  more (`names::stuck`), and as a process it ends with code 21 and names `NODE`.
+- By processes node 2 takes the address of node 3, which is away. Node 1 says so, and finds node 2 after a restart.
