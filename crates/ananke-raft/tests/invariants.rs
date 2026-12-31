@@ -2918,3 +2918,51 @@ fn what_a_leader_gave_up_in_an_older_term_is_forgotten_in_a_later_one() {
     let said = incoming_verdict(&events).expect_err("the server is silent in this term");
     assert!(said.contains("took an answer of 5"), "{said}");
 }
+
+/// A change can be given up for the silence of a voter that it keeps (D-317). That one stays a follower, so the leader takes
+/// its answers. Of a server that the change was to add it takes none, and one that the change did not ask for is none of
+/// both.
+// D-317: a wait for a silent voter has an end.
+#[test]
+fn a_leader_takes_the_answers_of_a_voter_whose_silence_ended_a_change() {
+    let run = |silent: u64, configured: &[u64]| {
+        let matched = TraceEvent::RaftMatchStarted {
+            range: 9,
+            follower: silent,
+            incarnation: 1,
+            matched: 7,
+        };
+        let given_up = TraceEvent::RaftChangeGivenUp {
+            range: 9,
+            voters: vec![1, 2, 5],
+            silent,
+            term: 4,
+        };
+        let config = TraceEvent::RaftConfig {
+            server: 1,
+            range: 9,
+            index: 3,
+            old: configured.to_vec(),
+            new: Vec::new(),
+            joint: false,
+            learners: Vec::new(),
+        };
+        incoming_verdict(&[
+            (1, config),
+            (1, leader(1, 9, 4)),
+            (1, accepted(9, &[1, 2, 5], 4)),
+            (1, given_up),
+            (1, matched),
+        ])
+    };
+    assert_eq!(run(2, &[1, 2, 3]), Ok(()));
+    assert_eq!(run(5, &[1, 5, 3]), Ok(()));
+    for (silent, configured, words) in [
+        (5, [1, 2, 3], "took an answer of 5"),
+        (2, [1, 3, 5], "took an answer of 2"),
+        (3, [1, 2, 3], "for the silence of 3, which is none of them"),
+    ] {
+        let said = run(silent, &configured).expect_err(words);
+        assert!(said.contains(words), "{said}");
+    }
+}

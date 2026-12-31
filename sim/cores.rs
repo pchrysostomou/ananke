@@ -171,6 +171,8 @@ struct Group {
     /// How many answers without the mark a leader took from a store after it had heard the mark of the next one.
     // D-315
     overheard: u64,
+    /// The servers that answer without a store, each with the time of its last answer.
+    bare: BTreeMap<u64, u64>,
     /// Counts the starts and the rebuilt stores, which gives each a number of its own.
     numbers: u64,
     /// A server that crashes before its next batch is durable.
@@ -210,6 +212,7 @@ impl Group {
             hasty: None,
             early: None,
             overheard: 0,
+            bare: BTreeMap::new(),
             clock: 1_000_000_000,
             stands: false,
             stamped: BTreeMap::new(),
@@ -536,6 +539,34 @@ impl Group {
     }
 
     fn deliver(&mut self, from: u64, to: u64, message: Message) {
+        // The loop of a re-seed that has no store yet answers an append so, and nothing else (`node.rs`). It answers one
+        // for each moment here, since the leader asks again at once.
+        if let Some(last) = self.bare.get_mut(&to) {
+            if let Message::AppendEntries {
+                term, prev_index, ..
+            }
+            | Message::SettledAppend {
+                term, prev_index, ..
+            } = message
+                && *last < self.clock
+            {
+                *last = self.clock;
+                let answer = Message::AppendEntriesResponse {
+                    term,
+                    success: false,
+                    prev_index,
+                    match_index: 0,
+                    hint: 1,
+                    echo: 0,
+                    local: self.clock,
+                    incarnation: 0,
+                    refused: true,
+                    reseeded: true,
+                };
+                self.wire.push((to, from, answer));
+            }
+            return;
+        }
         // D-312
         let mine = self.stores[&to].incarnation;
         let Some(message) = message.heard_by(self.core(to).config(), || mine) else {

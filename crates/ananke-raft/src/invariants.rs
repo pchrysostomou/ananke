@@ -768,8 +768,10 @@ struct Accepted {
 /// **A change that is given up.** The leader can give a change up before its joint entry
 /// (`RaftChangeGivenUp`, D-245). The check holds the leader to its word. The change that it
 /// gives up is the one it accepted and has open. No round of it counts for a later joint entry,
-/// which needs an acceptance of its own. And the leader takes no answer of the silent server
-/// any more, until it accepts a change that names it again.
+/// which needs an acceptance of its own. The silent server is one that the change asked for. And
+/// where the change was to add it, the leader takes no answer of it any more, until it accepts a
+/// change that names it again. A voter in force that the change was to keep (D-317) stays a
+/// follower, and its answers count.
 // D-164
 // D-216: the log is the learner's under that leader, since the change began. The question of
 // D-164, which is the strict one, is asked beside it.
@@ -902,12 +904,22 @@ impl IncomingVoters {
         term: Term,
         voters: &[u64],
         silent: u64,
+        is_kept: bool,
     ) -> Result<(), String> {
         let open = self.changes.remove(&(group, leader));
         if !open.is_some_and(|change| change.term == term && change.voters == voters) {
             return Err(format!(
                 "incoming voters: leader {leader} gave up a change of group {group} to {voters:?} in term {term} that it had not accepted"
             ));
+        }
+        // D-317: a wait for a silent voter has an end.
+        if !voters.contains(&silent) {
+            return Err(format!(
+                "incoming voters: leader {leader} gave up a change of group {group} to {voters:?} in term {term} for the silence of {silent}, which is none of them"
+            ));
+        }
+        if is_kept {
+            return Ok(());
         }
         let (of, dropped) = self.dropped.entry((group, leader)).or_default();
         if *of != term {
@@ -966,6 +978,7 @@ impl IncomingVoters {
         traced: Traced<'_>,
         leaders: &Map<(Group, u64), Term>,
         logs: &Logs,
+        keeps_the_silent_one: bool,
     ) -> Result<(), String> {
         self.follow(traced);
         if let TraceEvent::RaftMatchStarted {
@@ -993,7 +1006,8 @@ impl IncomingVoters {
                 term,
             } => {
                 if let Some(leader) = traced.node {
-                    self.given_up((*range, leader), *term, voters, *silent)?;
+                    let kept = keeps_the_silent_one;
+                    self.given_up((*range, leader), *term, voters, *silent, kept)?;
                 }
             }
             TraceEvent::RaftChangeAccepted {
@@ -1305,9 +1319,10 @@ impl Checker {
         let traced = traced.into();
         self.replay(traced);
         self.track_leader(traced.event);
+        let kept = self.keeps_the_silent_one(traced);
         if self.verdicts.incoming_voters.is_none()
             && let Some(incoming) = &mut self.incoming
-            && let Err(why) = incoming.push(traced, &self.is_leader, &self.logs)
+            && let Err(why) = incoming.push(traced, &self.is_leader, &self.logs, kept)
         {
             self.verdicts.incoming_voters = Some(why);
         }
@@ -1347,6 +1362,19 @@ impl Checker {
             && let Err(why) = self.commit_majority(traced.event)
         {
             self.verdicts.commit_majority = Some(why);
+        }
+    }
+
+    /// Whether this record gives up a change for the silence of a voter that is in force at the leader.
+    // D-317: a wait for a silent voter has an end.
+    fn keeps_the_silent_one(&self, traced: Traced<'_>) -> bool {
+        let TraceEvent::RaftChangeGivenUp { range, silent, .. } = traced.event else {
+            return false;
+        };
+        let at_the_leader = traced.node.and_then(|on| self.configs.get(&(*range, on)));
+        match at_the_leader {
+            Some((voters, _)) => voters.contains(silent),
+            None => self.initial_voters(*range).contains(silent),
         }
     }
 

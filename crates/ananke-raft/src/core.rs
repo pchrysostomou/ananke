@@ -442,6 +442,11 @@ pub enum Variant {
     /// fence is taken for one that needs none. The joint entry of a change then does not wait for that loss (D-231).
     // D-315
     UnknownStoreCounts,
+    /// The leader asks of nobody whom a change keeps whether the joint entry can do without that one: neither of a server that
+    /// has no store nor of one that is silent. The entry can then need a server that does not count again, and the group
+    /// stops with all the others up.
+    // D-317: a server without a store does not hold up its own removal.
+    AsksNobodyWhoStays,
 }
 
 impl Variant {
@@ -512,6 +517,7 @@ impl Variant {
         Variant::WordBeforeTheStoreHoldsItsFence,
         Variant::ToldStorePromisesNothing,
         Variant::UnknownStoreCounts,
+        Variant::AsksNobodyWhoStays,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -583,6 +589,7 @@ impl Variant {
             Variant::WordBeforeTheStoreHoldsItsFence => 1 << 59,
             Variant::ToldStorePromisesNothing => 1 << 60,
             Variant::UnknownStoreCounts => 1 << 61,
+            Variant::AsksNobodyWhoStays => 1 << 62,
         }
     }
 }
@@ -1278,6 +1285,10 @@ struct Change {
     new_voters: Vec<ServerId>,
     /// The learners catching up, each with its round under way.
     learners: BTreeMap<ServerId, Learner>,
+    /// The voters in force that it keeps, but for the leader: the tick at which each was last heard, and the acceptance for
+    /// one that has not been heard since.
+    // D-317: a wait for a silent voter has an end.
+    kept: BTreeMap<ServerId, u64>,
     /// The addresses for the joint entry: those of the configuration in force, and those
     /// that the host has said since ([`Raft::tell_address`]).
     // D-223: a configuration carries its voters' addresses.
@@ -3563,14 +3574,27 @@ impl Raft {
     /// Whether a change has to wait for this follower (D-231): a fence behind it is open, whichever of its stores that one
     /// stands for (D-315), since a late answer of a lost store says nothing of the next one's loss. So it does for a
     /// follower of which the leader does not know yet whether a loss stands open: its next answer says it. One that has
-    /// been silent for two election timeouts holds nothing up any longer, for it may be the server that goes.
-    fn holds_a_change_up(&self, progress: &Progress) -> bool {
+    /// been silent for two election timeouts holds nothing up any longer ([`Raft::is_heard_by_both`] asks what can go on
+    /// without it).
+    ///
+    /// Nor does one that answers without a store and is not among the new `voters` (D-317). It counts for nothing, and the
+    /// joint entry needs a majority of the voters in force without it in any case. One that the change keeps holds it up
+    /// until it has a store and counts: the fence of that store would need a majority of the new voters without it.
+    fn holds_a_change_up(&self, id: ServerId, progress: &Progress, voters: &[ServerId]) -> bool {
         if !self.fences_each_store() {
             return !self.counts(progress);
         }
         let open = progress.fences.values().any(|&fence| self.commit < fence);
-        let silent = progress.quiet_ticks >= 2 * self.config.election_ticks.0;
-        open || (!self.counts(progress) && !silent)
+        // D-317: the number 0 and the mark, as it goes out or as the core has it.
+        let bare = !progress.unmarked && matches!(progress.incarnation, Some(0 | NO_STORE));
+        let asks_nobody = self.config.variants.contains(Variant::AsksNobodyWhoStays);
+        let is_let_go = bare && (asks_nobody || !voters.contains(&id));
+        open || !(self.counts(progress) || self.is_silent(progress) || is_let_go)
+    }
+
+    /// Whether this follower has answered nothing for two election timeouts.
+    fn is_silent(&self, progress: &Progress) -> bool {
+        progress.quiet_ticks >= 2 * self.config.election_ticks.0
     }
 
     /// The first rise of `matched` for `from` under the store incarnation the
@@ -4090,11 +4114,15 @@ impl Raft {
                     },
                 );
             }
+            let stays = |id: &&ServerId| self.membership.voters.contains(id) && **id != self.id;
+            let kept = target.iter().filter(stays).map(|&id| (id, self.ticks));
+            let kept = kept.collect();
             // D-169: the early joint entry waits for no learner.
             if learners.is_empty() || self.config.joint_before_caught_up {
                 self.change = Some(Change {
                     new_voters: target,
                     learners: BTreeMap::new(),
+                    kept,
                     addresses: self.membership.addresses.clone(),
                     merge: 0,
                     noop: self.last_index(),
@@ -4130,6 +4158,7 @@ impl Raft {
                 self.change = Some(Change {
                     new_voters: target,
                     learners: tracked,
+                    kept,
                     addresses: self.membership.addresses.clone(),
                     merge: 0,
                     noop,
@@ -4171,13 +4200,17 @@ impl Raft {
         }
     }
 
-    /// The leader has heard of `from`: where it is a learner of the change under way, its
-    /// silence starts over ([`Raft::give_up_silent_change`]).
+    /// The leader has heard of `from`: where it is a learner of the change under way, or a voter
+    /// that the change keeps, its silence starts over ([`Raft::give_up_silent_change`]).
     // D-245: a change whose new server is silent is given up.
     fn heard_of(&mut self, from: ServerId) {
         let ticks = self.ticks;
         if let Some(learner) = self.learner(from) {
             learner.heard = ticks;
+        }
+        // D-317
+        if let Some(heard) = self.change.as_mut().and_then(|c| c.kept.get_mut(&from)) {
+            *heard = ticks;
         }
     }
 
@@ -4186,8 +4219,9 @@ impl Raft {
     /// voters or to its range: the leader refuses every other change and every split while it
     /// waits, and it could wait for as long as it leads.
     ///
-    /// Only silence ends a change. A server that answers and never catches up keeps it, and
-    /// so does a voter in force that is silent, whatever the change waits for.
+    /// Only silence ends a change. A server that answers and never catches up keeps it. A voter in
+    /// force that is silent ends it only where the change needs that one
+    /// ([`Raft::needs_a_silent_voter`]).
     ///
     /// Nothing of the change was in the log but its no-op, so nothing is taken back there and
     /// the configuration in force is what it was. The leader forgets what it knew of the
@@ -4199,9 +4233,11 @@ impl Raft {
         let bound = SILENT_TIMEOUTS * self.config.election_ticks.1;
         let silent = self.change.as_ref().and_then(|change| {
             let mut silent = change.learners.iter();
-            silent.find(|(_, learner)| self.ticks - learner.heard >= bound)
+            let added = silent.find(|(_, learner)| self.ticks - learner.heard >= bound);
+            let added = added.map(|(&server, _)| server);
+            added.or_else(|| self.needs_a_silent_voter(change, bound))
         });
-        let Some((&silent, _)) = silent else {
+        let Some(silent) = silent else {
             return;
         };
         if self
@@ -4232,10 +4268,50 @@ impl Raft {
         });
     }
 
+    /// The first voter that this change keeps and that has been silent for `bound`, where the new voters that have not been
+    /// are no majority of them. The joint entry waits for such a voter ([`Raft::is_heard_by_both`]), and while it waits
+    /// the leader refuses every other change, also the one that replaces that voter.
+    // D-317: a wait for a silent voter has an end.
+    fn needs_a_silent_voter(&self, change: &Change, bound: u64) -> Option<ServerId> {
+        let silent = |server: &ServerId| {
+            let heard = change.kept.get(server);
+            heard.is_some_and(|&heard| self.ticks - heard >= bound)
+        };
+        let new = &change.new_voters;
+        let others: Vec<ServerId> = new.iter().copied().filter(|id| !silent(id)).collect();
+        if !self.fences_each_store() || Configuration::of(new).has_majority(&others) {
+            return None;
+        }
+        new.iter().copied().find(silent)
+    }
+
+    /// Whether the joint entry of a change to `voters` can be committed by those that the leader hears now: those that count
+    /// and have answered within two election timeouts are a majority of the voters in force and of the new ones. Without
+    /// both the entry is not committed, and while it is in the log nobody commits anything or is elected. So the
+    /// leader waits with it and goes on with the voters in force. A silent voter that the others can do without holds
+    /// nothing up: of two that are gone each could otherwise hold up the replacement of the other.
+    // D-317: a server without a store does not hold up its own removal.
+    fn is_heard_by_both(&self, voters: &[ServerId]) -> bool {
+        let asks_nobody = Variant::AsksNobodyWhoStays;
+        if !self.fences_each_store() || self.config.variants.contains(asks_nobody) {
+            return true;
+        }
+        let heard = |progress: &Progress| self.counts(progress) && !self.is_silent(progress);
+        let followers = self.progress.iter().filter(|(_, p)| heard(p));
+        let mut on: Vec<ServerId> = followers.map(|(&id, _)| id).collect();
+        on.push(self.id);
+        let joint = Configuration {
+            voters: self.membership.voters.clone(),
+            new_voters: Some(voters.to_vec()),
+            ..Configuration::default()
+        };
+        joint.has_majority(&on)
+    }
+
     /// Proposes the joint entry of the change under way, unless something holds it back. It
     /// waits for each learner to catch up, for the host's word where each is (D-223) and that each
-    /// has applied the range's last merge ([`Raft::joins_past`]), and for every open fence.
-    /// Whichever of them ends last brings the entry in: a learner's answer
+    /// has applied the range's last merge ([`Raft::joins_past`]), for every open fence, and until it
+    /// hears a majority of both sets of voters ([`Raft::is_heard_by_both`]). Whichever of them ends last brings the entry in: a learner's answer
     /// ([`Raft::note_learner_round`]), which the host's last word asks for once more
     /// ([`Raft::tell_address`], [`Raft::tell_merged`]), or the commit of a fence
     /// ([`Raft::maybe_commit`]).
@@ -4256,10 +4332,10 @@ impl Raft {
         let ready = |l: &Learner| l.caught_up && l.located && l.merged >= change.merge;
         if change.learners.values().all(ready)
             && (self.config.variants.contains(beside)
-                || !self
-                    .progress
-                    .values()
-                    .any(|progress| self.holds_a_change_up(progress)))
+                || !self.progress.iter().any(|(&id, progress)| {
+                    self.holds_a_change_up(id, progress, &change.new_voters)
+                }))
+            && self.is_heard_by_both(&change.new_voters)
         {
             self.append_joint(change.new_voters.clone());
         }
