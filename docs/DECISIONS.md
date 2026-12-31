@@ -54902,14 +54902,13 @@ new ranges need a mark, and does it still have to be emptied?
 - *A right half behind that index has no mark.* What lies behind the fence was made after the loss, so no store of this
   node had a vote in the range before. Any other one takes the mark, and gets a fence and a word of its own. The word
   alone does not tell the two apart: a split can be in the log before it and apply after it.
-- *What an install makes on a rebuilt engine* has a mark, as before (D-109), also where the replica was there, was
-  collected and comes again. A placeholder there votes for nobody.
+- *What an install makes on a rebuilt engine* has a mark, as before (D-109). A placeholder there votes for nobody.
 - *A merge changes neither the mark nor the word of its left range.* By reading: it is an entry of that range's log, and
   what it takes over is what the right range had committed.
 - *The node is not emptied.* It says that it was rebuilt while one of its replicas has not been told. Until then no
-  replica and no leader goes there, and nothing leaves it. Whoever empties such a node takes away what the balance has
-  just brought, since each replica that comes needs a word first, and never rests. So a node with a replica that is
-  never told keeps its surplus too.
+  replica and no leader goes there, and nothing leaves it. Whoever empties it takes away what the balance has just
+  brought, since each replica that comes needs a word first, and never rests. So a node with a replica that is never
+  told keeps its surplus too.
 - *The switch.* `identity::run` sets `rebuilt_stores_vote` beside `names_stores`, and no other host with many ranges
   does.
 
@@ -54928,16 +54927,15 @@ lost store's (run 53002679679). A start and an install say the word again now (`
 its fence. And the runs took a new right half for a voter before its store had said that it has a mark, so they took two
 stores of one range at once (run 53013276579).
 
-**Shown.** The first three are runs of three nodes with the settings of the program's file, under its clients, over
-1,000 seeds each.
+**Shown.** The first three are 1,000 runs each of three nodes with the program's settings, under its clients.
 - *One node loses its store,* and then the one that led goes for good. All ranges go on on each seed. The rebuilt store
   elected the other one on 709 and led on 733. Where it never votes, the user range stands still on each (run
   53020089622).
 - *Two nodes lose theirs, one after the other, while the user range is split.* Then the third goes for good, and both
   halves go on on each seed. A rebuilt node made its right half before the word on 320 seeds, from an older entry on 138
   and behind the word on 356 (same run).
-- *The same with two merges* and a split between them. On 174 seeds node 3 took in a range before both stores had their
-  word there (same run).
+- *The same with two merges* and a split between them. On 174 seeds node 3 took a range in before both stores had their
+  word (same run).
 - *The program with real processes:* a node whose store was damaged votes again as another one is killed. Without the
   switch the test fails (run 52998643482).
 - *Plants,* each red at its words beside a green control: the server's side (runs 52994167927 and 53006899887), the
