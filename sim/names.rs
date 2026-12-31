@@ -684,6 +684,10 @@ const SECOND: u64 = 0x37d1_5b0e_88a4_c26f;
 /// How long each step of a slow disk takes. While a node writes its `NODE` there, it asks for votes.
 const SLOW: Duration = Duration::from_millis(100);
 
+/// How long after one start of the old store its supervisor makes the next.
+// D-318
+const AGAIN: Duration = Duration::from_millis(500);
+
 /// What the nodes do in whose cluster one of the three has a second store.
 #[derive(Clone, Debug)]
 pub struct Replaced {
@@ -706,8 +710,40 @@ pub struct Replaced {
     pub heard: BTreeSet<(u64, u64)>,
     /// What the key has at the end.
     pub last: Option<Reply>,
+    /// How long after all links were whole the old store ended.
+    // D-318
+    pub ended: Option<Duration>,
+    /// How many packets came a second time that the old store had sent before it ended, once its machine had
+    /// crashed.
+    // D-318
+    pub late_of_old: usize,
+    /// How many packets an old store that runs on sent once the second store was back.
+    // D-318
+    pub beside: usize,
+    /// How long each of the three starts ran that a supervisor made of the old store after that.
+    // D-318
+    pub starts: Vec<Option<Duration>>,
+    /// The counts that the old store wrote in these three.
+    // D-318
+    pub keeps: Vec<Vec<u64>>,
+    /// The terms and votes of nodes 1 and 2 from the first of the three on, and the lists on any other disk.
+    // D-318
+    pub moved: Vec<TraceEvent>,
     /// What goes against the list that a node has on its disk, in words.
     pub against: Vec<String>,
+}
+
+/// When the process at `at` ended for another disk that has its place, from `mark` on.
+// D-318
+fn replaced_at(sim: &Sim, mark: usize, at: NodeId) -> Option<Instant> {
+    let words = "another disk has taken the place of this one (count 2)";
+    let ends = |record: &&TraceRecord| {
+        record.node == Some(at)
+            && matches!(&record.event, TraceEvent::RaftServerFailed { server: 3, reason }
+                if reason.contains(words))
+    };
+    let records = sim.trace_from(mark);
+    records.iter().find(ends).map(|record| record.at)
 }
 
 /// Leaves the disk of `at` as that of a node which was given a second store: the list names it, and its
@@ -736,9 +772,12 @@ fn second_store(sim: &Sim, at: NodeId, config: &ServerConfig, rules: Variant) {
 /// 2. Node 2 and the old store go by the old list. They elect, and a client writes.
 /// 3. For a second node 1 hears the two, and they do not hear it. The network keeps a second delivery of the
 ///    last that they say.
-/// 4. All links are whole. Node 2 crashes about when it writes the new list, and comes back.
+/// 4. All links are whole. Node 2 crashes about when it writes the new list, and comes back. The old store ends
+///    by the answer of node 1 (D-318). From then on a program of before D-318 runs on its disk, so an old store
+///    stands beside the others to the end of step 5, and nobody may hear it.
 /// 5. A client reads and writes at node 1 or 2. The kept packets come. The second store comes back, and a
 ///    client reads.
+/// 6. A supervisor starts the right program on the old store three times.
 ///
 /// # Panics
 ///
@@ -833,13 +872,27 @@ pub fn replaced(seed: u64, rules: Variant) -> Replaced {
 
     let mark = sim.trace_len();
     sim.heal();
+    let (whole, healed) = (sim.now(), mark);
+    let mut ended = None;
+    let mut runs_on = |sim: &mut Sim| {
+        if ended.is_none() {
+            ended = replaced_at(sim, healed, old);
+            if ended.is_some() {
+                sim.crash(old);
+                sim.restart(old);
+                starts(sim, old, file(3, place), Variant::OldStoreStays);
+            }
+        }
+    };
     since(sim, mark, STEP, asks(2, 1));
     // The seed says how long after that. Some of the crashes come before the list is written, and some after.
     sim.run_for(STEP * u32::try_from(seed % 64).unwrap_or_default());
     sim.crash(two);
+    runs_on(sim);
     let (back, mark) = (sim.now(), sim.trace_len());
     comes(sim, two, file(2, |id| id));
     let joined = since(sim, mark, Duration::from_millis(1), has(2));
+    runs_on(sim);
     let first = |record: &TraceRecord| match &record.event {
         TraceEvent::NodeWritten {
             node: 2, counts, ..
@@ -858,6 +911,7 @@ pub fn replaced(seed: u64, rules: Variant) -> Replaced {
         )
     };
     let led = since(sim, mark, Duration::from_millis(1), leads);
+    runs_on(sim);
     let says = |cluster: &mut Cluster, command| {
         let leads = raft::leader_of_range(&cluster.sim, FIRST_RANGE);
         let (_, answer) = cluster.send_at(FIRST_RANGE, command, server_addr(leads));
@@ -868,9 +922,24 @@ pub fn replaced(seed: u64, rules: Variant) -> Replaced {
     let wrote = says(&mut cluster, put(b"after"));
 
     let sim = &mut cluster.sim;
+    runs_on(sim);
     let late = [(two, one), (old, one), (old, two)];
+    let (crashed, released) = (replaced_at(sim, healed, old).is_some(), sim.trace_len());
     let late = late.map(|(from, to)| sim.release_frames(from, to));
     sim.run_for(FOUNDED);
+    let old_place = server_addr(place(3));
+    let sends = |record: &TraceRecord| match &record.event {
+        TraceEvent::MessageSent { id, from, .. } if *from == old_place => Some(*id),
+        _ => None,
+    };
+    let fresh = sim.trace_from(healed);
+    let fresh: BTreeSet<_> = fresh.iter().filter_map(sends).collect();
+    let kept = |record: &&TraceRecord| {
+        matches!(&record.event, TraceEvent::MessageDelivered { id, from, dup: true, .. }
+            if *from == old_place && !fresh.contains(id))
+    };
+    let late_of_old = sim.trace_from(released).iter().filter(kept).count();
+    runs_on(sim);
     let mark = sim.trace_len();
     comes(sim, new, file(3, |id| id));
     sim.run_for(FOUNDED);
@@ -885,6 +954,31 @@ pub fn replaced(seed: u64, rules: Variant) -> Replaced {
     };
     let heard = sim.trace_from(mark).iter().filter_map(second).collect();
     let last = says(&mut cluster, Command::Get { key: key() });
+
+    let sim = &mut cluster.sim;
+    let sent = |record: &&TraceRecord| matches!(&record.event, TraceEvent::MessageSent { from, .. } if *from == server_addr(place(3)));
+    let beside = sim.trace_from(mark).iter().filter(sent).count();
+    let supervised = sim.trace_len();
+    let runs = (0..3).map(|_| {
+        let (began, mark) = (sim.now(), sim.trace_len());
+        comes(sim, old, file(3, place));
+        sim.run_for(AGAIN);
+        replaced_at(sim, mark, old).map(|at| at.duration_since(began))
+    });
+    let runs = runs.collect();
+    sim.run_for(FOUNDED);
+    let (mut keeps, mut moved) = (Vec::new(), Vec::new());
+    for record in sim.trace_from(supervised) {
+        match &record.event {
+            TraceEvent::NodeWritten { counts, .. } if record.node == Some(old) => {
+                keeps.push(counts.clone());
+            }
+            TraceEvent::NodeWritten { .. }
+            | TraceEvent::RaftTerm { server: 1 | 2, .. }
+            | TraceEvent::RaftVote { server: 1 | 2, .. } => moved.push(record.event),
+            _ => {}
+        }
+    }
     Replaced {
         took,
         found: found.unwrap_or_default(),
@@ -893,8 +987,14 @@ pub fn replaced(seed: u64, rules: Variant) -> Replaced {
         read,
         wrote,
         late: late.into_iter().sum(),
+        late_of_old: if crashed { late_of_old } else { 0 },
         heard,
         last,
+        ended: ended.map(|at| at.duration_since(whole)),
+        beside,
+        starts: runs,
+        keeps,
+        moved,
         against: against_the_list(&cluster.sim.trace()),
     }
 }

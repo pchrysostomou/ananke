@@ -42,8 +42,14 @@ pub enum Exit {
     AnotherCluster = 14,
     /// What the data directory holds is not this node's store, or no whole one.
     NotItsStore = 15,
+    /// Another disk has taken the place of this one.
+    // D-318
+    Replaced = 16,
     /// A later version has written the data directory.
     Later = 17,
+    /// An order has begun on this disk that this version cannot finish.
+    // D-318
+    Unfinished = 18,
     /// The address cannot be used.
     Address = 20,
     /// The disk gave an error.
@@ -180,7 +186,7 @@ async fn node(env: RealEnv, path: &Path, file: NodeFile) -> Ended {
         return ended;
     }
     match identity::run(env, config, node, Variant::Correct, Some(sock)).await {
-        // D-311: `NODE` could not be written while the server ran, which ends the node as at its start.
+        // D-311, D-318: `NODE` could not be written while the server ran, or another disk has this one's place.
         Err(error) => match error.get_ref().and_then(|why| why.downcast_ref()) {
             Some(why) => ended(why, &file, None),
             None => (exit_of(&error), error.to_string()),
@@ -381,6 +387,21 @@ fn ended(why: &End, file: &NodeFile, node: Option<&identity::NodeFile>) -> Ended
             format!(
                 "{at}/{FILE} says that somebody has begun to restore this node, and this version cannot \
                  restore a store. {kept}. Start the version that has begun it"
+            ),
+        ),
+        End::CannotFinish(order, of) => (
+            Exit::Unfinished,
+            format!(
+                "{at}/{FILE} says that a `{}` of node {of} has begun here, and this version cannot finish one. \
+                 {kept}. Which version can is not known to this one: start the one that has begun it",
+                order.as_str(),
+            ),
+        ),
+        End::Replaced(count) => (
+            Exit::Replaced,
+            format!(
+                "another disk has taken the place of this one as node {id} (count {count}). This disk holds \
+                 nothing the cluster needs. Do not start it again. Its data directory is {at}"
             ),
         ),
         End::AnotherNode(other) => (
@@ -591,7 +612,9 @@ mod tests {
             Exit::DiskFull,
             Exit::AnotherCluster,
             Exit::NotItsStore,
+            Exit::Replaced,
             Exit::Later,
+            Exit::Unfinished,
             Exit::Address,
             Exit::Disk,
             Exit::DiskHangs,
@@ -689,7 +712,9 @@ mod tests {
             (End::CannotRestore, 15),
             (End::AnotherNode(2), 15),
             (End::EngineGone, 15),
+            (End::Replaced(2), 16),
             (End::Later(2), 17),
+            (End::CannotFinish(identity::Order::Replace, 3), 18),
             (End::Disk(error()), 21),
         ] {
             let (exit, says) = ended(&why, &file, None);
@@ -697,5 +722,14 @@ mod tests {
             assert!(says.contains("/disk/ananke"), "{why:?}: {says}");
             tells_nobody_to_delete(&says);
         }
+        // D-318
+        let (_, says) = ended(&End::Replaced(2), &file, None);
+        let words = "another disk has taken the place of this one as node 3 (count 2). This disk holds nothing \
+                     the cluster needs. Do not start it again";
+        assert!(says.starts_with(words), "{says}");
+        // The disk of node 2 with the file of node 3.
+        let (_, says) = ended(&End::CannotFinish(identity::Order::Replace, 2), &file, None);
+        assert!(says.contains("a `replace` of node 2 has begun"), "{says}");
+        assert!(says.contains("not known to this one"), "{says}");
     }
 }

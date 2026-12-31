@@ -278,14 +278,27 @@ fn a_node_with_a_rebuilt_store_hears_its_leader_in_packets_that_name_the_store()
 /// One of the three has a second store, and the first one runs on. Who has the list with the second one does
 /// not work with who has the old list. The two that stay find each other without the third, also over a crash
 /// at the write of the list, and what was written by the old list is there.
-// D-314
+///
+/// The first store ends by the answer of who has the new list, and so does each start of it that a supervisor
+/// makes. That moves nothing at the others.
+// D-314, D-318
 #[test]
 fn the_two_that_stay_go_on_by_the_new_list_and_never_hear_the_old_store() {
     /// The question of a start, its answer and one write. A write that waits for the beat takes a second.
     const JOINED: Duration = Duration::from_millis(500);
     /// A few of the longest election timeouts.
     const LED: Duration = Duration::from_secs(5);
-    let (starts, longest) = (Mutex::new(BTreeMap::new()), Mutex::new([Duration::ZERO; 2]));
+    /// The old store asks once a second. The rest is the way of a question and its answer.
+    // D-318
+    const ENDED: Duration = Duration::from_millis(1500);
+    /// A start asks at once. This is the time to the next start.
+    // D-318
+    const AGAIN: Duration = Duration::from_millis(500);
+    /// Half of the fewest that came on 1,000 seeds.
+    // D-318
+    const LATE: usize = 50;
+    let (starts, longest) = (Mutex::new(BTreeMap::new()), Mutex::new([Duration::ZERO; 4]));
+    let least = Mutex::new(usize::MAX);
     let (failed, all, first) = failing(seeds(), |seed| {
         let ran = names::replaced(seed, Variant::Correct);
         let fails = |what: String| Err(format!("seed {seed}: {what}"));
@@ -294,6 +307,12 @@ fn the_two_that_stay_go_on_by_the_new_list_and_never_hear_the_old_store() {
         }
         if let Some(took) = ran.took.first() {
             return fails(format!("node 1 goes by the old list's word: {took:?}"));
+        }
+        // D-318
+        if let Some(moved) = ran.moved.first() {
+            return fails(format!(
+                "a start of the old store moves another node: {moved:?}"
+            ));
         }
         let (Some(joined), Some(led)) = (ran.joined, ran.led) else {
             return fails(format!("no new list or no leader: {ran:?}"));
@@ -315,13 +334,53 @@ fn the_two_that_stay_go_on_by_the_new_list_and_never_hear_the_old_store() {
             let (heard, late) = (&ran.heard, ran.late);
             return fails(format!("the second store: {heard:?}, and {late} came late"));
         }
+        // D-318
+        let Some(ended) = ran.ended.filter(|ended| *ended <= ENDED) else {
+            return fails(format!(
+                "the old store runs on: it ended after {:?}",
+                ran.ended
+            ));
+        };
+        if ran.keeps != [[1, 1, 1]; 3] {
+            return fails(format!(
+                "three starts of the old store write {:?}",
+                ran.keeps
+            ));
+        }
+        let again = ran.starts.iter().flatten().max().copied();
+        let all = ran.starts.len() == 3 && ran.starts.iter().all(Option::is_some);
+        let Some(again) = again.filter(|again| all && *again <= AGAIN) else {
+            return fails(format!(
+                "a start of the old store runs on: {:?}",
+                ran.starts
+            ));
+        };
+        if ran.beside == 0 {
+            return fails("no old store is left that anybody could hear".to_owned());
+        }
+        if ran.late_of_old < LATE {
+            let late = ran.late_of_old;
+            return fails(format!(
+                "{late} packets from before the old store's end come later"
+            ));
+        }
+        let mut least = least.lock().unwrap();
+        *least = ran.late_of_old.min(*least);
         *starts.lock().unwrap().entry(ran.found).or_insert(0_u64) += 1;
         let mut longest = longest.lock().unwrap();
-        *longest = [longest[0].max(joined), longest[1].max(led)];
+        let took = [joined, led, ended, again];
+        for (longest, took) in longest.iter_mut().zip(took) {
+            *longest = took.max(*longest);
+        }
         Ok(())
     });
     let (starts, longest) = (starts.into_inner().unwrap(), longest.into_inner().unwrap());
-    println!("node 2 started again with {starts:?}, and list and leader took {longest:?} at most");
+    println!("node 2 started again with {starts:?}");
+    let least = least.into_inner().unwrap();
+    println!("at least {least} packets of the old store came after its end");
+    println!(
+        "list, leader, the old store's end and that of a later start took {longest:?} at most"
+    );
     assert_eq!(failed, 0, "{failed} of {all} seeds: {first}");
     let both = [vec![1, 1, 1], vec![1, 1, 2]];
     let both = both.iter().all(|counts| starts.contains_key(counts));
@@ -331,12 +390,19 @@ fn the_two_that_stay_go_on_by_the_new_list_and_never_hear_the_old_store() {
         (Variant::CountsNotCompared, "hears another store"),
         (Variant::ListUsedBeforeWritten, "says"),
         (Variant::LowerCountWins, "writes"),
+        // D-318
+        (Variant::OldStoreStays, "runs on"),
     ];
     for (rules, words) in broken {
         let (caught, all, first) = failing(seeds().min(BROKEN), |seed| {
             let ran = names::replaced(seed, rules);
             if rules == Variant::CountsNotCompared && ran.took.is_empty() {
                 return Ok(());
+            }
+            if rules == Variant::OldStoreStays {
+                let stays = ran.ended.is_none() && ran.starts == [None; 3];
+                let caught = Err(format!("seed {seed}: the old store {words}"));
+                return if stays { caught } else { Ok(()) };
             }
             match ran.against.iter().find(|against| against.contains(words)) {
                 Some(against) => Err(format!("seed {seed}: {against}")),

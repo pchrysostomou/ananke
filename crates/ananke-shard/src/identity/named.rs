@@ -36,9 +36,13 @@
 //!    An answer by the asker's own list ends the asking, and who asks from a new address gets it once that
 //!    address is on the disk.
 //!
+//! *Replaced.* Where one of the two others answers a question, by its store on file, that this node's own number
+//! has another store under a higher count, another disk has this node's place, and it ends
+//! ([`End::Replaced`](super::End::Replaced)).
+//!
 //! `Take`, `Refused` and `Gone` are dropped yet. The node names what it drops in its log, once a minute for
 //! each address and reason ([`TraceEvent::NodeDrops`]).
-// D-308, D-311, D-314
+// D-308, D-311, D-314, D-318
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -209,6 +213,9 @@ pub struct Book {
     /// Second stores of a node's number, for the log, and those that it has said.
     two_stores: Vec<TwoStores>,
     said_two: BTreeSet<(u64, u64)>,
+    /// How many stores this node's number has had by now, where another disk has its place.
+    // D-318
+    replaced: Option<u64>,
     /// Whether the node has ended ([`Named::ends`]).
     // D-311
     ended: bool,
@@ -316,6 +323,7 @@ impl Book {
             lists: BTreeMap::new(),
             two_stores: Vec::new(),
             said_two: BTreeSet::new(),
+            replaced: None,
             ended: false,
         }
     }
@@ -417,10 +425,11 @@ impl Book {
         listed.or(beyond) == Some(head.store)
     }
 
-    /// Joins the list of a member, node by node by the higher count. One that says that another store has
-    /// this node's own number is not taken. Two stores under one count are never made, so nothing changes there.
+    /// Joins the list of the member that sent `head`, node by node by the higher count. One that says that another
+    /// store has this node's own number is not taken: where the store on file for its sender says so, this node
+    /// has been replaced (D-318). Two stores under one count are never made, so nothing changes there.
     // D-314
-    fn joins(&mut self, at: SocketAddr, here: &Here) {
+    fn joins(&mut self, at: SocketAddr, head: &Head, here: &Here) {
         let (own, lower) = (self.is.node.node, self.is.rules == Variant::LowerCountWins);
         let mut newer = Vec::new();
         for other in &here.list {
@@ -448,6 +457,12 @@ impl Book {
                 });
             }
             if replaced {
+                // D-318: a stranger's word is not enough, and no equal count is.
+                let on_file = self.listed(head.node).map(|(_, store)| store) == Some(head.store);
+                let ends = on_file && told.1 != keeps.1;
+                if ends && self.is.rules != Variant::OldStoreStays {
+                    (self.replaced, self.woken) = (Some(told.0), true);
+                }
                 return;
             }
             if other.node != own && (told.0 > keeps.0 || lower && told.0 < keeps.0) {
@@ -824,7 +839,7 @@ impl Book {
         let counts = answers || self.is.rules == Variant::ListFromAnyHere;
         let of_a_member = |here: &Here| here.is == Is::Stands(Standing::Member);
         if let Some(here) = here.filter(|here| member && counts && of_a_member(here)) {
-            self.joins(at, &here);
+            self.joins(at, head, &here);
         }
         self.hears(at, head, now);
         if member && (carried || head.kind == Kind::Here && !answers) {
@@ -989,6 +1004,16 @@ impl<E: Environment> Named<E> {
         Some((book.is.node.clone(), book.unwritten()?))
     }
 
+    /// This node's number, and how many stores it has had, once another disk has this one's place.
+    // D-318
+    pub(super) fn replaced(&self) -> Option<(u64, u64)> {
+        let Speaks::Node(book) = &self.speaks else {
+            return None;
+        };
+        let book = lock(book);
+        Some((book.is.node.node, book.replaced?))
+    }
+
     /// Goes by `node` from here on, which is on the disk.
     // D-311
     pub(super) fn wrote(&self, node: NodeFile) {
@@ -997,7 +1022,7 @@ impl<E: Environment> Named<E> {
         }
     }
 
-    /// Ends once another node has told of a list that `NODE` does not have.
+    /// Ends once another node has told of a list that `NODE` does not have, or that this one is replaced.
     // D-314
     pub(super) async fn new_list(&self) {
         self.wakes.pop().await;

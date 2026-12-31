@@ -1056,6 +1056,111 @@ fn a_list_with_another_store_for_this_node_is_not_taken() {
     assert_eq!(told.collect::<Vec<_>>(), [(1, (2, 201))]);
 }
 
+/// Another disk has this node's place where one of the two others answers a question, by its store on file, with a
+/// list that has another store for this node under a higher count. Nothing else ends it.
+// D-318
+#[test]
+fn a_node_ends_by_a_higher_count_in_an_answer_of_a_store_on_file_alone() {
+    let member = Is::Stands(Standing::Member);
+    // This node has had `keeps` stores. Node 2 says that it is `state`, and that node `of` has another store.
+    let hears_of = |rules, keeps, (of, told): (u64, (u64, u64)), sender, asked: bool, state| {
+        let mut one = is(Standing::Member, rules);
+        one.node.count = keeps;
+        one.node.peers.get_mut(&1).expect("on the list").count = keeps;
+        let mut book = Book::new(one, 5);
+        let mut two = is(Standing::Member, Variant::Correct);
+        let peer = two.node.peers.get_mut(&of).expect("on the list");
+        (peer.count, peer.store) = told;
+        let question = book.asks_at(place(2), Instant::ZERO).expect("asked");
+        let question = if asked { question } else { question + 1 };
+        let list = answers(&Book::new(two, 5), question);
+        let mut list = Here::decode(&list).expect("an answer");
+        list.is = state;
+        let list = list.encode();
+        let head = Head {
+            store: sender,
+            ..from(2, Kind::Here, 101)
+        };
+        book.judge(place(2), &head, &list, Instant::ZERO);
+        (book.replaced, book.woken)
+    };
+    let hears = |rules, told, sender, asked: bool| {
+        let (ended, woken) = hears_of(rules, 1, (1, told), sender, asked, member);
+        assert_eq!(ended.is_some(), woken, "it wakes who ends it");
+        ended
+    };
+    for (rules, told, sender, asked, ends, what) in [
+        (
+            Variant::Correct,
+            (2, 201),
+            102,
+            true,
+            Some(2),
+            "a second store",
+        ),
+        (
+            Variant::Correct,
+            (1, 201),
+            102,
+            true,
+            None,
+            "an equal count",
+        ),
+        (
+            Variant::Correct,
+            (2, 101),
+            102,
+            true,
+            None,
+            "the same store",
+        ),
+        (
+            Variant::Correct,
+            (2, 201),
+            777,
+            true,
+            None,
+            "a stranger's word",
+        ),
+        (Variant::Correct, (2, 201), 102, false, None, "nobody asked"),
+        (
+            Variant::OldStoreStays,
+            (2, 201),
+            102,
+            true,
+            None,
+            "before D-318",
+        ),
+        (
+            Variant::ListFromAnyHere,
+            (2, 201),
+            102,
+            false,
+            Some(2),
+            "any answer",
+        ),
+    ] {
+        let ended = hears(rules, told, sender, asked);
+        assert_eq!(ended, ends, "{rules:?}, {what}: whether the node ends");
+    }
+    // A node that founds or joins has no list of its own to go by yet.
+    let orders = [Order::Init, Order::Replace, Order::Restore, Order::Add];
+    let orders = orders.map(|order| Is::Stands(Standing::Joining(order)));
+    for state in std::iter::once(Is::Blank).chain(orders) {
+        let ended = hears_of(Variant::Correct, 1, (1, (2, 201)), 102, true, state);
+        assert_eq!(ended.0, None, "{state:?}: who is no member ends nobody");
+    }
+    let ended = hears_of(Variant::Correct, 3, (1, (2, 201)), 102, true, member);
+    assert_eq!(ended.0, None, "a lower count ends nobody");
+    // It has a list to write by that, and goes on.
+    let ended = hears_of(Variant::Correct, 1, (3, (2, 201)), 102, true, member);
+    assert_eq!(
+        ended,
+        (None, true),
+        "a second store of another node ends nobody"
+    );
+}
+
 /// The new store of node 3 gets neither the place nor the start of the old one. So its first start is not one
 /// of an older copy, and its place moves with it.
 // D-314
