@@ -55128,8 +55128,7 @@ replaces a store yet.
 
 **What was missing.** A node whose disk is lost for good has no way back into its cluster.
 
-**The steps** (`identity/replacing.rs`), without a disk or a socket. Node 3 has lost its disk, Z is its new store, Y the
-old one.
+**The steps** (`identity/replacing.rs`), without a disk or a socket. Node 3 has lost its store Y, and Z is its new one.
 - *S1.* It asks nodes 1 and 2 until both are members of one cluster with its `[cluster]`, each speaks for the store that
   stands on their joined list, both are settled, and for ten seconds neither has heard Y. *S2.* It draws Z, takes a
   count that no other store has had, and writes the joined list with it.
@@ -55141,10 +55140,12 @@ old one.
 - A person's word that the lost disk is gone stands in for "settled". Two new packets carry all this, `Take` and
   `Refused`. A node of a version before drops both.
 
-**The ten seconds hold for each `Take`,** and begin anew with a start. Who has Z tells Y that it was replaced, and Y
-ends (D-318). Where Y does not reach that node, the other one says that it hears Y, and the order waits for that reason.
-And a member that was cut off may not know of a range that the two others have split off. That split needs Y, so it lies
-before the ten seconds, and the question to that member behind them.
+**The ten seconds hold for each `Take`,** and begin anew with a start. They are ten on end in which both have answered,
+and an answer counts for three. So whoever was away, has just started or falls silent begins them anew. It has not
+listened yet when it says that it has never heard Y. Who has Z tells Y that it was replaced, and Y ends (D-318). Where Y
+does not reach that node, the other one says that it hears Y, and the order waits. And a member that was cut off may not
+know of a range that the two others have split off. That split needs Y, so it lies before the ten seconds, and the
+question to that member behind them.
 
 **Whose list counts. This changes the rule of D-314.** A node took the list of any member that answered its question,
 also of a store whose place another one has. With two orders under way, and no disk lost, that brought back what it had
@@ -55174,14 +55175,14 @@ are always over, and nobody says that it has heard Y), a member's older list, an
 file with another `[cluster]`, counts above 3 but in one scene, and two orders with two lost disks, which have more than
 400,000 worlds.
 
-**How it was tested.** Run 53047867685: all 114 tests of `identity::` green, with twelve broken rules in them, and
-beside them seven plants, each red at the words written down before. Since the model hashes each world once and asks
-each question once, none of its scenes takes a minute there. Run 53048892032, on the same code: all 1,221 tests of
-ananke-shard, and `names`, `own`, `again` and `founding` with 1,000 seeds. Run 53051551983: the digests of the 185
-families are the same as those kept on 30 December, before this piece.
+**How it was tested.** Run 53056083820: all 116 tests of `identity::` green, with twelve broken rules in them. Ten
+plants, each red at the words written down before its run, there and in 53047867685. Run 53048892032, before the last
+change of these steps: all 1,221 tests of ananke-shard, `names`, `own`, `again` and `founding` with 1,000 seeds, and the
+model by itself in 34 s. Run 53051551983, also before it: the digests of the 185 families are the same as those kept on
+30 December. No program calls the steps, so both stand.
 
-**What it leaves.** Nothing that runs calls these steps: a start still ends on `joining replace` (D-318). How a node
-knows that it is settled, the driver of the steps in the server, and the command each come with a change of their own.
+**What it leaves.** A start still ends on `joining replace` (D-318). How a node knows that it is settled, the driver of
+the steps in the server, and the command each come with a change of their own.
 
 ---
 
