@@ -28,6 +28,9 @@
 
 use std::fmt;
 
+#[path = "votes_after_a_loss/cores.rs"]
+mod cores;
+
 /// The most servers, terms and places in a log that a state has room for. Terms count from 1.
 const SERVERS: usize = 5;
 const TERMS: usize = 5;
