@@ -826,6 +826,10 @@ impl Model {
     /// Orders the servers by what they hold, so that states that differ only in names are one state.
     /// Where two servers look alike here and are not, one state can count twice. That costs time and
     /// hides nothing. The servers that a change takes out and in keep their places.
+    #[expect(
+        clippy::needless_range_loop,
+        reason = "a server is its number in every array"
+    )]
     fn order(&self, s: &State) -> [usize; SERVERS] {
         let all = |of: &[u8]| of.iter().fold(0u64, |m, &v| m << 4 | u64::from(v));
         let mut one = [0u64; SERVERS];
@@ -884,6 +888,10 @@ impl Model {
         to
     }
 
+    #[expect(
+        clippy::needless_range_loop,
+        reason = "a server is its number in every array"
+    )]
     fn rename(&self, s: &State, to: &[usize; SERVERS]) -> State {
         let mask = |m: u8| {
             (0..self.servers)
@@ -1383,9 +1391,10 @@ fn an_answer_for_a_lost_store_makes_a_leader_that_lacks_an_entry() {
 /// What [`Model::lean`] leaves out hides no fault: with it and without it each rule comes to the same.
 #[test]
 fn the_reductions_hide_no_fault() {
-    let mut sizes = vec![(3, 2, 2, 1, 0), (3, 2, 2, 2, 0), (4, 2, 2, 1, 1)];
+    let mut sizes = vec![(3, 2, 2, 1, 0), (3, 2, 2, 2, 0)];
     if at_night() {
         sizes.extend([
+            (4, 2, 2, 1, 1),
             (3, 2, 3, 2, 0),
             (3, 3, 2, 2, 0),
             (3, 2, 3, 1, 2),
