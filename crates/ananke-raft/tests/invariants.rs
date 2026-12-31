@@ -2958,6 +2958,8 @@ fn a_leader_takes_the_answers_of_a_voter_whose_silence_ended_a_change() {
     assert_eq!(run(2, &[1, 2, 3], 2), Ok(()));
     assert_eq!(run(5, &[1, 5, 3], 5), Ok(()));
     assert_eq!(run(5, &[1, 2, 3], 2), Ok(()));
+    // The leader is none of these voters, so the trace does not say who is in force at it.
+    assert_eq!(run(5, &[7, 8, 9], 2), Ok(()));
     for (silent, configured, answers, words) in [
         (5, [1, 2, 3], 5, "took an answer of 5"),
         (2, [1, 3, 5], 2, "took an answer of 2"),

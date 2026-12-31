@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ananke_env::TraceEvent;
 use ananke_raft::core::{Input, Variant, Variants};
 use ananke_raft::message::Message;
+use ananke_raft::types::ServerId;
 
 use super::super::{Group, WINDOW, ids};
 use super::{HEARTBEAT, TICK, election};
@@ -452,21 +453,33 @@ fn a_server_that_is_gone_is_replaced_beside_one_without_a_store() {
 
 /// Server 2 takes the entry that a change to 1 and 2 waits for, and its answer is late (D-317). It loses its store and answers
 /// without one, and then the late answer comes. The leader has heard of the loss by then, so that answer counts for nothing:
-/// with the joint entry in force nobody could commit the fence of server 2's next store.
+/// with the joint entry in force nobody could commit the fence of server 2's next store. The lost store can have installed a
+/// snapshot too, and that answer comes first and says its number.
 #[test]
 fn a_late_answer_of_a_lost_store_brings_no_joint_entry_in() {
     let all = [1, 2, 3];
-    for late in [false, true] {
+    for (late, installs) in [(false, false), (true, false), (true, true)] {
         let mut group = Group::again(&all, &[], Variants::default());
+        let (to, incarnation) = (ServerId(2), group.stores[&2].incarnation);
+        let index = group.core(1).commit();
         let answer = group.takes_and_answers_late(2, &[1, 2]);
         group.without_a_store(2);
         group.beat(1, &all);
+        if installs {
+            let installed = Input::SnapshotInstalled {
+                to,
+                index,
+                incarnation,
+            };
+            group.step(1, installed);
+        }
         group.arrives(&answer, |_, _, _| late);
         let early = group.has_a_joint_entry(1);
         group.gets_a_store(2);
         assert!(
             group.goes_on(1, &all) || group.comes_back(&all),
-            "an answer from before a loss that the leader had heard of stopped the group, the answer came: {late}\n{}",
+            "an answer from before a loss that the leader had heard of stopped the group, the answer came: {late}, \
+             behind an install: {installs}\n{}",
             group.show()
         );
         assert!(!early, "{}", group.show());
@@ -477,11 +490,12 @@ fn a_late_answer_of_a_lost_store_brings_no_joint_entry_in() {
 
 /// The same, and server 2 has its next store when the late answer comes. The fence of that store is committed, and its word is
 /// under way (D-317). Leader 1 restarts before the word arrives, and server 2 votes for nobody without it. With a joint entry
-/// to 1 and 2 in its log leader 1 could not be elected again.
+/// to 1 and 2 in its log leader 1 could not be elected again. If it goes on instead, the change goes in once server 2 has the
+/// word and has taken the entry that leader 1 appended after the late answer, though nobody writes.
 #[test]
 fn a_late_answer_of_a_lost_store_does_not_vote_for_the_next_one() {
     let all = [1, 2, 3];
-    for late in [false, true] {
+    for (late, restarts) in [(false, true), (true, true), (true, false)] {
         let mut group = Group::again(&all, &[], Variants::default());
         let answer = group.takes_and_answers_late(2, &[1, 2]);
         group.lose(2);
@@ -491,6 +505,15 @@ fn a_late_answer_of_a_lost_store_does_not_vote_for_the_next_one() {
         assert!(group.has_committed_all(1), "{}", group.show());
         group.arrives(&answer, |_, _, _| late);
         let early = group.has_a_joint_entry(1);
+        if !restarts {
+            group.pass(&all, 2 * WINDOW);
+            assert!(
+                group.has_changed_to(1, &[1, 2]),
+                "a change waits for an entry that nobody appends\n{}",
+                group.show()
+            );
+            continue;
+        }
         group.wire.clear();
         group.restart(1);
         assert!(
