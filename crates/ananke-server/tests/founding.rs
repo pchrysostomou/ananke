@@ -437,7 +437,16 @@ fn stays(three: &Three, lost: usize, code: i32, cluster: u64, says: &str) {
         let of = |node: &Node| read(&node.dir.join("data/NODE"));
         three.nodes.iter().map(of).collect()
     };
-    let before = stand();
+    // D-311: a member writes down where it heard each other node, within a second or so, and that is no work of
+    // `init`. So the first picture has the start of each member at the other one, and it has stood for longer
+    // than lies between two such writes.
+    let mut before = stand();
+    wait("the members have written down whom they heard", || {
+        RealEnv::run(|env| async move { env.clock().sleep(Duration::from_millis(1500)).await });
+        let last = std::mem::replace(&mut before, stand());
+        let unheard = |node: &String| node.matches(" run 0 ").count();
+        last == before && before.iter().all(|node| unheard(node) <= 1)
+    });
     let number = cluster.to_string();
     for more in [&[][..], &["--give-up", &number]] {
         three.nodes[0].init(more, code, &[&says.replace("{}", &number)]);
