@@ -28,12 +28,13 @@ use ananke_raft::store::mark_store_lost;
 use ananke_shard::client::CollectionRead;
 use ananke_shard::generation_dir;
 use ananke_shard::identity::Variant;
+use ananke_shard::identity::head::{Head, Kind, Read};
 use ananke_shard::server::ServerConfig;
 use ananke_shard::variant::NodeVariants;
 use ananke_storage::{Engine, EngineConfig};
 use bytes::Bytes;
 
-use crate::identity::{found_by, process};
+use crate::identity::{found_by, found_with, member, process};
 use crate::raft::{self, server_addr};
 use crate::ranges::fixture::{self, Cluster};
 use crate::ranges::{FIRST_RANGE, ROOT_RANGE};
@@ -540,9 +541,20 @@ pub fn stuck(seed: u64) -> (Vec<String>, usize) {
 
 /// Runs until something is traced from here on that `is` it, [`WAITS`] at most, and says when.
 fn until(sim: &mut Sim, is: impl Fn(&TraceRecord) -> bool) -> Option<Instant> {
-    let (mut seen, end) = (sim.trace_len(), sim.now() + WAITS);
+    let mark = sim.trace_len();
+    since(sim, mark, Duration::from_millis(10), is)
+}
+
+/// [`until`], for what was traced from `mark` on, with a look at it each `step`.
+fn since(
+    sim: &mut Sim,
+    mark: usize,
+    step: Duration,
+    is: impl Fn(&TraceRecord) -> bool,
+) -> Option<Instant> {
+    let (mut seen, end) = (mark, sim.now() + WAITS);
     while sim.now() < end {
-        sim.run_for(Duration::from_millis(10));
+        sim.run_for(step);
         let fresh = sim.trace_from(seen);
         seen += fresh.len();
         if let Some(record) = fresh.iter().find(|record| is(record)) {
@@ -634,4 +646,259 @@ pub fn rebuilt(seed: u64) -> Rebuilt {
         asked,
         records,
     }
+}
+
+/// The second store of node 3 in [`replaced`].
+const SECOND: u64 = 0x37d1_5b0e_88a4_c26f;
+
+/// What the nodes do in whose cluster one of the three has a second store.
+#[derive(Clone, Debug)]
+pub struct Replaced {
+    /// What node 1 did in Raft at the word of the two that go by the old list, while it had the new one and
+    /// they heard nothing of it.
+    pub took: Vec<TraceEvent>,
+    /// The counts on the disk of node 2 when it came back from its crash.
+    pub found: Vec<u64>,
+    /// How long after that it had the new list on its disk.
+    pub joined: Option<Duration>,
+    /// And how long after it node 1 or 2 led the first range.
+    pub led: Option<Duration>,
+    /// What the key has then, which the two with the old list wrote.
+    pub read: Option<Reply>,
+    /// The answer to one more write.
+    pub wrote: Option<Reply>,
+    /// How many packets of before the change came a second time after it.
+    pub late: usize,
+    /// Who heard the second store once it was back.
+    pub heard: BTreeSet<u64>,
+    /// What the key has at the end.
+    pub last: Option<Reply>,
+    /// What goes against the list that a node has on its disk, in words.
+    pub against: Vec<String>,
+}
+
+/// Leaves the disk of `at` as that of a node which was given a second store: the list names it, and its
+/// engine has nothing. A re-seed builds it, and its replicas are silent until their loss is settled.
+fn second_store(sim: &Sim, at: NodeId, config: &ServerConfig, rules: Variant) {
+    let (env, config) = (sim.env(at), config.clone());
+    env.clone().spawn("replace", async move {
+        let mut node = member(&config);
+        (node.count, node.store) = (2, SECOND);
+        let listed = node.peers.get_mut(&config.id.0);
+        let listed = listed.expect("it is one of the three");
+        (listed.count, listed.store) = (2, SECOND);
+        let written = found_with(env.clone(), &config, &node, rules).await;
+        written.expect("the disk takes it");
+        let why = "the second store has nothing yet";
+        let marked = mark_store_lost(&env, &config.engine.dir, why).await;
+        marked.expect("the store's directory is there");
+    });
+}
+
+/// Node 3 has a second store, and the first one runs on at address 13. Only the second store itself says so.
+///
+/// 1. A client writes, and all power goes. Node 1 and the second store are cut off from node 2 and the old
+///    store. Node 1 asks who is at address 3, and has the new list from there. Then the second store goes.
+/// 2. Node 2 and the old store go by the old list. They elect, and a client writes.
+/// 3. For a second node 1 hears the two, and they do not hear it. The network keeps a second delivery of the
+///    last that they say.
+/// 4. All links are whole. Node 2 crashes about when it writes the new list, and comes back.
+/// 5. A client reads and writes at node 1 or 2. The kept packets come. The second store comes back, and a
+///    client reads.
+///
+/// # Panics
+///
+/// A step before the first link is whole fails.
+#[must_use]
+pub fn replaced(seed: u64, rules: Variant) -> Replaced {
+    let mut cluster = cluster(seed, rules);
+    let [one, two, old] = [1, 2, 3].map(|id| cluster.node(id).0);
+    let new = cluster.sim.add_node();
+    let key = || Bytes::from_static(b"k0");
+    let put = |value| Command::Put {
+        key: key(),
+        value: Bytes::from_static(value),
+    };
+    let done = Reply::Outcome(Outcome::Done);
+    assert_eq!(cluster.call(FIRST_RANGE, put(b"before")), done);
+    let place = |id: u64| if id == 3 { 13 } else { id };
+    let comes = |sim: &mut Sim, at, config| {
+        sim.crash(at);
+        sim.restart(at);
+        starts(sim, at, config, rules);
+    };
+    let sim = &mut cluster.sim;
+    sim.run_for(Duration::from_secs(1));
+    for at in [one, two, old] {
+        sim.crash(at);
+    }
+    sim.run_for(UNDER_WAY);
+    second_store(sim, new, &file(3, |id| id), rules);
+    sim.run_for(FOUNDED);
+    for (here, there) in [(one, two), (one, old), (new, two), (new, old)] {
+        sim.block(here, there);
+        sim.block(there, here);
+    }
+    comes(sim, one, file(1, |id| id));
+    comes(sim, two, file(2, |id| id));
+    comes(sim, old, file(3, place));
+    comes(sim, new, file(3, |id| id));
+    let has = |of: u64| {
+        move |record: &TraceRecord| {
+            matches!(&record.event, TraceEvent::NodeWritten { node, counts, .. }
+                if *node == of && counts[..] == [1, 1, 2])
+        }
+    };
+    let told = until(sim, has(1));
+    assert!(told.is_some(), "seed {seed}: node 1 has the new list");
+    sim.crash(new);
+    sim.run_for(FOUNDED);
+    let leads = raft::leader_of_range(sim, FIRST_RANGE);
+    assert_ne!(leads, 1, "seed {seed}: nobody votes for node 1");
+    let at = server_addr(place(leads));
+    assert_eq!(cluster.call_at(FIRST_RANGE, put(b"while"), at), done);
+
+    let sim = &mut cluster.sim;
+    let mark = sim.trace_len();
+    sim.heal();
+    for there in [two, old] {
+        sim.block(one, there);
+    }
+    sim.run_for(Duration::from_secs(1));
+    for _ in 0..200 {
+        sim.run_for(STEP);
+        for (from, to) in [(two, one), (old, one), (old, two)] {
+            sim.copy_frames(from, to);
+        }
+    }
+    let took = sim.trace_from(mark).into_iter().map(|record| record.event);
+    let took = took.filter(|event| {
+        matches!(
+            event,
+            TraceEvent::RaftTerm { server: 1, .. }
+                | TraceEvent::RaftVote { server: 1, .. }
+                | TraceEvent::RaftAppend { server: 1, .. }
+                | TraceEvent::RaftCommit { server: 1, .. }
+        )
+    });
+    let took = took.collect();
+
+    let mark = sim.trace_len();
+    sim.heal();
+    let tells = |record: &TraceRecord| {
+        matches!(&record.event, TraceEvent::MessageSent { from, to, payload, .. }
+            if (*from, *to) == (server_addr(1), server_addr(2))
+                && matches!(Head::read(payload.bytes()), Read::Whole(head, _) if head.kind == Kind::Here))
+    };
+    since(sim, mark, STEP, tells);
+    // The seed says how long after that. Some of the crashes come before the list is written, and some after.
+    sim.run_for(STEP * u32::try_from(seed % 64).unwrap_or_default());
+    sim.crash(two);
+    let (back, mark) = (sim.now(), sim.trace_len());
+    comes(sim, two, file(2, |id| id));
+    let joined = since(sim, mark, Duration::from_millis(1), has(2));
+    let first = |record: &TraceRecord| match &record.event {
+        TraceEvent::NodeWritten {
+            node: 2, counts, ..
+        } => Some(counts.clone()),
+        _ => None,
+    };
+    let found = sim.trace_from(mark).iter().find_map(first);
+    let leads = |record: &TraceRecord| {
+        matches!(
+            record.event,
+            TraceEvent::RaftLeader {
+                server: 1 | 2,
+                range: FIRST_RANGE,
+                ..
+            }
+        )
+    };
+    let led = since(sim, mark, Duration::from_millis(1), leads);
+    let says = |cluster: &mut Cluster, command| {
+        let leads = raft::leader_of_range(&cluster.sim, FIRST_RANGE);
+        let (_, answer) = cluster.send_at(FIRST_RANGE, command, server_addr(leads));
+        cluster.sim.run_for(Duration::from_millis(300));
+        answer.lock().unwrap().take()
+    };
+    let read = says(&mut cluster, Command::Get { key: key() });
+    let wrote = says(&mut cluster, put(b"after"));
+
+    let sim = &mut cluster.sim;
+    let late = [(two, one), (old, one), (old, two)];
+    let late = late.map(|(from, to)| sim.release_frames(from, to));
+    sim.run_for(FOUNDED);
+    let mark = sim.trace_len();
+    comes(sim, new, file(3, |id| id));
+    sim.run_for(FOUNDED);
+    let second = |record: &TraceRecord| match record.event {
+        TraceEvent::NodeHears { node, store, .. } if store == SECOND && node != 3 => Some(node),
+        _ => None,
+    };
+    let heard = sim.trace_from(mark).iter().filter_map(second).collect();
+    let last = says(&mut cluster, Command::Get { key: key() });
+    Replaced {
+        took,
+        found: found.unwrap_or_default(),
+        joined: joined.map(|at| at.duration_since(back)),
+        led: led.map(|at| at.duration_since(back)),
+        read,
+        wrote,
+        late: late.into_iter().sum(),
+        heard,
+        last,
+        against: against_the_list(&cluster.sim.trace()),
+    }
+}
+
+/// What goes against the list that a node has on its disk: a packet that names other counts, a store that is
+/// heard and is not on the list, and a list with a lower count than the one before.
+fn against_the_list(records: &[TraceRecord]) -> Vec<String> {
+    let mut lists: BTreeMap<NodeId, (Vec<u64>, Vec<u64>)> = BTreeMap::new();
+    let mut against = Vec::new();
+    for record in records {
+        let Some(at) = record.node else {
+            continue;
+        };
+        let has = lists.get(&at);
+        match &record.event {
+            TraceEvent::NodeWritten {
+                node,
+                counts,
+                stores,
+                ..
+            } => {
+                let lower = |(now, before): (&u64, &u64)| now < before;
+                if let Some((before, _)) = has
+                    && counts.iter().zip(before).any(lower)
+                {
+                    against.push(format!("node {node} writes {counts:?} after {before:?}"));
+                }
+                lists.insert(at, (counts.clone(), stores.clone()));
+            }
+            TraceEvent::NodeHears {
+                node, from, store, ..
+            } => {
+                if let Some((counts, stores)) = has
+                    && !stores.contains(store)
+                {
+                    against.push(format!(
+                        "node {node} with the list {counts:?} hears another store of node {from}"
+                    ));
+                }
+            }
+            TraceEvent::MessageSent { payload, .. } => {
+                if let Some((counts, _)) = has
+                    && let Read::Whole(head, _) = Head::read(payload.bytes())
+                    && head.node != 0
+                    && head.counts.map(u64::from)[..] != counts[..]
+                {
+                    let (node, says) = (head.node, head.counts);
+                    against.push(format!("node {node} says {says:?} and has {counts:?}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    against
 }
