@@ -26,7 +26,7 @@ const LONG: Duration = Duration::from_secs(15);
 /// How long after its question an answer of another node counts.
 const COUNTS_FOR: Duration = Duration::from_secs(5);
 /// So few entries keep the logs of [`behind`], so that a node which was away for a moment comes back by an install.
-const FEW: u64 = 8;
+const FEW: u64 = 2;
 
 /// What happens while node 3 is not settled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -395,18 +395,21 @@ pub fn behind(seed: u64) -> Result<bool, String> {
     settled_where_it_says_so(&records, &stage.nodes)
         .map_err(|why| format!("seed {seed}: {why}"))?;
     let healed = healed.map_err(|late| format!("seed {seed}: not in time: {late}"))?;
-    // What node 3 says as the first install of the user range after the heal is in place, and what it said before that.
-    let mut says = [None, None];
+    // Whether node 3 stopped after the heal to say that it is settled, before the user range came to it by an install.
+    let (mut says, mut stopped) = (None, false);
     for record in &records {
         match record.event {
-            TraceEvent::NodeUnsettled { ranges, .. } => says = [says[1], ranges],
+            TraceEvent::NodeUnsettled { ranges, .. } => {
+                stopped = says == Some(0) && ranges.is_none() && record.at >= healed;
+                says = ranges;
+            }
             TraceEvent::RaftSnapshot {
                 server: FIRST,
                 range,
                 taken: false,
                 ..
             } if range == FIRST_USER_RANGE && record.at >= healed => {
-                return Ok(says == [Some(0), None]);
+                return Ok(stopped);
             }
             _ => {}
         }
@@ -414,24 +417,80 @@ pub fn behind(seed: u64) -> Result<bool, String> {
     Ok(false)
 }
 
-/// Runs a cluster with `ranges` user ranges and no client, on nodes that go by `rules`, and gives how long node 3 took to
-/// be settled after its loss.
+impl Stage {
+    /// Has the operator cut the user range until there are `ranges` of them.
+    fn is_cut_into(&mut self, ranges: u64) -> Result<(), Late> {
+        let start = |seen: &Seen| seen.leaders.contains_key(&FIRST_USER_RANGE) && seen.all_vote();
+        self.until("the start", start)?;
+        for cut in (1..ranges).rev() {
+            let key = Bytes::from(format!("k{cut:04}"));
+            let made = pick(ranges - cut);
+            self.asks(Command::Split { key, right: 0 });
+            self.until_done("a split", |seen| seen.splits.len() >= made)?;
+            self.until("a right half", Seen::all_vote)?;
+        }
+        Ok(())
+    }
+
+    /// Spreads the leaders of the user ranges, and has one of the two others lead both range 0 and range 1. A leader
+    /// goes down for a moment until it is so. Gives the one that leads neither.
+    fn leads_neither(&mut self) -> Result<u64, Late> {
+        let leads = |seen: &Seen, range: u64| seen.leaders[&range].1;
+        let mut down = leads(&self.seen, FIRST_USER_RANGE);
+        for _ in 0..30 {
+            self.goes_down(down);
+            self.until("another leader", |seen| {
+                seen.leaders.values().all(|(_, leads)| *leads != down)
+            })?;
+            self.comes_back(down);
+            self.sim.run_for(self.timeout * 2);
+            self.seen.read(&self.sim, &self.nodes);
+            let (zero, one) = (leads(&self.seen, 0), leads(&self.seen, 1));
+            if zero == one && zero != FIRST {
+                return Ok(3 - zero);
+            }
+            down = if zero == FIRST { zero } else { one };
+        }
+        Err("one node leads the first two ranges")
+    }
+}
+
+/// Cuts node 3 off at its loss from the node that leads some of the eight user ranges and neither of the first two. So
+/// its own replicas are told, and those ranges do not come for a while. The nodes go by `rules`.
+///
+/// # Errors
+///
+/// What was not done in time, or that node 3 said that it is settled and was not.
+pub fn kept_away(seed: u64, rules: Variant) -> Result<(), String> {
+    let mut stage = staged(seed, super::Course::Split, None, rules, 0, None);
+    let mut goes = || {
+        stage.is_cut_into(8)?;
+        let from = stage.leads_neither()?;
+        stage.loses_its_engine(FIRST, "the loss")?;
+        let (own, from) = (stage.nodes[pick(FIRST - 1)], stage.nodes[pick(from - 1)]);
+        stage.sim.partition(&[own], &[from]);
+        stage.sim.run_for(LONG);
+        stage.sim.heal();
+        stage.seen.read(&stage.sim, &stage.nodes);
+        stage.until_settled("node 3 settles")
+    };
+    let late = goes().err();
+    settled_where_it_says_so(&stage.sim.trace(), &stage.nodes)
+        .map_err(|why| format!("seed {seed}: {why}"))?;
+    late.map_or(Ok(()), |late| {
+        Err(format!("seed {seed}: not in time: {late}"))
+    })
+}
+
+/// Runs a cluster with `ranges` user ranges and no client, and gives how long node 3 took to be settled after its loss.
 ///
 /// # Errors
 ///
 /// What was not done in time, or does not hold.
-pub fn idle(seed: u64, ranges: u64, rules: Variant) -> Result<Duration, String> {
-    let mut stage = staged(seed, super::Course::Split, None, rules, 0, None);
+pub fn idle(seed: u64, ranges: u64) -> Result<Duration, String> {
+    let mut stage = staged(seed, super::Course::Split, None, Variant::Correct, 0, None);
     let mut goes = || {
-        let start = |seen: &Seen| seen.leaders.contains_key(&FIRST_USER_RANGE) && seen.all_vote();
-        stage.until("the start", start)?;
-        for cut in (1..ranges).rev() {
-            let key = Bytes::from(format!("k{cut:04}"));
-            let made = pick(ranges - cut);
-            stage.asks(Command::Split { key, right: 0 });
-            stage.until_done("a split", |seen| seen.splits.len() >= made)?;
-            stage.until("a right half", Seen::all_vote)?;
-        }
+        stage.is_cut_into(ranges)?;
         stage.loses_its_engine(FIRST, "the loss")?;
         stage.until_settled("an idle node settles")
     };

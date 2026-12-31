@@ -236,13 +236,13 @@ fn says_too_early<'a>(
     caught
 }
 
-/// A node that counts its own replicas alone says that it is settled while a range has not come to it. With eight user
-/// ranges they come one after the other.
+/// A node that counts its own replicas alone says that it is settled while ranges have not come to it, since it does not
+/// hear the one that leads them. On the same seeds one that asks waits for them.
 #[test]
 fn a_node_that_counts_its_own_replicas_alone_says_too_early_that_it_is_settled() {
-    let runs = sweep(20, |seed| {
-        settled::idle(seed, 8, Variant::RangeNotComeIsSettled)
-    });
+    let away = |rules| sweep(20, |seed| settled::kept_away(seed, rules));
+    all_right(away(Variant::Correct));
+    let runs = away(Variant::RangeNotComeIsSettled);
     let wrong = runs.iter().filter_map(|run| run.as_ref().err());
     let caught = says_too_early("own", wrong, runs.len(), "is not there");
     assert!(caught > runs.len() / 2, "caught on {caught} seeds alone");
@@ -292,9 +292,7 @@ fn an_install_takes_back_that_a_node_is_settled() {
 #[test]
 fn an_idle_node_is_settled_by_itself_with_many_ranges() {
     for ranges in [1, 8, 24] {
-        let took = all_right(sweep(20, |seed| {
-            settled::idle(seed, ranges, Variant::Correct)
-        }));
+        let took = all_right(sweep(20, |seed| settled::idle(seed, ranges)));
         let (least, most) = (took.iter().min(), took.iter().max());
         println!("idle, {ranges} user ranges: settled after {least:?} to {most:?}");
     }
