@@ -54701,8 +54701,8 @@ it. *A check in the core* would need the number there, which every restore and i
 
 ## D-315 — A store that was built after a loss votes again once it holds its own committed fence
 
-**Decided 2026-12-31** in step 10 of the program that runs real nodes (D-292), for #457. The host with many ranges gets
-it later.
+**Decided 2026-12-31** in step 10 of the program that runs real nodes (D-292), for #457. The host with many ranges
+follows.
 
 **Question.** A store that a re-seed built has lost what the old one had promised, so it never votes (D-035). Once two
 of a group's three stores have been rebuilt, nobody can win an election. When may such a store vote again?
@@ -54713,11 +54713,10 @@ of a group's three stores have been rebuilt, nobody can win an election. When ma
 - *The word* is said once the fence is committed **and** that store has acknowledged it. A candidate that the lost store
   voted for lacks the fence, so a majority that holds it refuses that one. One that lacks what was committed before the
   loss is refused by the rebuilt store only if this one holds the fence.
-- *From then on* it is a store like any other, over a start and an install too. At a start it owes the longest promise
-  (D-215).
+- *From then on* it is a store like any other, over a start and an install too. At a start it owes its longest promise.
 - *"Not known" never counts in a majority.* A follower counts if its last answer in this term had no mark, or if the
-  fence of the store that it answers from is committed. So a leader loses its office where one follower's next store is
-  on its way and the third server is gone.
+  fence of the store that it answers from is committed. So a leader loses its office with one follower's next store on
+  its way and the third server gone.
 - *A change of the voters waits* for each open fence of a follower, also for that of a store it has lost since, and for
   a follower that does not count. The second holds for two minimum election timeouts of its silence, also where a new
   leader has not heard it yet. So a dead server does not hold up its own removal.
@@ -54733,8 +54732,8 @@ alone.
 
 **What it amends.** D-035: "never" ends with the word. D-212: a fence for each store, and the word waits until the store
 holds it. D-231: its second rule asks for every open fence, and for a follower that does not count. D-109: a placeholder
-has the number 0, so its fence comes with its store. D-130: a right half still takes its parent's mark, and the word for
-it comes with the host with many ranges.
+has the number 0, so its fence comes with its store. D-130: a right half still takes its parent's mark, and its word
+comes later.
 
 **Turned down.** *The rule that #457 proposed first,* a fence for each server and the word at its commit. It elects two
 leaders in one term with a server that was taken out, with one store lost twice, and with two lost stores of five. Under
@@ -54742,23 +54741,23 @@ this rule none of the three does (`sim/cores/tests/votes_again.rs`, run 52986027
 
 **A mend of a check.** `commit_majority` kept the configuration of a store that was lost. In schedule 6612 server 1 lost
 a store with a joint entry that nobody had committed, was told, led on its new store and committed with a majority of
-its own voters, and the check asked for both sets. Now it forgets that configuration with the store (run RUN13).
+its own voters, and the check asked for both sets. Now it forgets that configuration with the store (run 52989396244).
 
 **Shown.**
 - *Random schedules* (`schedules::AGAIN`), 100,000 in each of five worlds with up to eight lost stores: none has two
   leaders in a term, loses a committed entry or serves a stale read, and in none does a store vote, stand or promise
   before a word that its own committed fence stands behind (run 52986010958). 42,202 leaders had too few votes without
   those of such stores, and 311 late answers of a lost store came after the next one's. The group went on after each
-  schedule (run 52984150512).
+  (run 52984150512).
 - *Broken ways.* Of these 500,000 schedules 48,146 catch the word before the commit, 25,461 one fence for a server and
   1,047 the word before the store holds its fence (run 52984150512). None catches a store that forgets its promise at a
   start: a lease held after 240,093 steps of the schedules with reads, and after none was there a later leader beside
   it. The directed test shows the stale read (run 52987488509).
 - *Plants,* each red at its words beside a green control: six parts of the rule on the schedules (run 52986010958), whom
-  a change waits for (run 52986027660), the promise (run 52987488509), the mend of the check (run RUN13), and the frame,
-  the late word, and the word that a one-group server keeps over a start and an install (run 52985140664).
+  a change waits for (run 52986027660), the promise (run 52987488509), the mend of the check (run 52989396244), and the
+  frame, the late word, and the word that a one-group server keeps over a start and an install (run 52985140664).
 - *With the switch off* the digests of the 185 families are what they were (run RUN12).
-- *No check got weaker.* `no_vote_after_a_loss` lets a store vote after its `RaftVotesAgain` alone, which has a check.
+- *No check got weaker.* `no_vote_after_a_loss` lets a store vote after its `RaftVotesAgain`, which has a check.
 
 ---
 
