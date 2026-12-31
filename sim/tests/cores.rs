@@ -530,7 +530,7 @@ fn a_change_beside_a_server_without_a_store_never_stops_a_group() {
             assert!(
                 sum.kept_bare > sum.schedules / 100
                     && sum.let_go > sum.schedules / 200
-                    && sum.went_past > sum.schedules / 100
+                    && sum.went_past > sum.schedules / 30
                     && (sum.given_up > sum.schedules / 1_000 || !needs_a_silent_one),
                 "{}: the schedules no longer do what they are for: {sum:?}",
                 world.name

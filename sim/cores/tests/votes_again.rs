@@ -454,8 +454,8 @@ fn a_server_that_is_gone_is_replaced_beside_one_without_a_store() {
 
 /// Server 2 takes the entry that a change to 1 and 2 waits for, and its answer is late (D-317). It loses its store and answers
 /// without one, and then the late answer comes. The leader has heard of the loss by then, so that answer counts for nothing:
-/// with the joint entry in force nobody could commit the fence of server 2's next store. The lost store can have installed a
-/// snapshot too, and that answer comes first and says its number.
+/// with the joint entry in force nobody could commit the fence of server 2's next store. The leader can have heard of the loss
+/// from the install of another store too, and then of a late install of the lost one, which says the number of the late answer.
 #[test]
 fn a_late_answer_of_a_lost_store_brings_no_joint_entry_in() {
     let all = [1, 2, 3];
@@ -465,14 +465,17 @@ fn a_late_answer_of_a_lost_store_brings_no_joint_entry_in() {
         let index = group.core(1).commit();
         let answer = group.takes_and_answers_late(2, &[1, 2]);
         group.without_a_store(2);
-        group.beat(1, &all);
         if installs {
-            let installed = Input::SnapshotInstalled {
-                to,
-                index,
-                incarnation,
-            };
-            group.step(1, installed);
+            for incarnation in [incarnation + 1, incarnation] {
+                let installed = Input::SnapshotInstalled {
+                    to,
+                    index,
+                    incarnation,
+                };
+                group.step(1, installed);
+            }
+        } else {
+            group.beat(1, &all);
         }
         group.arrives(&answer, |_, _, _| late);
         let early = group.has_a_joint_entry(1);
