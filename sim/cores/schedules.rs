@@ -473,7 +473,7 @@ impl Group {
                 }
                 TraceEvent::RaftLeader { server, term, .. } => {
                     let others = votes.get(&(*term, *server)).map_or(0, BTreeSet::len);
-                    by_told += u64::from(1 + others <= voters / 2);
+                    by_told += u64::from(others < voters / 2);
                     on_told += u64::from(told.contains(server));
                 }
                 _ => {}
