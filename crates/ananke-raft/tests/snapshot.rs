@@ -655,6 +655,7 @@ fn a_quarantined_server_grants_nothing_campaigns_never_and_promises_nothing() {
             last_index: 100,
             last_term: 1,
             transfer: false,
+            asker: None,
         },
         now: 0,
     });

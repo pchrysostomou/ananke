@@ -18,7 +18,7 @@ use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request, Response};
 use ananke_raft::core::{Persist, Variant, Variants};
 use ananke_raft::format::{FORMAT_FILE, STORE_FORMAT, Verdict, check_format, encode_record};
-use ananke_raft::message::{Frame, Message};
+use ananke_raft::message::{Frame, Incarnation, Message};
 use ananke_raft::node::SINGLE_GROUP;
 use ananke_raft::snapshot;
 use ananke_raft::store::{
@@ -62,6 +62,9 @@ fn node_config(id: u64, servers: &[u64]) -> NodeConfig {
     }
 }
 
+/// Which store an answer to a request for a vote names, where the request names this one.
+type Names = fn(Option<Incarnation>) -> Option<Incarnation>;
+
 fn spawn_server(sim: &Sim, node: NodeId, config: NodeConfig) {
     let env = sim.env(node);
     let inner = env.clone();
@@ -73,6 +76,11 @@ fn spawn_server(sim: &Sim, node: NodeId, config: NodeConfig) {
 /// A follower that is written by hand, for a test that is about the frames alone: it grants what
 /// it is asked, and takes every append. A quarantined one's answers echo 0.
 fn spawn_follower(sim: &Sim, node: NodeId, id: u64, quarantined: bool) {
+    spawn_voter(sim, node, id, quarantined, |_| None);
+}
+
+/// [`spawn_follower`], whose yes names the store that `names` gives for the one that asked.
+fn spawn_voter(sim: &Sim, node: NodeId, id: u64, quarantined: bool, names: Names) {
     let env = sim.env(node);
     let inner = env.clone();
     env.spawn("follower", async move {
@@ -87,9 +95,10 @@ fn spawn_follower(sim: &Sim, node: NodeId, id: u64, quarantined: bool) {
                     term,
                     granted: true,
                 },
-                Message::RequestVote { term, .. } => Message::RequestVoteResponse {
+                Message::RequestVote { term, asker, .. } => Message::RequestVoteResponse {
                     term,
                     granted: true,
+                    asker: names(asker),
                 },
                 Message::AppendEntries {
                     term,
@@ -165,6 +174,47 @@ fn sent_by(id: u64, event: &TraceEvent) -> Option<Message> {
     };
     let frame = Frame::decode(payload.bytes().clone()).ok()?;
     (*from == addr(id)).then_some(frame.message)
+}
+
+/// The server of one group has both halves of D-312 too: its request for a vote names the store that
+/// asks, and a yes that was said to another store, or to none, does not count. The followers of the three
+/// runs differ in nothing but the number that they give back.
+// D-312: a vote, its answer and the word name the store that they are for.
+#[test]
+fn a_one_group_server_counts_only_a_yes_for_its_own_store() {
+    let run = |names: Names| {
+        let mut sim = Sim::new(SimConfig::new(11));
+        let mut config = node_config(1, &[1, 2, 3]);
+        config.raft.names_stores = true;
+        let server = sim.add_node();
+        spawn_server(&sim, server, config);
+        for id in [2, 3] {
+            let node = sim.add_node();
+            spawn_voter(&sim, node, id, false, names);
+        }
+        sim.run_for(Duration::from_secs(3));
+        let events: Vec<TraceEvent> = sim.trace().into_iter().map(|r| r.event).collect();
+        let asker = |event: &TraceEvent| match sent_by(1, event)? {
+            Message::RequestVote { asker, .. } => Some(asker),
+            _ => None,
+        };
+        let leads = |event: &TraceEvent| matches!(event, TraceEvent::RaftLeader { server: 1, .. });
+        let askers: Vec<_> = events.iter().filter_map(asker).collect();
+        (askers, events.iter().any(leads))
+    };
+    let (askers, led) = run(|asker| asker);
+    let mine = askers.first().copied().flatten();
+    assert!(
+        mine.is_some_and(|mine| mine != Incarnation(0)) && askers.iter().all(|it| *it == mine),
+        "each request names the one store that asks: {askers:?}"
+    );
+    assert!(led, "a yes for that store counts");
+    let another: Names = |asker| asker.map(|Incarnation(store)| Incarnation(store.wrapping_add(1)));
+    for (whose, names) in [("another store", another), ("no store", |_| None)] {
+        let (askers, led) = run(names);
+        assert!(!led, "a yes for {whose} made it the leader");
+        assert!(askers.len() > 4, "it goes on asking: {askers:?}");
+    }
 }
 
 /// The one-group server's side of D-129's refusal: a leader whose two followers' answers
@@ -1919,6 +1969,7 @@ fn a_server_whose_store_lost_state_asks_to_be_reseeded_and_grants_nothing() {
                     last_index: 0,
                     last_term: 0,
                     transfer: false,
+                    asker: None,
                 },
                 Message::AppendEntries {
                     term: 5,

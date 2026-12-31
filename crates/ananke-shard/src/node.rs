@@ -119,6 +119,14 @@ pub trait Host {
     /// because the incarnation is the store's.
     fn stamp(&self, range: RangeId, message: &mut Message);
 
+    /// What the core of `range` hears of a message that came ([`Message::heard_by`]), asked at the step that takes
+    /// it: whether it is for the store that is here now, only the host can say, as in [`stamp`](Self::stamp). A
+    /// host with one store for each range hears everything.
+    // D-312: a vote, its answer and the word name the store that they are for.
+    fn heard(&self, _range: RangeId, message: Message) -> Option<Message> {
+        Some(message)
+    }
+
     /// Puts one frame on the socket, addressed to `to`, and says whether it had an
     /// address to put it to. `false` is a frame dropped for want of a route, as a lost
     /// packet would be (D-159), which the node counts ([`Frames::unrouted`]). An answer never
@@ -753,7 +761,7 @@ impl<E: Environment, H: Host> Node<E, H> {
                     self.host.ticked(&self.cores);
                     // D-279: before a tick ends an office for want of answers, those that wait
                     // count: of the messages in hand first, which came before what is queued.
-                    let env = &self.env;
+                    let (env, host) = (&self.env, &self.host);
                     self.cores.tick_behind(env, |range, term| {
                         let wanted = |one: &Received| {
                             one.range == range && Ticker::answers(&one.message, term)
@@ -765,14 +773,16 @@ impl<E: Environment, H: Host> Node<E, H> {
                             _ => None,
                         };
                         let answer = in_hand.or_else(|| inbox.remove_first(wanted))?;
-                        let (_, input, receipt, bytes) = received(env, answer);
+                        let (_, input, receipt, bytes) = received(env, host, answer)?;
                         Some((input, receipt, bytes))
                     })
                 }
                 // ... or the messages drained since the last round.
                 Event::Messages(drained) => {
-                    let env = &self.env;
-                    let drained = drained.into_iter().map(|message| received(env, message));
+                    let (env, host) = (&self.env, &self.host);
+                    let drained = drained
+                        .into_iter()
+                        .filter_map(|message| received(env, host, message));
                     self.cores.drained(env, drained)
                 }
                 Event::Resolved(Resolved {
@@ -1632,8 +1642,12 @@ enum Event<L> {
     Local(L),
 }
 
-/// One message from the inbox as the round takes it.
-fn received<E: Environment>(env: &E, message: Received) -> (RangeId, Input, Receipt, usize) {
+/// One message from the inbox as the round takes it, if the store of its range is the one that it is for.
+fn received<E: Environment, H: Host>(
+    env: &E,
+    host: &H,
+    message: Received,
+) -> Option<(RangeId, Input, Receipt, usize)> {
     // PROPOSED(D-050): when the frame reached the node, for the term change the step
     // may trace: the `net` task's stamp, which the inbox entry carries. Until PROPOSED
     // D-118 the node took the stamp here, as the round drained the message (D-073,
@@ -1643,11 +1657,12 @@ fn received<E: Environment>(env: &E, message: Received) -> (RangeId, Input, Rece
     // was drained inside it then read as raised inside it (#167, seed 358).
     // PROPOSED(D-118): the inbox carries the `net` task's receipt stamp.
     let bytes = message.bytes;
-    (
+    let heard = host.heard(message.range, message.message)?;
+    Some((
         message.range,
         Input::Message {
             from: message.from,
-            message: message.message,
+            message: heard,
             now: now_nanos(env),
         },
         Receipt {
@@ -1655,7 +1670,7 @@ fn received<E: Environment>(env: &E, message: Received) -> (RangeId, Input, Rece
             sender: Some(message.sender),
         },
         bytes,
-    )
+    ))
 }
 
 /// The node's clock in nanoseconds, where the core's lease arithmetic reads it: the
@@ -2016,7 +2031,7 @@ mod tests {
             Message::RequestVote { .. } => "request-vote",
             Message::RequestVoteResponse { .. } => "request-vote-response",
             Message::AppendEntries { entries, .. } if entries.is_empty() => "heartbeat",
-            Message::AppendEntries { .. } => "append",
+            Message::AppendEntries { .. } | Message::SettledAppend { .. } => "append",
             Message::AppendEntriesResponse { .. } => "append-response",
             Message::TimeoutNow { .. } => "timeout-now",
             _ => "other",
@@ -2866,7 +2881,11 @@ mod tests {
         let granted = true;
         let (pre_vote, vote) = (
             Message::PreVoteResponse { term: 5, granted },
-            Message::RequestVoteResponse { term: 5, granted },
+            Message::RequestVoteResponse {
+                term: 5,
+                granted,
+                asker: None,
+            },
         );
         let taken = Message::AppendEntriesResponse {
             term: 5,
@@ -2937,7 +2956,11 @@ mod tests {
         let granted = true;
         let (pre_vote, vote) = (
             Message::PreVoteResponse { term: 5, granted },
-            Message::RequestVoteResponse { term: 5, granted },
+            Message::RequestVoteResponse {
+                term: 5,
+                granted,
+                asker: None,
+            },
         );
         let answer = Message::AppendEntriesResponse {
             term: 5,
@@ -3045,7 +3068,14 @@ mod tests {
         };
         let office = [
             (ms(141), Message::PreVoteResponse { term: 5, granted }),
-            (ms(142), Message::RequestVoteResponse { term: 5, granted }),
+            (
+                ms(142),
+                Message::RequestVoteResponse {
+                    term: 5,
+                    granted,
+                    asker: None,
+                },
+            ),
             (ms(190), answer.clone()),
         ];
         let of_both = |(at, message): (Duration, Message)| {
@@ -5273,6 +5303,7 @@ mod tests {
             last_index,
             last_term,
             transfer: true,
+            asker: None,
         };
         let run = run_with(Setup {
             arrivals: &[arrival(R2, heartbeat(5))],
@@ -5286,7 +5317,11 @@ mod tests {
         let (term, granted) = (5, false);
         let refused = [
             Message::PreVoteResponse { term, granted },
-            Message::RequestVoteResponse { term, granted },
+            Message::RequestVoteResponse {
+                term,
+                granted,
+                asker: None,
+            },
         ];
         assert_eq!(
             run.returned,

@@ -113,7 +113,10 @@ majority holds an entry that is younger than the loss. Every candidate that the 
 voted for had its log fixed before the loss, so it lacks that entry, and each majority of
 votes has a server that refuses it. From then on the follower counts as any other does.
 
-The leader then says so, with `settled` on its `AppendEntries` to that follower. The
+The leader then says so, with `settled` on its `AppendEntries` to that follower. Where the
+messages name stores (`names_stores`, D-312), that append names the store whose loss it is, by
+the number that the leader heard from the follower, and a store with another number takes the
+append without the word. The
 follower takes the word only from the leader of its own term, stores it beside its
 quarantine in the batch that stores the term, and answers without the mark from then on. No
 later leader needs a fence for that store. The follower stays quarantined: the word says
@@ -1191,7 +1194,12 @@ responses a follower's store answers for, `AppendEntriesResponse` and
 server on the way out like the clock (§1, D-042). `AppendEntriesResponse` has three flags in
 one byte: success, the refused mark (D-087) and the re-seeded mark (D-212). An
 `AppendEntries` that says `settled` is a frame of a kind of its own, 10, with the body of
-kind 5, so no frame of a group without a re-seed changes (D-212). The wire form is one frame:
+kind 5, so no frame of a group without a re-seed changes (D-212). Under `names_stores`, which a
+program that runs real nodes sets, a `RequestVote` ends with the number of the store that asks
+(kind 12), the server stamps it like an answer's, and the `RequestVoteResponse` gives it back,
+a placeholder's too (kind 13): the asker counts no answer with another number and none without
+one. The append with the word ends with the number of the store that it is for (kind 14). Each
+is the frame of before and 8 bytes; a pre-vote names no store (D-312). The wire form is one frame:
 `kind: u8 | from: u64 | term: u64 | fields` (D-053). A fixed-width field is written
 bare, and a variable-length one, a file name or a chunk's data, after its `u32` length;
 entries are `count: u32 | (term: u64 | index: u64 | payload)*`, a payload a `u8` tag
@@ -1495,6 +1503,9 @@ no known-buggy variant: its crash test,
 | `HeartbeatAtTheReadsReadingCounts` | §1: a read's time is more than what any append carries that left before the read came (D-297); the variant gives a read that comes while no round is under way what the clock reads, the core as a review found it | linearizability: a read misses a write on 1 000 of 1 000 seeds on one group and on 1 000 on the node, `lease::stood_still_after_a_heartbeat`; the random schedules of the cores (`sim/tests/cores.rs`): a stale read; and a directed schedule in `crates/ananke-raft/tests/lease.rs` | a heartbeat that a tick sends, whose answer is late, a leader whose machine and clock stand still from that moment on, and a read at the reading at which they go on, while its successor has answered a write |
 | `ReadMissesItsOwnRound` | §1: an append carries the time of the latest read (D-297); the variant's carries the clock's reading alone, as from a server that puts its clock over what the core said | the time that a read takes: the round that began for it does not confirm it, and the next heartbeat does, on 1 000 of 1 000 seeds on one group and on 1 000 on the node, `lease::read_by_its_round`. No answer is wrong, so no other check of a server's run names it. In a core alone the check `a confirmed read waits` of `sim/cores.rs` does, on 2 292 of 6 000 random schedules | a read that no lease answers, at a leader to which nothing happens |
 | `CutsAndHasNothingToSend` | §1, copies on demand (D-301): a leader takes a snapshot when a follower needs one; the variant cuts its log by a record and takes none | a follower that was away for longer than the log reaches never comes back: `crates/ananke-raft/tests/copies.rs` on cores, `tests/snapshot.rs` beside it on the server of one group, and `sim/tests/copies.rs` on the node | with `copies_on_demand` off, where nothing differs |
+| `VoteForAnotherStoreCounts` | §1, names of stores (D-312): a candidate counts only the answer that gives its own store's number back; the variant counts a yes that was said to the store that the node had before | the rule on the message itself, `crates/ananke-raft/tests/names_stores.rs`: a late yes for the store before counts | with `names_stores` off, where nothing differs |
+| `VoteForNoStoreCounts` | the same rule; the variant counts a yes that names no store | the same tests: an answer without a number counts | the same |
+| `WordForAnotherStoreTaken` | §1, names of stores (D-312): a store takes the word that its loss is settled only where the word names it; the variant takes any | the same tests, and the scenario of two losses in `sim/cores/tests.rs`, on each of 1 000 seeds: the store took the word that was for the store before it | the same |
 | `ReplacedEngineWorksOn` | the engine of a store that an install replaces ends its work before the adoption (§1, D-303, #463); the variant lets it go on in the directory of the new store, as the server of one group did before. It is a rule of the loop, and the core ignores the variant. A node with ranges installs into the engine that it has, and replaces none | directed runs, `crates/ananke-raft/tests/retaken.rs`: the next open refuses the installed store, or `run` ends on a sound disk; and where one operation of the old engine takes long, the installed store lacks what was acknowledged behind it, or the store from before the install is in force, and nothing says so. The engine of a refused store does the same harm. No sweep sees the variant: in none of them is an engine at work at an install (D-303) | a follower whose engine flushes or merges tables when its install is made; for the two silent cases one operation of the disk that takes longer than the others; for a refused store one that the open has written to before it refuses |
 | `FailedOpenIsLoss` | §3: only what the store or its engine recognises is lost state, and every other error ends the start (D-304, #467); the variant takes each error of the open for the loss of the store, and leaves a first marker that is cut short, as both servers did before. It is a rule of the start, and the core ignores the variant | directed runs that refuse each operation of a start once, `crates/ananke-raft/tests/failed_open.rs` and `crates/ananke-shard/src/server/failed_open_tests.rs`: the store is marked lost and refused at the next start too, a node with ranges goes on with an empty engine, and three servers that each meet one refused read lose every write that was acknowledged. No sweep sees the variant, since none refuses an operation of a start (D-304) | a store with tables and a log, and one operation of its open that the disk refuses |
 
