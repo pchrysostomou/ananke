@@ -54639,4 +54639,252 @@ full has its code in a unit test, and no test by processes.
 
 ---
 
-_Next entry: D-311. Add one before implementing anything not covered above._
+## D-311 — A node keeps where the others are, asks them at each start, and finds out who answers at a wrong address
+
+**Decided 2026-12-31** as the first half of step 10 of the program that runs real nodes (D-292).
+
+**Question.** A node knows the others by their numbers (D-308), so one may get another address. Until now that worked
+only while the others ran: `NODE` kept the addresses of the founding, and nothing asked at a start. And where another
+node had taken an address over, packets went on going to the wrong one. How does a node find the others?
+
+**Decided.**
+- *The place is kept.* `at` in the line of each other node in `NODE` is where the last packet of its store on file came
+  from, and `run` is the start that it was of. A packet of an earlier start moves neither, also where only `NODE` knows
+  of the later one. In memory the place is used at once, since it says nothing about who somebody is.
+- *One task writes `NODE`* while the server runs (`identity::keep`), beside it in `identity::run`. It writes what is
+  new, once a second at most, and nothing where nothing is new. The node goes by a new `NODE` only once that is on the
+  disk (`Named::wrote`), which is what a list that is joined will need. A write that fails ends the node with the words
+  and the exit code of a write that fails at a start.
+- *A member asks the two others* (`Ask`, for store 0) at its start, at the place in `NODE` and at the address of its
+  file, each second until each has answered. The server does not wait for it. An `Ask` moves the place of who sends it,
+  as any packet does. Each question has a number of its own, which its repeats keep. So an answer that counts was given
+  after that question was first asked.
+- *The wrong one.* A `Found` from the place of a node is answered with an `Ask`, and the `Here` says who is there. The
+  place is that one's from then on. The other is where the file has it. Where the file names this very place, nothing is
+  sent to it until it is heard, and the node goes on asking there. The log says it once, as a warning: "node 3 was
+  thought to be at ADDRESS, and node 2 answers there" (`NodeElsewhere`).
+- *An older copy.* A start that cannot follow the last one known has a lower number, or the same and another random
+  number. A packet of it moves no place. It is late, or that node runs on an older copy of its disk and has forgotten
+  what it said (ananke#460). So the node asks there, and if that start answers, the log says it once, as a warning:
+  "node 3 at ADDRESS runs on an older copy of its disk" (`NodeOlder`). D-308 says that such a node, if it has moved as
+  well, is found once the others start again. This amends it: it is not found before its starts have caught up.
+- *A client can name its cluster*: `ananke-client --cluster NUMBER`, the number as `init` and a node's log print it. Its
+  first packet has it, and no answer changes it.
+
+**Turned down.**
+- To take the place from the `Found` itself: it can be a late one.
+- To look for a node on an older copy where it is now: it would take part with what it has forgotten.
+- To write at each packet: a place changes with a start, and a write a second is enough, since the start asks at both
+  addresses.
+- To let a node pass on where a third one is: two nodes that moved and know only old addresses of each other do not find
+  each other. `docs/RUNNING.md` says what to do.
+
+**How it is tested.**
+- A unit test for each rule, beside the node that leaves it out. Planted faults each turn the test red that is meant for
+  it, beside a green control (runs 52953850006 and 52981180675).
+- In the simulator (`names::moved`) all three move, with crashes, cut links, a late second delivery and a client, on
+  1,000 seeds, and nobody is said to run on an older copy. The same course runs with `PlaceNotKept`,
+  `LatePacketMovesAt`, `AskMovesNothing` and `WrongOneStays`, and each is caught on every seed that it has (run
+  52979754687).
+- A write of `NODE` that fails while the server runs: in the simulator the node ends and its socket says nothing any
+  more (`names::stuck`), and as a process it ends with code 21 and names `NODE`. A socket that speaks on and an error
+  without its words are planted and red (run 52972401624).
+- By processes node 2 takes the address of node 3, which is away. Node 1 says so as a warning, writes where node 2 is,
+  and goes on with it after a restart. And node 3 runs on a copy that was made before its last start, which the two
+  others say. Planted without either warning and without the kept place it is red (run 52979754687).
+- The digests of the 185 families are what they were (run 52955245232).
+- The two new rows of the night are weighed on two machines (run 52972427153), and machines 1 to 26 are divided again.
+
+*No check got weaker.* The founding's test by processes compares what stands on the disks before and after an `init`
+that does nothing. It takes its first picture now once the two members have written down that they heard each other,
+since that is no work of `init`.
+
+---
+
+## D-312 — A vote, its answer and the word that a loss is settled name the store that they are for
+
+**Decided 2026-12-31** as the first part of step 10 of the program that runs real nodes (D-292). It prepares #457.
+
+**Question.** A store that a re-seed rebuilt has lost what the old one had promised (D-212). It votes for nobody today,
+so nothing is lost with it. Once it may vote again, one node can have two stores after each other whose votes count, and
+a late packet of the first can come to the second. Which messages have to say for which store they are?
+
+**Decided.** Three do, under one switch, `RaftConfig::names_stores`. It is off by default, and `identity::run` sets it,
+so the program that runs real nodes has it.
+
+- *A request for a vote* names the store that asks, and *its answer* gives the number back, a no as well as a yes, from
+  a placeholder too (D-251). A candidate that named its store counts no answer with another number and none without one.
+  A pre-vote names none: it changes no term and binds nobody.
+- *The append with the word that a loss is settled* names the store whose loss it is: the number that the leader has
+  heard from this follower, taken where the append is made and not where it is sent, since an answer of the next store
+  can come in between. A store with another number takes the append and not the word, also where the word names nobody.
+- *The number* is the store's of D-042, which each rebuilt store draws anew, and never the one of `NODE` (D-306), which
+  a re-seed keeps. The fields have a type of their own, `Incarnation`, so the compiler keeps the two apart.
+- *On the wire* each is the frame of before with 8 bytes behind it, and the frame's kind says that they are there (12,
+  13 and 14). With the switch off no frame changes and nothing is dropped. With it on the old forms are read.
+- *The check is the server's* (`Message::heard_by`, called by both servers), where it takes a message out of its inbox:
+  the core does not know the number of its store, and a message can wait there while the store changes. One that waits
+  longer, behind a persist or a held range, goes with its core. The core gives the asker's number back, and it names the
+  store in the word, since only the leader's core knows what it has heard.
+- *An append with a named word is a leader's voice like any other.* Once a loss is settled every append to that store is
+  one, until the leader's office ends. Which kinds only a leader sends stands in one list (`Message::is_a_leaders`). By
+  it a node knows for how long a range has heard no leader, and asks then whether its replica was removed (D-211).
+
+**What is sent while a re-seed is under way.** The server of one group answers with 0 as long as it has no store. It
+draws the number once the whole stream is staged and sends it first with the answer that the snapshot is installed,
+after the new store is in place. On a node with many ranges the number is drawn at the install, and every message takes
+the number of the store that stands in the node's table, 0 until the new one is there. So no number is sent before its
+store is in place. No store has the number 0: a leader that settled the loss of a placeholder says the word again with
+the number that the store then answers with.
+
+**Not done.** *A field in `AppendEntries` itself* would be in every append that says nothing of a loss. The one with a
+named word is a message of its own (`SettledAppend`), and the server makes an ordinary one of it before the core sees
+it. *A check in the core* would need the number there, which every restore and install would have to hand over.
+
+**Shown.**
+- *The digests* of the 185 families are what they were, with the switch off (run 52954154478).
+- *The frames* (`tests/names_stores.rs` of `ananke-raft`): with the switch off the bytes of the three are pinned as they
+  were, with it on they are the same body and the number, and a frame that is cut anywhere or a byte longer is refused.
+- *The rules* stand there beside the variants that break them. Planted in the code itself, each is red at its words
+  beside a green control (run 52954134864): a late yes for the store before, an answer without a number, the word for
+  the store before, and a word whose number is not written.
+- *Two losses of one node* (`sim/cores/tests.rs`), with the word for the first rebuilt store held back until the second
+  one runs, on 1,000 seeds: the second store does not take it and is told by a word of its own, and the store of
+  `WordForAnotherStoreTaken` takes it on each seed (run 52956048689).
+- *Both servers* have a test: which number a request leaves with, and what the core hears once another store stands in
+  the table. Six plants are red (runs 52955153653, 52956048689, 52965285104 and 52975252604).
+- *The sweeps with an identity,* where the switch is on (`names.rs`, `disks.rs`, `founding.rs`), and the tests of the
+  three crates are green (run 52954171601). None of the older ones comes to a settled loss. `names::rebuilt` does, on
+  1,000 seeds: node 3 builds its store anew, each append to it in the first user range names the store from then on, and
+  for 25 of the longest election timeouts it asks nobody whether a replica was removed. With the named append left out
+  of the list above it asks (run 52975252604; its row is weighed in run 52976070038).
+
+*No check got weaker,* and no rule of voting changes: a store that a re-seed rebuilt still votes for nobody (#457).
+
+---
+
+## D-313 — A random sweep runs three nodes with the settings of the program's file (D-292, D-295 to D-310)
+
+**Decided 2026-12-31** as the second half of step 5 of the program that runs real nodes (D-292).
+
+**What was missing.** Every random sweep ran settings of the simulator's own: elections after 100 to 200 ms, reads by a
+lease, a copy at each threshold. None had run those of `ananke-server node`, nor a node that starts as its do.
+
+**Decision.** `sim/own.rs`, three nodes and four clients. The seed draws what the file may say, each number at its
+default, at its least or between, and `Settings::server_config` makes the configuration, never a copy of it. The three
+have the same file, and no number above its default is run. A node starts by its file `NODE`, and the clients are the
+program's. Every time is counted in election timeouts of the file.
+- *Faults:* a node is killed, stands still with its clock or without, or is cut off; a link is cut one way; packets are
+  late, lost or doubled.
+- *Checks:* linearizability of each key; the checks of the trace that the other sweeps ask; no write takes effect of
+  which a client was told that it is not done; a log that is above four times its bounds, with something to cut, is cut
+  in time; after the last fault each client has an answer within 40 timeouts, and then the three replicas are level
+  within 20. The longest of 1,000 seeds were 24.0 and 10.2 (run 52965633728). What a start finds applied counts too,
+  since a crash can cut an apply's record (seed 3402 of run 52987277831).
+- *Each seed has an aim,* since faults drawn alone reach two things too seldom. On every third seed a node is away until
+  the two others have cut their logs past what it has; one bound of the log is at its least there. On another third the
+  node that leads stands still until another has taken a write, and then a client on its side of a split asks it for
+  that key. The last third has only what is drawn. The run waits at most 20 timeouts for what the trace says.
+
+**Why the aims.** Without them a copy was installed on 9 of 1,000 seeds (run 52957133456), and on 254 with them. Another
+node took a write behind a leader that stood still 476 times, and after that one operation was sent to the old leader,
+one in all (run 52965399626): a client that has found the new leader does not ask the old one. So one client is now on
+the old leader's side, and an old leader was asked on 333 of 1,000 seeds.
+
+**In time has no number of milliseconds.** The first form of that check allowed one timeout, a guess, and 5 of 1,000
+seeds were red on the right code, after 105 to 160 ms (run 52965633728). Their traces say why (run 52972696601): the
+node had up to 66 entries to apply, each behind a sync of the disk, and the record behind which it cuts waits behind
+them, as D-301 has it. So the check is the one of `sim/copies.rs`, by what the node did, and both sweeps read one rule
+(`copies::Did`). One number is left: the server looks at its logs in each tick, so it has two ticks of the file to ask
+for that record, 20 ms at the least. A log was due on 251 of 1,000 seeds and was cut in time each time. After a copy,
+and after a node stood still, it is due once the server goes on, and after a crash once it has grown anew. A trace made
+by hand asks for each of the three, and for each of them a planted fault is red at its words (run 52983965703).
+
+**The known-broken ways** that the sweep has to catch, on the same 200 seeds in every tier (run 52974106584). Only the
+seeds that came to the thing count, and only a run that is red with the words of the check that is meant for it.
+- `SendBeforePersist`, by the check of the commit's majority: on 199 of 200.
+- `CutsAndHasNothingToSend`, whose replicas do not end level: on 46 of the 46 where a node was away past a cut.
+- `FollowerNeverCompacts`, whose log is not cut: on 88 of the 88 where a log was due.
+- *Reads by a lease,* by linearizability: on 15 of the 67 where an old leader was asked. This is why the program answers
+  no read by a lease (D-296). Of the first 20 seeds none catches it, so 200 are run also where a tier has fewer.
+
+Four faults were planted in the code for the checks that none of these trips (runs 52972696601 and 52974106584): a
+commit that a follower hears of only with an entry, a second election that nobody may win, a client that calls an open
+write not done, and a leader that waits without end for a follower that is behind. Each is red at its check's words.
+
+**Not asked for here.** `CountOlderTermForCommit` was caught on 2 of 200 seeds, too few for a floor (D-061), and other
+sweeps catch it. `ReadTakesTheRoundUnderWay` was caught on 3 of the 67. The program's client asks first who leads, which
+takes the round. It stays with D-297's own tests. The number of waiting reads is not checked: four clients never come
+near 4,096, and D-295 tests that bound.
+
+**Floors.** Elections, reads by a round, cuts, logs that were due, copies taken and installed, flushes and both aims are
+asked for at every number of seeds. A seed that fails leaves its trace in `out/`. The five rows of the night are weighed
+on two machines (run 52976045086), and machines 1 to 26 are divided again.
+
+**Turned down.** Damage to a disk and a lost store: a piece of their own, with #495.
+
+---
+
+## D-315 — A store that was built after a loss votes again once it holds its own committed fence
+
+**Decided 2026-12-31** for #457, in step 10 of the program that runs real nodes (D-292).
+
+**Question.** A store that a re-seed built has lost what the old one had promised, so it never votes (D-035). Once two
+of a group's three stores have been rebuilt, nobody can win an election. When may such a store vote again?
+
+**Decided.** Once it holds its own committed fence, and its leader has told it so.
+- *Each store has a fence of its own,* by its number (D-042), and no longer each server one: a store that votes again
+  can be lost with a vote in it. The number 0 is no store yet and gets no fence.
+- *The word* is said once the fence is committed **and** that store has acknowledged it. A candidate that the lost store
+  voted for lacks the fence, so a majority that holds it refuses that one. One that lacks what was committed before the
+  loss is refused by the rebuilt store only if this one holds the fence.
+- *From then on* it is a store like any other, over a start and an install too. At a start it owes its longest promise.
+- *"Not known" never counts in a majority.* A follower counts if its last answer in this term had no mark, or if the
+  fence of the store that it answers from is committed. So a leader loses its office with one follower's next store on
+  its way and the third server gone, where D-049 could keep it.
+- *A change of the voters waits* for each open fence of a follower, also for that of a store it has lost since, and for
+  a follower that does not count. The second holds for two minimum election timeouts of its silence, also where a new
+  leader has not heard it yet. So a dead server does not hold up its own removal. *Open:* one that answers without a
+  store does, until it has one or is stopped (run 52993933422). No write is at risk by it.
+- *The word is a frame of its own* (kind 15). Where the rule holds, the older one (14, D-312) is not taken, and a store
+  that was told by that one is told anew: an older leader says it at the commit of the fence alone.
+- *The switch.* The rule holds only where a host sets `RaftConfig::rebuilt_stores_vote` beside `names_stores`.
+  `identity::run` sets the second alone, since the host with many ranges does not store the word yet.
+
+**Who asked whether a store was built after a loss.** Standing, a lead that is handed over, the timer that forgets a
+leader, the answer to a request for a vote and the two echoes with a promise now ask *and has not been told*. The mark
+on the disk and in a copy, the refusal of an empty store and what a start traces ask the first alone.
+
+**What it amends.** D-035: "never" ends with the word. D-212: a fence for each store, and the word waits until the store
+holds it. D-231: its second rule asks for every open fence, and for a follower that does not count. D-109: a placeholder
+has the number 0, so its fence comes with its store. D-130: a right half still takes its parent's mark.
+
+**Turned down.** *The rule that #457 proposed first,* a fence for each server and the word at its commit. It elects two
+leaders in one term with a server that was taken out, with one store lost twice, and with two lost stores of five. Under
+this rule none of the three does (`sim/cores/tests/votes_again.rs`, run 52986027660).
+
+**A mend of a check.** `commit_majority` kept a lost store's configuration. In schedule 6612 server 1 lost a store with
+a joint entry that nobody had committed, was told, and committed on its new store with a majority of its own voters. The
+check asked for both sets. Now it forgets the configuration with the store (run 52989396244).
+
+**Shown.**
+- *Random schedules* (`schedules::AGAIN`), 100,000 in each of five worlds with up to eight lost stores: none has two
+  leaders in a term, loses a committed entry or serves a stale read, and no store votes, stands or promises before a
+  word with its own committed fence behind it (run 52986010958). 42,202 leaders needed the votes of such stores, and 311
+  late answers of a lost store came after the next one's. The group went on after each (run 52984150512).
+- *They leave out* snapshots, compaction, splits and placeholders: an install on a told store has directed tests alone.
+  They lose a store only while at most a minority is silent. Without that limit 500,000 were as safe; 105,596 of them
+  ended with more than a minority silent, and what became of those was not asked (run 52993933422).
+- *Broken ways.* Of these 500,000 schedules 48,146 catch the word before the commit, 25,461 one fence for a server and
+  1,047 the word before the store holds its fence (run 52984150512). None catches a store that forgets its promise at a
+  start: beside no lease that held was there a later leader. The directed test shows the stale read (run 52987488509).
+- *Plants,* each red at its words beside a green control: six parts of the rule on the schedules (run 52986010958), whom
+  a change waits for (run 52986027660), the promise (run 52987488509), the mend of the check (run 52989396244), and the
+  frame, the late word, and the word that a one-group server keeps over a start and an install (run 52985140664).
+- *With the switch off* the digests of the 185 families are what they were (run 52987468362). The three new rows were
+  weighed at 1,000 seeds on two machines (run 52992830838).
+- *No check got weaker.* `no_vote_after_a_loss` lets a store vote after its `RaftVotesAgain`, which has a check.
+
+---
+
+_Next entry: D-316. Add one before implementing anything not covered above._

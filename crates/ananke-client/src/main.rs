@@ -4,6 +4,7 @@
 
 use std::io::{self, Write};
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -39,6 +40,10 @@ struct Cli {
     /// The nodes, as in the part [cluster.nodes] of their file: 1=127.0.0.1:7101,2=127.0.0.1:7102
     #[arg(long, value_name = "NUMBER=ADDRESS", value_delimiter = ',', value_parser = node, required = true)]
     nodes: Vec<(ServerId, SocketAddr)>,
+    /// The number of the nodes' cluster, as `ananke-server init` and a node's log print it. A node of another
+    /// one does nothing then. Without it the client goes by the cluster of the node that answers first
+    #[arg(long, value_name = "NUMBER")]
+    cluster: Option<NonZeroU64>,
     /// The address that the nodes answer to. They have to reach it.
     #[arg(long, default_value = "127.0.0.1:0")]
     bind: SocketAddr,
@@ -74,6 +79,7 @@ fn main() -> ExitCode {
     config.patience = Duration::from_secs(cli.timeout);
     // Every node of `ananke-server node` goes by its file NODE.
     config.named = true;
+    config.cluster = cli.cluster;
     let ended = RealEnv::run(|env| async move {
         let client = Client::new(env, config).await;
         let mut client = client.map_err(|error| format!("not done: {}: {error}", cli.bind))?;

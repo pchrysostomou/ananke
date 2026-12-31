@@ -12,6 +12,8 @@ use super::{Group, Store, TICK, WINDOW, ids};
 /// A leader's heartbeat is due every this many ticks.
 const HEARTBEAT: u64 = 2;
 
+mod votes_again;
+
 /// The leader before D-212.
 fn before() -> Variants {
     Variants::of(&[Variant::ReseededCountsAtOnce])
@@ -1488,4 +1490,99 @@ fn a_late_answer_of_a_lost_store_is_not_taken_for_the_next_ones() {
     group.pass(&[1, 2, 3, 4], 10 * WINDOW);
     assert!(group.has_changed_to(1, &[1, 2, 4]), "{}", group.show());
     group.verdict().unwrap();
+}
+
+/// Server 3 loses its store twice, and the word for the first rebuilt store comes to the second. Two of the draws of
+/// `seed` say who leads and how many writes there were, and two how long the word is late and whether the second
+/// store has answered before it comes. Gives whether that store took it. After its own word it votes if stores vote `again`
+/// (D-315), and the one server that is left beside it is elected.
+fn a_word_comes_to_the_next_store(
+    seed: u64,
+    again: bool,
+    variants: Variants,
+) -> Result<(), String> {
+    let mut draws = seed.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut draw = |below: u64| {
+        draws = (draws ^ (draws >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        (draws >> 33) % below
+    };
+    let all = [1, 2, 3];
+    let mut group = Group::new(&all, &[], variants);
+    (group.names, group.again) = (true, again);
+    all.iter().for_each(|&id| group.restart(id));
+    let leader = 1 + draw(2);
+    group.elect(leader, &all);
+    for write in 0..=draw(4) {
+        group.propose(leader, &format!("w{write}"));
+        group.settle(&all);
+    }
+    group.lose(3);
+    let word = |message: &Message| matches!(message, Message::SettledAppend { .. });
+    let mut held = Vec::new();
+    while held.is_empty() {
+        group.clock += TICK * HEARTBEAT;
+        group.tick(leader, HEARTBEAT);
+        group.settle_where(|_, _, message| !word(message));
+        held = group.hold(leader, 3);
+        assert!(group.events.len() < 10_000, "seed {seed}: no word goes out");
+    }
+    assert_eq!(group.words(), 0, "seed {seed}: the word is held");
+    group.lose(3);
+    for _ in 0..draw(3) {
+        group.beat(leader, &[1, 2]);
+    }
+    if draw(2) == 1 {
+        // The leader hears the second store's number, and says the word for that one from then on.
+        group.tick(leader, HEARTBEAT);
+        group.settle_where(|from, to, _| (from, to) == (leader, 3));
+        group.settle_where(|from, to, _| (from, to) == (3, leader));
+    }
+    for (from, to, message) in held {
+        group.deliver(from, to, message);
+    }
+    if group.words() > 0 || group.core(3).settled() {
+        return Err(format!(
+            "the store took the word that was for the store before it, and nobody has settled its own loss \
+             (fences {})",
+            group.fences()
+        ));
+    }
+    for _ in 0..4 {
+        group.beat(leader, &all);
+    }
+    // D-315: a store that votes again has its own fence, and one stands for both where neither store votes.
+    let fences = if again { 2 } else { 1 };
+    if !group.core(3).settled() || (group.fences(), group.words()) != (fences, 1) {
+        let (fences, words) = (group.fences(), group.words());
+        return Err(format!(
+            "the second store is not told of its own loss: fences {fences}, words {words}"
+        ));
+    }
+    // The leader is away, so the third server is elected with the vote of the second store or not at all.
+    if group.wins(3 - leader, &[3 - leader, 3]) != again {
+        return Err(format!(
+            "the second store votes and must not, or does not and must: {}",
+            group.show()
+        ));
+    }
+    group.verdict()
+}
+
+/// The word that a loss is settled is for one store (D-312): on no seed does the next store of the same server take
+/// it, and that one is told by a word of its own. The leader is the same, so its one fence stands behind both losses:
+/// the store in between has voted for nobody. Where such a store votes again (D-315) each has its own fence, and the
+/// second one's vote elects a leader. The store of `WordForAnotherStoreTaken` takes the late word on every seed.
+#[test]
+fn a_late_word_for_a_store_that_is_gone_is_not_taken_by_the_next_one() {
+    let takes = Variants::of(&[Variant::WordForAnotherStoreTaken]);
+    for (seed, again) in (0..1_000).flat_map(|seed| [(seed, false), (seed, true)]) {
+        let right = a_word_comes_to_the_next_store(seed, again, Variants::default());
+        assert_eq!(right, Ok(()), "seed {seed}, votes again: {again}");
+        let broken = a_word_comes_to_the_next_store(seed, again, takes);
+        let why = broken.expect_err("the variant takes no late word");
+        assert!(
+            why.starts_with("the store took the word that was for the store before it"),
+            "seed {seed}, votes again: {again}: {why}"
+        );
+    }
 }

@@ -43,7 +43,8 @@ leader within the timeout", is what a leader uses to step down when it loses con
 a majority (check quorum), so a leader on the wrong side of a partition stops serving. A
 server on a store a re-seed rebuilt grants no pre-vote and no vote for the rest of its
 life on that store, since the state it lost may have held a vote in a term it cannot know
-(D-035, §3).
+(D-035, §3). Under `rebuilt_stores_vote` it is silent only until its leader has told it that it
+holds its own committed fence (D-315, below).
 
 **Persistence discipline (paper Figure 2, thesis §3.8).** Current term, the vote and
 the log are durable before any message that depends on them is sent. In ananke that is
@@ -113,14 +114,37 @@ majority holds an entry that is younger than the loss. Every candidate that the 
 voted for had its log fixed before the loss, so it lacks that entry, and each majority of
 votes has a server that refuses it. From then on the follower counts as any other does.
 
-The leader then says so, with `settled` on its `AppendEntries` to that follower. The
+The leader then says so, with `settled` on its `AppendEntries` to that follower. Where the
+messages name stores (`names_stores`, D-312), that append names the store whose loss it is, by
+the number that the leader heard from the follower, and a store with another number takes the
+append without the word. The
 follower takes the word only from the leader of its own term, stores it beside its
 quarantine in the batch that stores the term, and answers without the mark from then on. No
 later leader needs a fence for that store. The follower stays quarantined: the word says
 that the lost vote is harmless and not what it was. The word belongs to the store. A
 restart keeps it and so does an install into that store, and the next store that a re-seed
 builds starts without it. A leader remembers no fence beyond its term, and none for a server
-that a change of the voters brings back. Until the fence is committed, and while no majority
+that a change of the voters brings back.
+
+*A rebuilt store votes again* where a host sets `rebuilt_stores_vote` beside `names_stores`
+(D-315); without both nothing of this paragraph holds. The leader then says the word only once
+the fence is committed **and** that store holds it (`matched`), in an append of its own kind
+that says so. The store that takes it traces `RaftVotesAgain` and is a store like any other from
+then on: it votes, stands, confirms and promises, and it keeps that over a start and over an
+install. At a start it owes the longest promise, as each voter does (D-215). Both halves are
+needed. A candidate that the lost store voted for lacks the fence, so a majority that holds the
+fence refuses it; and one that lacks what was committed before the loss is refused by the store
+itself only when that store holds the fence. Such a store may have voted before it is lost too,
+so each store of a follower has a fence of its own, by its number. A follower that answers with
+the number 0 has no store yet and gets no fence. A follower counts for commit and for check
+quorum if its last answer in this term had no mark or if the fence of the store that it answers
+from is committed; one of which the leader knows neither does not count. A change of the voters
+waits for every open fence, whichever store of the follower it is for, and for a follower that
+does not count, unless that one has been silent for twice the minimum election timeout: a server
+that is gone does not hold up the change that takes it out. So a leader whose follower has just
+lost a store that voted loses its office if no other majority answers it.
+
+The rest of this section holds under both rules. Until the fence is committed, and while no majority
 can form without the follower, its leader commits nothing. So a group of three whose third
 server is away waits for that server: the lost vote and that server's could together have
 elected somebody (D-212).
@@ -238,8 +262,8 @@ pre-vote, a candidate that reached a real election already has a majority that h
 heard. A vote request marked as a leadership transfer (thesis §3.10) is the one
 exception, since the leader asked for it: `TimeoutNow` makes the target campaign at
 once without a pre-vote, and the sweep uses it to hand leadership to the server with
-the slowest clock, the only way such a server ever leads. A server on a re-seeded store
-makes no promise (D-035): its responses echo zero, and the leader counts such a
+the slowest clock, the only way such a server ever leads. A server on a re-seeded store that
+does not vote again (D-315) makes no promise (D-035): its responses echo zero, and the leader counts such a
 response for nothing in the lease or a read-index round, since that server grants votes
 to nobody and a vote majority need not cross it. A leader whose followers' latest answers
 leave it no majority refuses the reads no lease covers (above, D-129).
@@ -735,6 +759,7 @@ nodes in the scenario that drives it, and a core's events carry the range its
 | `RaftReseeded` | a server starts on a store a re-seed rebuilt (D-035) | — |
 | `RaftFenced` | a leader puts a fence behind a follower's loss: it appends a no-op at `index` in the same step and counts the follower in no majority before that is committed (§1, D-212). Once for a follower in a leader's term, and once more for a server that a change of the voters brings back | `term`, `follower`, `index` |
 | `RaftReseedSettled` | a rebuilt store took its leader's word that its loss is settled, and the word is durable (§1, D-212). At most once for a store | `term`: that leader's |
+| `RaftVotesAgain` | that word said too that the store holds its own committed fence, so it votes from now on (§1, D-315) | `term`: that leader's, `last_index` |
 | `RaftAdopted` | a server adopted a completed install at its start (D-041) | — |
 | `RaftProgressReset` | a leader forgot a follower's progress on a new store incarnation (D-042) | `follower`, `incarnation` |
 | `RaftSnapshotStreams` | a leader opened a snapshot stream (D-043) | `to`, `streams` |
@@ -1018,7 +1043,7 @@ this section describes and which the entry decides (Stage A item 6, Q5 and Q40).
 |---|---|
 | `0 / g / 0 / hard` | current term, vote |
 | `0 / g / 0 / applied` | the applied index |
-| `0 / g / 0 / reseeded` | present on a store whose history a re-seed rebuilt, carried by every later install on it: the quarantine (§3, D-035). `1`, or `2` once a leader has told the store that its loss is settled (§1, D-212); only the presence says quarantined |
+| `0 / g / 0 / reseeded` | present on a store whose history a re-seed rebuilt, carried by every later install on it: the quarantine (§3, D-035). `1`, or `2` once a leader has told the store that its loss is settled (§1, D-212), or `3` once one has told it that it holds its fence too and votes again (D-315): where stores vote again, a `2` reads as not told; only the presence says quarantined |
 | `0 / g / 0 / incarnation` | the store incarnation (§1, D-042) |
 | `0 / g / 1 / <index: u64 BE>` | the entry: term, payload |
 | `0 / g / 2 / config` | the latest configuration entry's index and content |
@@ -1155,7 +1180,8 @@ term is not below the stream's: SHARD.md §5, D-211); its answer that
 the snapshot is installed carries that incarnation, and the server starts again on the
 adopted store: the adoption, the marker, the open and a new incarnation. A crash before
 the staged `CURRENT` is written leaves the lost mark, and the next start refuses again.
-On the rebuilt store the server is quarantined for good (D-035): it replicates and
+On the rebuilt store the server is quarantined for good (D-035), or until it votes again where
+the group's stores do (§1, D-315). As long as it is, it replicates and
 applies, and counts for commit majorities behind its fence, but grants no vote and no
 pre-vote, never campaigns and makes no lease promise, across any number of restarts and
 any later install on that history, since the state it lost may have included a vote. So it
@@ -1191,7 +1217,13 @@ responses a follower's store answers for, `AppendEntriesResponse` and
 server on the way out like the clock (§1, D-042). `AppendEntriesResponse` has three flags in
 one byte: success, the refused mark (D-087) and the re-seeded mark (D-212). An
 `AppendEntries` that says `settled` is a frame of a kind of its own, 10, with the body of
-kind 5, so no frame of a group without a re-seed changes (D-212). The wire form is one frame:
+kind 5, so no frame of a group without a re-seed changes (D-212). Under `names_stores`, which a
+program that runs real nodes sets, a `RequestVote` ends with the number of the store that asks
+(kind 12), the server stamps it like an answer's, and the `RequestVoteResponse` gives it back,
+a placeholder's too (kind 13): the asker counts no answer with another number and none without
+one. The append with the word ends with the number of the store that it is for (kind 14, or 15
+where the word says too that this store holds its fence and votes again, D-315). Each
+is the frame of before and 8 bytes; a pre-vote names no store (D-312). The wire form is one frame:
 `kind: u8 | from: u64 | term: u64 | fields` (D-053). A fixed-width field is written
 bare, and a variable-length one, a file name or a chunk's data, after its `u32` length;
 entries are `count: u32 | (term: u64 | index: u64 | payload)*`, a payload a `u8` tag
@@ -1495,6 +1527,9 @@ no known-buggy variant: its crash test,
 | `HeartbeatAtTheReadsReadingCounts` | §1: a read's time is more than what any append carries that left before the read came (D-297); the variant gives a read that comes while no round is under way what the clock reads, the core as a review found it | linearizability: a read misses a write on 1 000 of 1 000 seeds on one group and on 1 000 on the node, `lease::stood_still_after_a_heartbeat`; the random schedules of the cores (`sim/tests/cores.rs`): a stale read; and a directed schedule in `crates/ananke-raft/tests/lease.rs` | a heartbeat that a tick sends, whose answer is late, a leader whose machine and clock stand still from that moment on, and a read at the reading at which they go on, while its successor has answered a write |
 | `ReadMissesItsOwnRound` | §1: an append carries the time of the latest read (D-297); the variant's carries the clock's reading alone, as from a server that puts its clock over what the core said | the time that a read takes: the round that began for it does not confirm it, and the next heartbeat does, on 1 000 of 1 000 seeds on one group and on 1 000 on the node, `lease::read_by_its_round`. No answer is wrong, so no other check of a server's run names it. In a core alone the check `a confirmed read waits` of `sim/cores.rs` does, on 2 292 of 6 000 random schedules | a read that no lease answers, at a leader to which nothing happens |
 | `CutsAndHasNothingToSend` | §1, copies on demand (D-301): a leader takes a snapshot when a follower needs one; the variant cuts its log by a record and takes none | a follower that was away for longer than the log reaches never comes back: `crates/ananke-raft/tests/copies.rs` on cores, `tests/snapshot.rs` beside it on the server of one group, and `sim/tests/copies.rs` on the node | with `copies_on_demand` off, where nothing differs |
+| `VoteForAnotherStoreCounts` | §1, names of stores (D-312): a candidate counts only the answer that gives its own store's number back; the variant counts a yes that was said to the store that the node had before | the rule on the message itself, `crates/ananke-raft/tests/names_stores.rs`: a late yes for the store before counts | with `names_stores` off, where nothing differs |
+| `VoteForNoStoreCounts` | the same rule; the variant counts a yes that names no store | the same tests: an answer without a number counts | the same |
+| `WordForAnotherStoreTaken` | §1, names of stores (D-312): a store takes the word that its loss is settled only where the word names it; the variant takes any | the same tests, and the scenario of two losses in `sim/cores/tests.rs`, on each of 1 000 seeds: the store took the word that was for the store before it | the same |
 | `ReplacedEngineWorksOn` | the engine of a store that an install replaces ends its work before the adoption (§1, D-303, #463); the variant lets it go on in the directory of the new store, as the server of one group did before. It is a rule of the loop, and the core ignores the variant. A node with ranges installs into the engine that it has, and replaces none | directed runs, `crates/ananke-raft/tests/retaken.rs`: the next open refuses the installed store, or `run` ends on a sound disk; and where one operation of the old engine takes long, the installed store lacks what was acknowledged behind it, or the store from before the install is in force, and nothing says so. The engine of a refused store does the same harm. No sweep sees the variant: in none of them is an engine at work at an install (D-303) | a follower whose engine flushes or merges tables when its install is made; for the two silent cases one operation of the disk that takes longer than the others; for a refused store one that the open has written to before it refuses |
 | `FailedOpenIsLoss` | §3: only what the store or its engine recognises is lost state, and every other error ends the start (D-304, #467); the variant takes each error of the open for the loss of the store, and leaves a first marker that is cut short, as both servers did before. It is a rule of the start, and the core ignores the variant | directed runs that refuse each operation of a start once, `crates/ananke-raft/tests/failed_open.rs` and `crates/ananke-shard/src/server/failed_open_tests.rs`: the store is marked lost and refused at the next start too, a node with ranges goes on with an empty engine, and three servers that each meet one refused read lose every write that was acknowledged. No sweep sees the variant, since none refuses an operation of a start (D-304) | a store with tables and a log, and one operation of its open that the disk refuses |
 

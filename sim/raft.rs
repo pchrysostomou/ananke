@@ -2924,6 +2924,7 @@ fn replica_of(event: &TraceEvent) -> Option<u64> {
         // D-212: a re-seeded follower counts behind a fence.
         | TraceEvent::RaftFenced { server, .. }
         | TraceEvent::RaftReseedSettled { server, .. }
+        | TraceEvent::RaftVotesAgain { server, .. }
         | TraceEvent::RaftSnapshotDeleted { server, .. }
         | TraceEvent::RaftSnapshotReused { server, .. }
         | TraceEvent::RaftSnapshotStreams { server, .. }
@@ -3724,6 +3725,7 @@ pub fn range_of(event: &TraceEvent) -> Option<u64> {
         // D-212: a re-seeded follower counts behind a fence.
         | TraceEvent::RaftFenced { range, .. }
         | TraceEvent::RaftReseedSettled { range, .. }
+        | TraceEvent::RaftVotesAgain { range, .. }
         | TraceEvent::RaftSnapshotDeleted { range, .. }
         | TraceEvent::RaftSnapshotReused { range, .. }
         | TraceEvent::RaftSnapshotStreams { range, .. }
@@ -3929,6 +3931,18 @@ pub fn payload_is_well_formed(records: &[TraceRecord], hosted: &[u64]) -> Result
     Ok(())
 }
 
+/// What a payload carries behind the head that a node which knows who it is puts before each packet, or all
+/// of it where there is no head. Whether the receiver took the packet, or dropped it for what the head says,
+/// is not seen here.
+// D-308
+#[track_caller]
+pub(crate) fn behind_the_head(payload: &Payload) -> Bytes {
+    match Head::read(payload.bytes()) {
+        Read::Whole(head, body) if head.kind == Kind::Carried => body,
+        _ => payload.bytes().clone(),
+    }
+}
+
 /// The messages one delivered payload carries, each with the range it is about.
 ///
 /// A one-group server's frame is one message of [`SINGLE_GROUP`]; a node's frame is
@@ -3938,12 +3952,7 @@ pub fn payload_is_well_formed(records: &[TraceRecord], hosted: &[u64]) -> Result
 #[must_use]
 #[track_caller]
 pub fn messages_of(payload: &Payload) -> Vec<(u64, Message)> {
-    // D-308: a node that knows who it is puts a head before the packet. Whether the receiver took it, or
-    // dropped it for what the head says, is not seen here.
-    let payload = &match Head::read(payload.bytes()) {
-        Read::Whole(head, body) if head.kind == Kind::Carried => body,
-        _ => payload.bytes().clone(),
-    };
+    let payload = &behind_the_head(payload);
     // The one-group frame is tried first, and the order is not a preference: the two
     // codecs' first bytes collide. A batch frame's version is 1 and `ananke-raft`'s
     // tag 1 is a pre-vote, so a pre-vote frame — 33 bytes of `1 | from | term |

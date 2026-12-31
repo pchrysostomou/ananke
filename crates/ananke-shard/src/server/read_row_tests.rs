@@ -50,6 +50,7 @@ impl Leader {
                     config: None,
                     compact_to: None,
                     settled: false,
+                    votes_again: false,
                 };
                 store.persist(&elected).await.expect("its first entry");
                 for index in 1..=16 {

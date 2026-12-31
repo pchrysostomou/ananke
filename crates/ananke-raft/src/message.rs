@@ -15,6 +15,7 @@ use std::io;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use moirae_trace::Json;
 
+use crate::core::{RaftConfig, Variant};
 use crate::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 
 /// The store incarnation of an answer that a replica gives as if it had no store, although it has
@@ -22,6 +23,19 @@ use crate::types::{Configuration, Entry, Index, Payload, ServerId, Term};
 /// The server puts 0 in its place on the way out, where any other answer gets the store's own.
 // D-276
 pub const NO_STORE: u64 = u64::MAX;
+
+/// The number of a store, as the three messages have it that say which store they are for: a request for a
+/// vote, its answer, and the append with the word that a loss is settled ([`RaftConfig::names_stores`]).
+///
+/// It is the number that `incarnation` carries in an answer to an append (RAFT.md §3): each store that a
+/// re-seed built has drawn one of its own. A node's `NODE` file and the head of its packets carry another
+/// number, which is the disk's and which a re-seed keeps, so one disk can have two of these after each other.
+/// This one has a type, and the compiler lets neither stand for the other.
+///
+/// [`RaftConfig::names_stores`]: crate::core::RaftConfig::names_stores
+// D-312: a vote, its answer and the word name the store that they are for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Incarnation(pub u64);
 
 /// A message of the protocol. Every one carries the sender's current term, or for a
 /// pre-vote the term the sender would start.
@@ -58,6 +72,11 @@ pub enum Message {
         last_term: Term,
         /// Whether the leader asked for this election.
         transfer: bool,
+        /// The store that asks, where the messages name stores. The core sets it to 0 and the server
+        /// puts its store's number there on the way out, as it does with `incarnation` in an answer. The
+        /// frame's kind says whether it is there, and without it the frame is what it was.
+        // D-312
+        asker: Option<Incarnation>,
     },
     /// The answer to a vote request.
     RequestVoteResponse {
@@ -65,6 +84,10 @@ pub enum Message {
         term: Term,
         /// Whether the vote was granted.
         granted: bool,
+        /// The request's `asker`, given back, with a yes and with a no. A candidate that named its store
+        /// takes no answer without the number, and none with another one ([`Message::heard_by`]).
+        // D-312
+        asker: Option<Incarnation>,
     },
     /// Figure 2's AppendEntries, a heartbeat when `entries` is empty.
     AppendEntries {
@@ -94,6 +117,30 @@ pub enum Message {
         /// follower that sets the mark is ever sent one.
         // D-212: a re-seeded follower counts behind a fence.
         settled: bool,
+    },
+    /// [`AppendEntries`](Self::AppendEntries) with the word that a loss is settled, for one store, where the
+    /// messages name stores. A core sends it and none takes it: the server on whose store it comes in makes
+    /// an AppendEntries of it, with the word if the store is the one that is named and without it if it is
+    /// another one ([`Message::heard_by`]).
+    // D-312: a vote, its answer and the word name the store that they are for.
+    SettledAppend {
+        /// The store whose loss is settled: the number that the leader has heard from this follower.
+        store: Incarnation,
+        /// Whether the leader says too that this store holds the fence itself (D-315), so that it may vote. A leader
+        /// that goes by the rule before looks only whether the fence is committed.
+        holds: bool,
+        /// As in an AppendEntries, like the five after it.
+        term: Term,
+        /// See above.
+        prev_index: Index,
+        /// See above.
+        prev_term: Term,
+        /// See above.
+        entries: Vec<Entry>,
+        /// See above.
+        commit: Index,
+        /// See above.
+        sent: u64,
     },
     /// The answer to AppendEntries. `prev_index` is the request's, so the leader
     /// can tell a rejection of its outstanding probe from a stale one; `match_index`
@@ -324,10 +371,28 @@ impl Message {
             | Message::RequestVote { term, .. }
             | Message::RequestVoteResponse { term, .. }
             | Message::AppendEntries { term, .. }
+            | Message::SettledAppend { term, .. }
             | Message::AppendEntriesResponse { term, .. }
             | Message::InstallSnapshot { term, .. }
             | Message::InstallSnapshotResponse { term, .. }
             | Message::TimeoutNow { term } => *term,
+        }
+    }
+
+    /// Whether only the leader of a term sends this, so that a replica that gets it has heard a leader.
+    #[must_use]
+    pub fn is_a_leaders(&self) -> bool {
+        match self {
+            Message::AppendEntries { .. }
+            | Message::SettledAppend { .. }
+            | Message::InstallSnapshot { .. }
+            | Message::TimeoutNow { .. } => true,
+            Message::PreVote { .. }
+            | Message::PreVoteResponse { .. }
+            | Message::RequestVote { .. }
+            | Message::RequestVoteResponse { .. }
+            | Message::AppendEntriesResponse { .. }
+            | Message::InstallSnapshotResponse { .. } => false,
         }
     }
 
@@ -339,7 +404,7 @@ impl Message {
             Message::PreVoteResponse { .. } => "pre-vote-response",
             Message::RequestVote { .. } => "request-vote",
             Message::RequestVoteResponse { .. } => "request-vote-response",
-            Message::AppendEntries { .. } => "append-entries",
+            Message::AppendEntries { .. } | Message::SettledAppend { .. } => "append-entries",
             Message::AppendEntriesResponse { .. } => "append-entries-response",
             Message::TimeoutNow { .. } => "timeout-now",
             Message::InstallSnapshot { .. } => "install-snapshot",
@@ -368,12 +433,116 @@ impl Message {
         )
     }
 
+    /// This append with the word that a loss is settled, for the store `store` alone. Any other message is what
+    /// it was.
+    // D-312
+    pub(crate) fn for_store(self, store: Incarnation, holds: bool) -> Self {
+        match self {
+            Message::AppendEntries {
+                term,
+                prev_index,
+                prev_term,
+                entries,
+                commit,
+                sent,
+                settled: true,
+            } => Message::SettledAppend {
+                store,
+                holds,
+                term,
+                prev_index,
+                prev_term,
+                entries,
+                commit,
+                sent,
+            },
+            other => other,
+        }
+    }
+
+    /// This append as an AppendEntries, with the word or without it. Any other message is what it was.
+    // D-312
+    pub(crate) fn with_the_word(self, settled: bool) -> Self {
+        match self {
+            Message::AppendEntries {
+                term,
+                prev_index,
+                prev_term,
+                entries,
+                commit,
+                sent,
+                ..
+            }
+            | Message::SettledAppend {
+                term,
+                prev_index,
+                prev_term,
+                entries,
+                commit,
+                sent,
+                ..
+            } => Message::AppendEntries {
+                term,
+                prev_index,
+                prev_term,
+                entries,
+                commit,
+                sent,
+                settled,
+            },
+            other => other,
+        }
+    }
+
+    /// What the core hears of this message on a server that runs on the store `mine`: nothing of an answer to a
+    /// request for a vote that another store sent, and an append without its word where the word is for another
+    /// store. The server asks where it takes the message out of its inbox, since the core does not know the number
+    /// of its store, and since a message can wait there while another store takes the place of the one that it came
+    /// to. A message that waits after that, behind a persist or a held range, goes with its core when the store
+    /// changes. `mine` is looked up only for a message that says something of a store.
+    ///
+    /// Where the messages name stores ([`RaftConfig::names_stores`]), one without a number says nothing of this
+    /// store: such an answer is dropped, and such a word is not taken. Where they do not, each message without a
+    /// number is heard as it is.
+    // D-312: a vote, its answer and the word name the store that they are for.
+    #[must_use]
+    pub fn heard_by(self, config: &RaftConfig, mine: impl FnOnce() -> u64) -> Option<Self> {
+        let has = |variant| config.variants.contains(variant);
+        match &self {
+            Message::RequestVoteResponse { asker, .. } if config.names_stores => {
+                let counts = match asker {
+                    None => has(Variant::VoteForNoStoreCounts),
+                    Some(asker) => {
+                        has(Variant::VoteForAnotherStoreCounts) || *asker == Incarnation(mine())
+                    }
+                };
+                counts.then_some(self)
+            }
+            Message::AppendEntries { settled: true, .. } if config.names_stores => {
+                Some(self.with_the_word(false))
+            }
+            Message::SettledAppend { store, holds, .. } => {
+                let mine = has(Variant::WordForAnotherStoreTaken) || *store == Incarnation(mine());
+                // D-315: where the word gives the vote back, one that says less is not taken.
+                let enough = *holds || !config.votes_again();
+                Some(self.with_the_word(mine && enough))
+            }
+            _ => Some(self),
+        }
+    }
+
     fn tag(&self) -> u8 {
         match self {
             Message::PreVote { .. } => 1,
             Message::PreVoteResponse { .. } => 2,
-            Message::RequestVote { .. } => 3,
-            Message::RequestVoteResponse { .. } => 4,
+            Message::RequestVote { asker: None, .. } => 3,
+            Message::RequestVoteResponse { asker: None, .. } => 4,
+            // D-312: the bodies of the kinds 3, 4 and 10, and the number of a store behind them.
+            Message::RequestVote { asker: Some(_), .. } => 12,
+            Message::RequestVoteResponse { asker: Some(_), .. } => 13,
+            Message::SettledAppend { holds: false, .. } => 14,
+            // D-315: the same body, from a leader that knows that this store holds its fence.
+            Message::SettledAppend { holds: true, .. } => 15,
             Message::AppendEntries { settled: false, .. } => 5,
             // D-212: the same body as kind 5, from a leader that has settled the receiver's
             // loss.
@@ -592,16 +761,19 @@ impl Frame {
                 last_index,
                 last_term,
                 transfer,
+                asker,
                 ..
             } => {
                 out.put_u64_le(*last_index);
                 out.put_u64_le(*last_term);
                 out.put_u8(u8::from(*transfer));
+                put_store(&mut out, *asker);
             }
             Message::TimeoutNow { .. } => {}
-            Message::PreVoteResponse { granted, .. }
-            | Message::RequestVoteResponse { granted, .. } => {
+            Message::PreVoteResponse { granted, .. } => out.put_u8(u8::from(*granted)),
+            Message::RequestVoteResponse { granted, asker, .. } => {
                 out.put_u8(u8::from(*granted));
+                put_store(&mut out, *asker);
             }
             Message::AppendEntries {
                 prev_index,
@@ -616,6 +788,22 @@ impl Frame {
                 out.put_u64_le(*commit);
                 out.put_u64_le(*sent);
                 put_entries(&mut out, entries);
+            }
+            Message::SettledAppend {
+                store,
+                prev_index,
+                prev_term,
+                entries,
+                commit,
+                sent,
+                ..
+            } => {
+                out.put_u64_le(*prev_index);
+                out.put_u64_le(*prev_term);
+                out.put_u64_le(*commit);
+                out.put_u64_le(*sent);
+                put_entries(&mut out, entries);
+                put_store(&mut out, Some(*store));
             }
             Message::AppendEntriesResponse {
                 success,
@@ -714,7 +902,7 @@ impl Frame {
             Ok(bytes.split_to(len))
         };
         let message = match tag {
-            1 | 3 => {
+            1 | 3 | 12 => {
                 let last_index = u64_field(&mut bytes)?;
                 let last_term = u64_field(&mut bytes)?;
                 if tag == 1 {
@@ -732,16 +920,21 @@ impl Frame {
                         1 => true,
                         _ => return Err(bad("frame malformed")),
                     };
+                    let asker = match tag {
+                        12 => Some(Incarnation(u64_field(&mut bytes)?)),
+                        _ => None,
+                    };
                     Message::RequestVote {
                         term,
                         last_index,
                         last_term,
                         transfer,
+                        asker,
                     }
                 }
             }
             7 => Message::TimeoutNow { term },
-            2 | 4 => {
+            2 | 4 | 13 => {
                 if bytes.is_empty() {
                     return Err(bad("frame torn"));
                 }
@@ -753,23 +946,44 @@ impl Frame {
                 if tag == 2 {
                     Message::PreVoteResponse { term, granted }
                 } else {
-                    Message::RequestVoteResponse { term, granted }
+                    let asker = match tag {
+                        13 => Some(Incarnation(u64_field(&mut bytes)?)),
+                        _ => None,
+                    };
+                    Message::RequestVoteResponse {
+                        term,
+                        granted,
+                        asker,
+                    }
                 }
             }
-            5 | 10 => {
+            5 | 10 | 14 | 15 => {
                 let prev_index = u64_field(&mut bytes)?;
                 let prev_term = u64_field(&mut bytes)?;
                 let commit = u64_field(&mut bytes)?;
                 let sent = u64_field(&mut bytes)?;
                 let entries = get_entries(&mut bytes)?;
-                Message::AppendEntries {
-                    term,
-                    prev_index,
-                    prev_term,
-                    entries,
-                    commit,
-                    sent,
-                    settled: tag == 10,
+                if tag >= 14 {
+                    Message::SettledAppend {
+                        holds: tag == 15,
+                        store: Incarnation(u64_field(&mut bytes)?),
+                        term,
+                        prev_index,
+                        prev_term,
+                        entries,
+                        commit,
+                        sent,
+                    }
+                } else {
+                    Message::AppendEntries {
+                        term,
+                        prev_index,
+                        prev_term,
+                        entries,
+                        commit,
+                        sent,
+                        settled: tag == 10,
+                    }
                 }
             }
             6 => {
@@ -860,6 +1074,14 @@ impl Frame {
             return Err(bad("frame has trailing bytes"));
         }
         Ok(Self { from, message })
+    }
+}
+
+/// The number of a store at the end of a frame, where there is one. The frame's kind says whether there is.
+// D-312
+fn put_store(out: &mut BytesMut, store: Option<Incarnation>) {
+    if let Some(Incarnation(number)) = store {
+        out.put_u64_le(number);
     }
 }
 
@@ -969,21 +1191,32 @@ pub fn studio(payload: &[u8]) -> Json {
             last_index,
             last_term,
             transfer,
+            asker,
             ..
         } => {
             fields.push(("lastIndex", int(*last_index)));
             fields.push(("lastTerm", int(*last_term)));
             fields.push(("transfer", Json::Bool(*transfer)));
+            fields.extend(asker.map(|asker| ("asker", int(asker.0))));
         }
         Message::TimeoutNow { .. } => {}
-        Message::PreVoteResponse { granted, .. } | Message::RequestVoteResponse { granted, .. } => {
+        Message::PreVoteResponse { granted, .. } => {
             fields.push(("granted", Json::Bool(*granted)));
+        }
+        Message::RequestVoteResponse { granted, asker, .. } => {
+            fields.push(("granted", Json::Bool(*granted)));
+            fields.extend(asker.map(|asker| ("asker", int(asker.0))));
         }
         Message::AppendEntries {
             prev_index,
             entries,
             commit,
-            settled,
+            ..
+        }
+        | Message::SettledAppend {
+            prev_index,
+            entries,
+            commit,
             ..
         } => {
             fields.push(("prevIndex", int(*prev_index)));
@@ -995,8 +1228,19 @@ pub fn studio(payload: &[u8]) -> Json {
             fields.push(("commit", int(*commit)));
             // Carried only when set, as `refused` and `reseeded` are below.
             // D-212: a re-seeded follower counts behind a fence.
-            if *settled {
-                fields.push(("settled", Json::Bool(true)));
+            match &frame.message {
+                Message::AppendEntries { settled: true, .. } => {
+                    fields.push(("settled", Json::Bool(true)));
+                }
+                // D-312
+                Message::SettledAppend { store, holds, .. } => {
+                    fields.push(("settled", Json::Bool(true)));
+                    if *holds {
+                        fields.push(("holds", Json::Bool(true)));
+                    }
+                    fields.push(("store", int(store.0)));
+                }
+                _ => {}
             }
         }
         Message::AppendEntriesResponse {
@@ -1091,11 +1335,13 @@ mod tests {
                 last_index: 7,
                 last_term: 2,
                 transfer: true,
+                asker: None,
             },
             Message::TimeoutNow { term: 3 },
             Message::RequestVoteResponse {
                 term: 3,
                 granted: false,
+                asker: None,
             },
             Message::AppendEntries {
                 term: 3,

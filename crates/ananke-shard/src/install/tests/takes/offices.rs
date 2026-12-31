@@ -314,6 +314,7 @@ fn a_chunk_of_a_term_below_the_replicas_is_dropped_and_the_next_offices_goes_on(
             config: None,
             compact_to: None,
             settled: false,
+            votes_again: false,
         };
         to.persist(&promised).await.expect("a persist");
         let answer = arriving(&env, &heard).await;
@@ -463,6 +464,7 @@ async fn over_a_lost_store<E: Environment>(
             config: None,
             compact_to: None,
             settled: false,
+            votes_again: false,
         };
         from.persist(&promised).await.expect("a persist");
         if anew != lost.back {
@@ -472,6 +474,7 @@ async fn over_a_lost_store<E: Environment>(
                 tail: Vec::new(),
                 quarantined: true,
                 settled: false,
+                votes_again: false,
                 incarnation: 77,
             };
             let voters = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
@@ -603,6 +606,7 @@ async fn stands_in<E: Environment>(store: &RaftStore<E>, term: Term) {
         config: None,
         compact_to: None,
         settled: false,
+        votes_again: false,
     };
     store.persist(&persist).await.expect("a persist");
 }

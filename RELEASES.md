@@ -10,6 +10,19 @@ story of each phase in its [devlog](docs/devlog).
   `crates/ananke-server/node.toml` is the sample file: each key with its default, and what each exit code means. It is to try,
   and not for real data. Nothing on the way between nodes is encrypted, and a node asks nobody who he is. So it takes local
   addresses only, unless its file says otherwise.
+- **A person founds a cluster once, and a node on an empty disk waits.** `ananke-server init` founds a cluster of three
+  nodes. From then on each node has a file on its disk that says who it is, and each packet says which store sends it. A node
+  that finds nothing on its disk founds nothing, votes for nobody, and says so in its log. Up to 0.4.0 such a node takes
+  itself for a new one, and a write that a client was told is done can be lost
+  ([#43](https://github.com/pchrysostomou/ananke/issues/43)). A program of your own that runs `ananke_shard::server::run`
+  has this only where it gives the node an identity. Still open: a node of `ananke-server` whose disk is lost cannot be
+  filled again ([#459](https://github.com/pchrysostomou/ananke/issues/459)), and one that goes on from an older copy of its
+  disk is not stopped ([#460](https://github.com/pchrysostomou/ananke/issues/460)).
+- **A leader copies a range only for a node that needs the copy, and a log has a bound on its bytes.** Up to 0.4.0 it copies at
+  each `snapshot_threshold` entries, needed or not, and meanwhile no range of that node applies anything
+  ([#461](https://github.com/pchrysostomou/ananke/issues/461)). With `ananke-server node` a log is due to be cut at 4,096
+  entries or 8 MiB, whichever comes first, and a leader keeps up to four times as much for a node that lags. A program of
+  your own turns this on with `copies_on_demand` and `log_bytes` of `RaftConfig`.
 - **A node refuses a key above 4 KiB and a value above 128 KiB,** with the new answer `SplitRefusal::TooLarge`. That holds for
   each program that runs `ananke_shard::server::run`
   ([#454](https://github.com/pchrysostomou/ananke/issues/454)).
@@ -24,6 +37,8 @@ story of each phase in its [devlog](docs/devlog).
   read that waits, however many they are.
 
 ## 0.4.0: many ranges on one cluster
+
+_31 December 2026, the tag `v0.4.0`, on crates.io._
 
 This release ends Phase 3. Up to 0.3.0 the key-value store was one Raft group. Now the keyspace is cut into ranges, each
 with a Raft group of its own, and a node holds many of them on one socket, one ticker and one storage engine. It is a
@@ -47,7 +62,8 @@ read what a store of 0.3.0 holds, as the next section says. The versions on crat
 have no Raft in them and neither of these faults. But 0.2.0 has one of its own that can lose data, and 0.3.0 has it too: an
 open that cannot read a table once goes on without it, and the next flush loses it for good
 ([#468](https://github.com/pchrysostomou/ananke/issues/468)). The issue says what to do with a store of 0.2.0 until you
-change to this release.
+change to this release. For this fault `ananke-storage` 0.2.0 was withdrawn from crates.io on 31 December 2026: no new
+project gets it, and one that has it in its `Cargo.lock` still builds.
 
 ### Before you update
 

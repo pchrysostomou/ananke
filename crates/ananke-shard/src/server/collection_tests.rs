@@ -211,7 +211,11 @@ fn elected(core: Raft, by: &[u64]) -> Raft {
     let granted = true;
     for message in [
         Message::PreVoteResponse { term, granted },
-        Message::RequestVoteResponse { term, granted },
+        Message::RequestVoteResponse {
+            term,
+            granted,
+            asker: None,
+        },
     ] {
         for &from in by {
             core.step(Input::Message {
@@ -1720,6 +1724,7 @@ fn a_host_collects_on_a_durable_append_under_the_variant_alone() {
                 config: Some((1, voters)),
                 compact_to: None,
                 settled: false,
+                votes_again: false,
             };
             let mut writing = host.persist(held.range, persist);
             let early = std::future::poll_fn(|cx| {
@@ -2146,7 +2151,11 @@ fn a_second_proposal_of_a_write_does_not_make_the_server_forget_the_first() {
         let granted = true;
         for message in [
             Message::PreVoteResponse { term: 3, granted },
-            Message::RequestVoteResponse { term: 3, granted },
+            Message::RequestVoteResponse {
+                term: 3,
+                granted,
+                asker: None,
+            },
         ] {
             for from in [4, 5] {
                 core.step(Input::Message {

@@ -655,6 +655,7 @@ fn a_quarantined_server_grants_nothing_campaigns_never_and_promises_nothing() {
             last_index: 100,
             last_term: 1,
             transfer: false,
+            asker: None,
         },
         now: 0,
     });
@@ -887,6 +888,7 @@ async fn build_leader(env: &SimEnv) -> (Arc<RaftStore<SimEnv>>, PathBuf) {
             config: Some((6, grown)),
             compact_to: None,
             settled: false,
+            votes_again: false,
         })
         .await
         .unwrap();
@@ -1028,6 +1030,7 @@ fn an_install_carries_the_receivers_identity_and_is_adopted_at_open() {
                 quarantined: true,
                 incarnation: 9,
                 settled: true,
+                votes_again: false,
             };
             assembler.finish(&staged, &repair).await.unwrap();
             assert!(adopt_staged(&env, Path::new("/follower")).await.unwrap());
@@ -1228,6 +1231,7 @@ async fn build_follower(env: &SimEnv) {
             config: None,
             compact_to: None,
             settled: false,
+            votes_again: false,
         })
         .await
         .unwrap();
@@ -1305,6 +1309,7 @@ fn a_crash_inside_the_adoption_leaves_a_store_and_the_next_start_adopts() {
                     // (D-042).
                     incarnation: 1,
                     settled: false,
+                    votes_again: false,
                 };
                 assembler.finish(&staged, &repair).await.unwrap();
             })
@@ -1421,6 +1426,7 @@ async fn install_staged(env: &SimEnv) {
             config: None,
             compact_to: None,
             settled: false,
+            votes_again: false,
         };
         store.persist(&voted).await.unwrap();
     }
@@ -1443,6 +1449,7 @@ async fn install_staged(env: &SimEnv) {
         quarantined: false,
         incarnation: 1,
         settled: false,
+        votes_again: false,
     };
     assembler.finish(&staged, &repair).await.unwrap();
 }
@@ -1534,6 +1541,7 @@ fn start_on_a_refusal(
             config: None,
             compact_to: None,
             settled: false,
+            votes_again: false,
         };
         store.persist(&newer).await.unwrap();
     });
@@ -1666,6 +1674,7 @@ fn a_damaged_staging_current_is_refused_and_not_swept() {
                 // (D-042).
                 incarnation: 1,
                 settled: false,
+                votes_again: false,
             };
             assembler.finish(&staged, &repair).await.unwrap();
             let staging = staging_dir(Path::new("/follower"));
@@ -1776,6 +1785,7 @@ fn an_abandoned_staging_keeps_its_current_so_no_start_opens_the_old_store() {
                 // (D-042).
                 incarnation: 1,
                 settled: false,
+                votes_again: false,
             };
             assembler.finish(&staged, &repair).await.unwrap();
             let staging = staging_dir(Path::new("/follower"));
@@ -2570,6 +2580,7 @@ fn an_install_clears_the_lost_mark() {
                 quarantined: true,
                 incarnation: 9,
                 settled: false,
+                votes_again: false,
             };
             assembler.finish(&staged, &repair).await.unwrap();
             let (adopted, term, vote) = open_follower(&env)

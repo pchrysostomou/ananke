@@ -59,7 +59,7 @@ use ananke_raft::apply::{Command, Outcome, SplitRefusal, apply_command, user_key
 use ananke_raft::client::{Reply, Request, Response};
 use ananke_raft::core::{RaftConfig, Role, SnapshotAction, Variant, Variants};
 use ananke_raft::format::{Verdict, check_format, record_numbered_format};
-use ananke_raft::message::NO_STORE;
+use ananke_raft::message::{Incarnation, NO_STORE};
 use ananke_raft::node::{Start, StartOrder, start_store};
 use ananke_raft::queue::Queue;
 use ananke_raft::snapshot::Repair;
@@ -1930,6 +1930,7 @@ impl<E: Environment> ServerHost<E> {
             // core beside the term above, so the switch makes both durable or neither, and
             // the word never stands without the term it came in (D-212).
             settled: core.settled(),
+            votes_again: core.votes_again(),
             // An install into a live store keeps its incarnation: the kept tail is
             // everything acknowledged past the snapshot, so nothing a leader matched
             // is lost (D-042).
@@ -2544,7 +2545,7 @@ impl<E: Environment> Host for ServerHost<E> {
                     },
                 });
             }
-            Message::RequestVote { term, .. } if grants => {
+            Message::RequestVote { term, asker, .. } if grants => {
                 outputs.push(Output::Trace(TraceEvent::RaftVote {
                     server: self.id.0,
                     range: range.get(),
@@ -2558,6 +2559,7 @@ impl<E: Environment> Host for ServerHost<E> {
                     message: Message::RequestVoteResponse {
                         term,
                         granted: true,
+                        asker,
                     },
                 });
             }
@@ -3572,7 +3574,8 @@ impl<E: Environment> Host for ServerHost<E> {
             .cloned()
             .map_or(0, |store| store.incarnation());
         match message {
-            Message::AppendEntries { sent, term, .. } => {
+            Message::AppendEntries { sent, term, .. }
+            | Message::SettledAppend { sent, term, .. } => {
                 // D-297: the core has put there what it gave the latest read, which can be ahead.
                 *sent = now_nanos(&self.env).max(*sent);
                 self.took_office(range, *term);
@@ -3589,8 +3592,21 @@ impl<E: Environment> Host for ServerHost<E> {
             Message::InstallSnapshotResponse {
                 incarnation: mine, ..
             } => *mine = incarnation,
+            // D-312: a candidate runs on the store that is in the table.
+            Message::RequestVote {
+                asker: Some(asker), ..
+            } => *asker = Incarnation(incarnation),
             _ => {}
         }
+    }
+
+    // D-312
+    fn heard(&self, range: RangeId, message: Message) -> Option<Message> {
+        message.heard_by(&self.raft, || {
+            lock(&self.stores)
+                .get(&range)
+                .map_or(0, |store| store.incarnation())
+        })
     }
 
     fn ship(&self, to: ServerId, frame: Bytes) -> Boxed<'_, bool> {
@@ -6034,7 +6050,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
 pub(crate) async fn run_at<E: Environment>(
     env: E,
     config: ServerConfig,
-    bound: Option<Named<E>>,
+    bound: Option<Arc<Named<E>>>,
 ) -> io::Result<()> {
     let ServerConfig {
         id,
@@ -6148,16 +6164,16 @@ pub(crate) async fn run_at<E: Environment>(
     };
     // D-308: with an identity `listen` can be the node's name, and its place stands in the identity.
     let place = identity.as_ref().map_or(listen, |identity| identity.listen);
-    let sock = Arc::new(match bound {
+    let sock = match bound {
         Some(bound) => bound,
         None => {
             let sock = bind(&env, place).await?;
-            match &identity {
+            Arc::new(match &identity {
                 Some(identity) => Named::node(env.clone(), sock, identity.clone()),
                 None => Named::plain(env.clone(), sock),
-            }
+            })
         }
-    });
+    };
     // The run's nonce (SHARD.md §5, Q17): drawn at every start from the node's own
     // generator, as a re-seed draws a store incarnation, and carried by every refill
     // this run sends, so that a grant to an earlier run is never adopted.
@@ -6286,14 +6302,7 @@ pub(crate) async fn run_at<E: Environment>(
                 // PROPOSED(D-118): the inbox carries the `net` task's receipt stamp.
                 let received = env.decision();
                 for tagged in decoded.messages {
-                    if !tagged.range.is_system()
-                        && matches!(
-                            tagged.frame.message,
-                            Message::AppendEntries { .. }
-                                | Message::InstallSnapshot { .. }
-                                | Message::TimeoutNow { .. }
-                        )
-                    {
+                    if !tagged.range.is_system() && tagged.frame.message.is_a_leaders() {
                         lock(&quiet).heard(tagged.range, env.clock().now());
                     }
                     // Issue #96. `Raft::on_message`'s arm for `InstallSnapshot` and
@@ -8684,6 +8693,89 @@ mod tests {
         }
     }
 
+    /// The server's half of D-312. A request for a vote leaves with the number of the store in the table, and one that
+    /// names no store leaves as it is. The core hears the answer and the word that are for that store, and once another
+    /// store stands in the table neither of them.
+    #[test]
+    fn a_host_names_its_store_to_whom_it_asks_and_hears_only_what_is_for_that_store() {
+        use ananke_env::sim::{Sim, SimConfig};
+        const R2: RangeId = RangeId(2);
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node_id = sim.add_node();
+        let env = sim.env(node_id);
+        let finished = Arc::new(Mutex::new(false));
+        env.clone().spawn("test", {
+            let (env, finished) = (env.clone(), finished.clone());
+            async move {
+                let mut host = install_host(&env, 28, NodeVariants::correct()).await;
+                host.raft.names_stores = true;
+                let mine = lock(&host.stores)[&R2].incarnation();
+                let ask = |asker| Message::RequestVote {
+                    term: 3,
+                    last_index: 28,
+                    last_term: 2,
+                    transfer: false,
+                    asker,
+                };
+                let mut named = ask(Some(Incarnation(0)));
+                host.stamp(R2, &mut named);
+                assert_eq!(
+                    named,
+                    ask(Some(Incarnation(mine))),
+                    "the number of the store that asks"
+                );
+                let mut bare = ask(None);
+                host.stamp(R2, &mut bare);
+                assert_eq!(bare, ask(None), "a request without a number");
+                let yes = |store| Message::RequestVoteResponse {
+                    term: 3,
+                    granted: true,
+                    asker: Some(Incarnation(store)),
+                };
+                let word = |store| Message::SettledAppend {
+                    holds: false,
+                    store: Incarnation(store),
+                    term: 3,
+                    prev_index: 28,
+                    prev_term: 2,
+                    entries: Vec::new(),
+                    commit: 28,
+                    sent: 0,
+                };
+                let takes = |message| match host.heard(R2, message) {
+                    Some(Message::AppendEntries { settled, .. }) => settled,
+                    other => panic!("an append is heard in any case, and not as {other:?}"),
+                };
+                assert_eq!(
+                    host.heard(R2, yes(mine)),
+                    Some(yes(mine)),
+                    "the answer for this store"
+                );
+                assert!(takes(word(mine)), "the word for this store is not taken");
+                let before = mine + 1;
+                assert_eq!(
+                    host.heard(R2, yes(before)),
+                    None,
+                    "a yes for another store is heard"
+                );
+                assert!(!takes(word(before)), "the word for another store is taken");
+                lock(&host.stores).remove(&R2);
+                assert_eq!(
+                    host.heard(R2, yes(mine)),
+                    None,
+                    "a yes for a store that is gone is heard"
+                );
+                assert!(
+                    !takes(word(mine)),
+                    "the word for a store that is gone is taken"
+                );
+                *lock(&finished) = true;
+            }
+        });
+        sim.run_for(Duration::from_secs(1));
+        assert!(*lock(&finished), "the test ran to its end");
+    }
+
     /// A live replica with its task and store applied through `held`.
     async fn install_host(
         env: &ananke_env::sim::SimEnv,
@@ -8957,6 +9049,7 @@ mod tests {
             last_index: 30,
             last_term: 2,
             transfer: false,
+            asker: None,
         };
 
         let (timeout, _) = RaftConfig::default().election_ticks;
@@ -9431,7 +9524,7 @@ mod tests {
             };
             sent.push(match message {
                 Message::PreVoteResponse { term, granted }
-                | Message::RequestVoteResponse { term, granted } => (*term, *granted),
+                | Message::RequestVoteResponse { term, granted, .. } => (*term, *granted),
                 Message::AppendEntriesResponse { term, success, .. } => (*term, *success),
                 other => panic!("no answer of a placeholder: {other:?}"),
             });
@@ -9455,6 +9548,7 @@ mod tests {
             last_index: 11,
             last_term: 1,
             transfer,
+            asker: None,
         }
     }
 
@@ -9659,6 +9753,8 @@ mod tests {
             last_index: 11,
             last_term: 1,
             transfer,
+            // D-312: the placeholder gives the number back.
+            asker: Some(Incarnation(77)),
         };
         // What the maker read, and the steps that were taken, in their order.
         let steps: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -9797,8 +9893,11 @@ mod tests {
                     env.clone().spawn("listen", async move {
                         while let Ok((_, frame)) = socket.recv().await {
                             for tagged in decode(&frame).expect("a batch frame").messages {
-                                let Message::RequestVoteResponse { term, granted } =
-                                    tagged.frame.message
+                                let Message::RequestVoteResponse {
+                                    term,
+                                    granted,
+                                    asker: Some(Incarnation(77)),
+                                } = tagged.frame.message
                                 else {
                                     panic!("an answer to a candidate: {tagged:?}")
                                 };
@@ -9849,6 +9948,7 @@ mod tests {
                                     last_index: 11,
                                     last_term: 1,
                                     transfer: false,
+                                    asker: Some(Incarnation(77)),
                                 },
                                 bytes: 64,
                                 received: env.decision(),
@@ -10531,7 +10631,11 @@ mod tests {
                                     *lock(&votes) += 1;
                                     (
                                         Builder::for_one(cap, ServerId(named)),
-                                        Message::RequestVoteResponse { term, granted },
+                                        Message::RequestVoteResponse {
+                                            term,
+                                            granted,
+                                            asker: None,
+                                        },
                                     )
                                 }
                                 _ => continue,
@@ -11241,6 +11345,7 @@ mod tests {
                 Message::RequestVoteResponse {
                     term,
                     granted: true,
+                    asker: None,
                 },
             ] {
                 core.step(Input::Message {
@@ -11952,6 +12057,7 @@ mod tests {
                         quarantined: held.quarantined,
                         incarnation: 77,
                         settled: false,
+                        votes_again: false,
                     };
                     let mut batch = ananke_raft::snapshot::repair_writes(
                         &right,

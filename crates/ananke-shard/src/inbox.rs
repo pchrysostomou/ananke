@@ -93,7 +93,9 @@ use crate::range::RangeId;
 #[must_use]
 pub fn carries_data(message: &Message) -> bool {
     match message {
-        Message::AppendEntries { entries, .. } => !entries.is_empty(),
+        Message::AppendEntries { entries, .. } | Message::SettledAppend { entries, .. } => {
+            !entries.is_empty()
+        }
         Message::InstallSnapshot { .. } => true,
         _ => false,
     }
@@ -103,7 +105,7 @@ pub fn carries_data(message: &Message) -> bool {
 /// `ananke_raft::node`'s own policy drops first and what this one keeps an index of.
 #[must_use]
 pub fn is_heartbeat(message: &Message) -> bool {
-    matches!(message, Message::AppendEntries { entries, .. } if entries.is_empty())
+    matches!(message, Message::AppendEntries { entries, .. } | Message::SettledAppend { entries, .. } if entries.is_empty())
 }
 
 /// The queued messages, the index of the heartbeats among them, and the only ways to

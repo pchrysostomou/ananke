@@ -18,7 +18,7 @@ use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request, Response};
 use ananke_raft::core::{Persist, Variant, Variants};
 use ananke_raft::format::{FORMAT_FILE, STORE_FORMAT, Verdict, check_format, encode_record};
-use ananke_raft::message::{Frame, Message};
+use ananke_raft::message::{Frame, Incarnation, Message};
 use ananke_raft::node::SINGLE_GROUP;
 use ananke_raft::snapshot;
 use ananke_raft::store::{
@@ -62,6 +62,9 @@ fn node_config(id: u64, servers: &[u64]) -> NodeConfig {
     }
 }
 
+/// Which store an answer to a request for a vote names, where the request names this one.
+type Names = fn(Option<Incarnation>) -> Option<Incarnation>;
+
 fn spawn_server(sim: &Sim, node: NodeId, config: NodeConfig) {
     let env = sim.env(node);
     let inner = env.clone();
@@ -73,6 +76,11 @@ fn spawn_server(sim: &Sim, node: NodeId, config: NodeConfig) {
 /// A follower that is written by hand, for a test that is about the frames alone: it grants what
 /// it is asked, and takes every append. A quarantined one's answers echo 0.
 fn spawn_follower(sim: &Sim, node: NodeId, id: u64, quarantined: bool) {
+    spawn_voter(sim, node, id, quarantined, |_| None);
+}
+
+/// [`spawn_follower`], whose yes names the store that `names` gives for the one that asked.
+fn spawn_voter(sim: &Sim, node: NodeId, id: u64, quarantined: bool, names: Names) {
     let env = sim.env(node);
     let inner = env.clone();
     env.spawn("follower", async move {
@@ -87,9 +95,10 @@ fn spawn_follower(sim: &Sim, node: NodeId, id: u64, quarantined: bool) {
                     term,
                     granted: true,
                 },
-                Message::RequestVote { term, .. } => Message::RequestVoteResponse {
+                Message::RequestVote { term, asker, .. } => Message::RequestVoteResponse {
                     term,
                     granted: true,
+                    asker: names(asker),
                 },
                 Message::AppendEntries {
                     term,
@@ -165,6 +174,47 @@ fn sent_by(id: u64, event: &TraceEvent) -> Option<Message> {
     };
     let frame = Frame::decode(payload.bytes().clone()).ok()?;
     (*from == addr(id)).then_some(frame.message)
+}
+
+/// The server of one group has both halves of D-312 too: its request for a vote names the store that
+/// asks, and a yes that was said to another store, or to none, does not count. The followers of the three
+/// runs differ in nothing but the number that they give back.
+// D-312: a vote, its answer and the word name the store that they are for.
+#[test]
+fn a_one_group_server_counts_only_a_yes_for_its_own_store() {
+    let run = |names: Names| {
+        let mut sim = Sim::new(SimConfig::new(11));
+        let mut config = node_config(1, &[1, 2, 3]);
+        config.raft.names_stores = true;
+        let server = sim.add_node();
+        spawn_server(&sim, server, config);
+        for id in [2, 3] {
+            let node = sim.add_node();
+            spawn_voter(&sim, node, id, false, names);
+        }
+        sim.run_for(Duration::from_secs(3));
+        let events: Vec<TraceEvent> = sim.trace().into_iter().map(|r| r.event).collect();
+        let asker = |event: &TraceEvent| match sent_by(1, event)? {
+            Message::RequestVote { asker, .. } => Some(asker),
+            _ => None,
+        };
+        let leads = |event: &TraceEvent| matches!(event, TraceEvent::RaftLeader { server: 1, .. });
+        let askers: Vec<_> = events.iter().filter_map(asker).collect();
+        (askers, events.iter().any(leads))
+    };
+    let (askers, led) = run(|asker| asker);
+    let mine = askers.first().copied().flatten();
+    assert!(
+        mine.is_some_and(|mine| mine != Incarnation(0)) && askers.iter().all(|it| *it == mine),
+        "each request names the one store that asks: {askers:?}"
+    );
+    assert!(led, "a yes for that store counts");
+    let another: Names = |asker| asker.map(|Incarnation(store)| Incarnation(store.wrapping_add(1)));
+    for (whose, names) in [("another store", another), ("no store", |_| None)] {
+        let (askers, led) = run(names);
+        assert!(!led, "a yes for {whose} made it the leader");
+        assert!(askers.len() > 4, "it goes on asking: {askers:?}");
+    }
 }
 
 /// The one-group server's side of D-129's refusal: a leader whose two followers' answers
@@ -1203,6 +1253,7 @@ fn a_leader_that_was_slow_to_write_takes_the_answers_that_waited() {
                     config: None,
                     compact_to: None,
                     settled: false,
+                    votes_again: false,
                 };
                 store.persist(&persist).await.unwrap();
             })
@@ -1849,6 +1900,7 @@ fn a_server_whose_store_lost_state_asks_to_be_reseeded_and_grants_nothing() {
                     config: None,
                     compact_to: None,
                     settled: false,
+                    votes_again: false,
                 })
                 .await
                 .unwrap();
@@ -1919,6 +1971,7 @@ fn a_server_whose_store_lost_state_asks_to_be_reseeded_and_grants_nothing() {
                     last_index: 0,
                     last_term: 0,
                     transfer: false,
+                    asker: None,
                 },
                 Message::AppendEntries {
                     term: 5,
@@ -2030,6 +2083,7 @@ fn a_refusal_is_durable_and_the_refused_engine_does_no_work() {
                     config: None,
                     compact_to: None,
                     settled: false,
+                    votes_again: false,
                 })
                 .await
                 .unwrap();
@@ -2048,6 +2102,7 @@ fn a_refusal_is_durable_and_the_refused_engine_does_no_work() {
                     config: None,
                     compact_to: None,
                     settled: false,
+                    votes_again: false,
                 })
                 .await
                 .unwrap();
@@ -2290,6 +2345,109 @@ fn a_reseeded_server_is_told_once_for_each_store_it_loses() {
     invariants::settled_once(&events).unwrap();
 }
 
+/// The server whose office the trace has last.
+fn last_leader(sim: &Sim) -> u64 {
+    let leads = |r: &TraceRecord| match r.event {
+        TraceEvent::RaftLeader { server, .. } => Some(server),
+        _ => None,
+    };
+    sim.trace().iter().rev().find_map(leads).expect("a leader")
+}
+
+/// Where a store votes again (D-315), the one-group server keeps the word that gave it the vote: over a start, and over an
+/// install into that store with a start behind it. Each time the leader goes in the same moment, and of the three servers
+/// only the other follower is left beside it. So the vote that elects the next leader comes from the store's own disk.
+// D-315: a store that was built after a loss votes again.
+#[test]
+fn a_rebuilt_store_of_a_one_group_server_votes_after_a_start_and_after_an_install() {
+    let mut sim = Sim::new(SimConfig::new(5));
+    let servers: Vec<NodeId> = (0..3).map(|_| sim.add_node()).collect();
+    let client = sim.add_node();
+    let node_of = |id: u64| servers[usize::try_from(id - 1).unwrap()];
+    // Short logs, so that the leader feeds a follower that fell behind a snapshot.
+    let config = |id| {
+        let mut config = node_config(id, &[1, 2, 3]);
+        config.raft.snapshot_threshold = 16;
+        config.raft.names_stores = true;
+        config.raft.rebuilt_stores_vote = true;
+        config
+    };
+    for id in 1..=3 {
+        spawn_server(&sim, node_of(id), config(id));
+    }
+    sim.run_for(Duration::from_millis(500));
+    let mut leader = last_leader(&sim);
+    let victim = (1..=3).find(|&id| id != leader).expect("a follower");
+    let told = |sim: &Sim| {
+        let gives = |r: &&TraceRecord| matches!(r.event, TraceEvent::RaftVotesAgain { server, .. } if server == victim);
+        sim.trace().iter().filter(gives).count()
+    };
+    puts(&mut sim, client, leader, 0, 40);
+    sim.crash(node_of(victim));
+    sim.restart(node_of(victim));
+    on_node(&mut sim, node_of(victim), |env| {
+        Box::pin(async move {
+            let lost = mark_store_lost(&env, Path::new(DIR), "its disk lost writes");
+            lost.await.unwrap();
+        })
+    });
+    spawn_server(&sim, node_of(victim), config(victim));
+    sim.run_for(Duration::from_secs(1));
+    assert_eq!(told(&sim), 1, "the rebuilt store is told");
+    for (after, installs_first) in [("a start", false), ("an install and a start", true)] {
+        // The store votes, so it can lead as well. It starts until another one does.
+        for _ in 0..10 {
+            if leader == victim {
+                sim.crash(node_of(victim));
+                sim.restart(node_of(victim));
+                spawn_server(&sim, node_of(victim), config(victim));
+                sim.run_for(Duration::from_secs(1));
+                leader = last_leader(&sim);
+            }
+        }
+        assert_ne!(leader, victim, "another server leads");
+        if installs_first {
+            // Behind the partition the store falls so far back that it is sent a snapshot.
+            let rest = (1..=3).filter(|&id| id != victim).map(node_of);
+            let rest: Vec<NodeId> = rest.chain([client]).collect();
+            sim.partition(&[node_of(victim)], &rest);
+            puts(&mut sim, client, leader, 40, 80);
+            sim.heal();
+            let from = sim.trace().len();
+            sim.run_for(Duration::from_secs(1));
+            let installs = |r: &TraceRecord| {
+                matches!(r.event,
+                    TraceEvent::RaftSnapshot { server, taken: false, .. } if server == victim)
+            };
+            assert!(sim.trace()[from..].iter().any(installs), "no install came");
+        }
+        // The leader goes, and the store starts again without having heard anybody.
+        let gone = leader;
+        sim.crash(node_of(gone));
+        sim.crash(node_of(victim));
+        sim.restart(node_of(victim));
+        spawn_server(&sim, node_of(victim), config(victim));
+        sim.run_for(Duration::from_secs(2));
+        leader = last_leader(&sim);
+        assert_ne!(
+            leader, gone,
+            "nobody is elected after {after}: the store has no vote"
+        );
+        assert_eq!(told(&sim), 1, "the store was told anew after {after}");
+        sim.restart(node_of(gone));
+        spawn_server(&sim, node_of(gone), config(gone));
+        sim.run_for(Duration::from_secs(1));
+        leader = last_leader(&sim);
+    }
+    puts(&mut sim, client, leader, 120, 8);
+    let events: Vec<TraceEvent> = sim.trace().into_iter().map(|r| r.event).collect();
+    invariants::all(&events).unwrap();
+    invariants::commit_majority(&events, 3).unwrap();
+    invariants::no_vote_after_a_loss(&events).unwrap();
+    invariants::votes_again_behind_a_fence(&events).unwrap();
+    invariants::settled_once(&events).unwrap();
+}
+
 /// The other shape of a format-2 store whose engine lost writes (PROPOSED
 /// D-060): a rotted record in the middle of the log. The engine refuses the
 /// damage, the server marks the store lost and re-seeds, and the format record
@@ -2319,6 +2477,7 @@ fn a_store_whose_log_record_rotted_reseeds_and_keeps_its_record() {
                     config: None,
                     compact_to: None,
                     settled: false,
+                    votes_again: false,
                 })
                 .await
                 .unwrap();

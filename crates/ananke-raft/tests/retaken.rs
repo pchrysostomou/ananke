@@ -90,6 +90,7 @@ fn persist(term: Term, append: Vec<Entry>, compact_to: Option<Index>) -> Persist
         config: None,
         compact_to,
         settled: false,
+        votes_again: false,
     }
 }
 
@@ -303,6 +304,7 @@ impl Receiver {
                     tail: Vec::new(),
                     quarantined: true,
                     settled: false,
+                    votes_again: false,
                     incarnation: 7,
                 };
                 self.assembler.finish(&staged, &repair).await.unwrap();
@@ -1141,7 +1143,11 @@ fn spawn_peer(sim: &Sim, node: NodeId, id: u8, chunks: Arc<AtomicUsize>, answers
             let granted = true;
             let message = match frame.message {
                 Message::PreVote { term, .. } => Message::PreVoteResponse { term, granted },
-                Message::RequestVote { term, .. } => Message::RequestVoteResponse { term, granted },
+                Message::RequestVote { term, .. } => Message::RequestVoteResponse {
+                    term,
+                    granted,
+                    asker: None,
+                },
                 Message::AppendEntries {
                     term,
                     prev_index,

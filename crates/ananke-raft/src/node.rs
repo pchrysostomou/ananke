@@ -119,7 +119,7 @@ use crate::apply::{Command, Outcome, apply_command, user_key};
 use crate::client::{self, Reply, Request, Response};
 use crate::core::{Input, Output, Raft, RaftConfig, Role, SnapshotAction, Variant, Variants};
 use crate::format::{self, FormatChecked, FormatRefused};
-use crate::message::{Frame, Message, SnapshotStatus};
+use crate::message::{Frame, Incarnation, Message, SnapshotStatus};
 use crate::queue::Queue;
 use crate::snapshot::{self, Assembler, Feed, Repair, Sender, Staged};
 use crate::store::{
@@ -319,7 +319,9 @@ async fn send_message<E: Environment>(
 ) {
     match &mut message {
         // D-297: the core has put there what it gave the latest read, which can be ahead.
-        Message::AppendEntries { sent, .. } => *sent = now_nanos(env).max(*sent),
+        Message::AppendEntries { sent, .. } | Message::SettledAppend { sent, .. } => {
+            *sent = now_nanos(env).max(*sent);
+        }
         Message::AppendEntriesResponse {
             local,
             incarnation: mine,
@@ -331,6 +333,10 @@ async fn send_message<E: Environment>(
         Message::InstallSnapshotResponse {
             incarnation: mine, ..
         } => *mine = incarnation,
+        // D-312
+        Message::RequestVote {
+            asker: Some(asker), ..
+        } => *asker = Incarnation(incarnation),
         _ => {}
     }
     if let Some(addr) = addrs.get(&to) {
@@ -1019,7 +1025,10 @@ async fn incarnation<E: Environment>(
     );
     // D-212: the word that a re-seeded store's loss is settled belongs to the store, so a
     // restart keeps it and an adopted install brings it back.
-    if recovered.settled {
+    // D-315: a word that said too that the store holds its fence gives the vote back.
+    if recovered.votes_again {
+        core.vote_again();
+    } else if recovered.settled {
         core.settle();
     }
     let applied = store.applied();
@@ -1277,6 +1286,11 @@ async fn incarnation<E: Environment>(
                     continue;
                 }
                 message => {
+                    // D-312: a message can be for the store that was here before.
+                    let mine = || node.store.incarnation();
+                    let Some(message) = message.heard_by(core.config(), mine) else {
+                        continue;
+                    };
                     received = Some(at);
                     (
                         Input::Message {
@@ -1588,6 +1602,7 @@ async fn install_decision<E: Environment>(
             // above is no older than the word. D-212: a re-seeded follower counts behind a
             // fence.
             settled: core.settled(),
+            votes_again: core.votes_again(),
             // An install into a live store keeps its incarnation: the kept tail
             // is everything acknowledged past the snapshot, so nothing a leader
             // matched is lost. D-042: store incarnations.
@@ -2572,6 +2587,9 @@ async fn reseed<E: Environment>(
         match message {
             Message::AppendEntries {
                 term, prev_index, ..
+            }
+            | Message::SettledAppend {
+                term, prev_index, ..
             } => {
                 // The re-seed ask: reject with a hint of 1, echo 0 so no lease
                 // promise is ever measured from this server (RAFT.md §3), and
@@ -2656,6 +2674,7 @@ async fn reseed<E: Environment>(
                             // D-212: a store that a re-seed built starts without the word,
                             // whatever the lost one had been told.
                             settled: false,
+                            votes_again: false,
                             incarnation,
                         };
                         let identity = ready.echoed();
@@ -2712,9 +2731,9 @@ fn admit<E: Environment>(
     received: Decision,
 ) {
     let is_message = |event: &Event| matches!(event, Event::Message { .. });
-    let is_heartbeat = |message: &Message| matches!(message, Message::AppendEntries { entries, .. } if entries.is_empty());
+    let is_heartbeat = |message: &Message| matches!(message, Message::AppendEntries { entries, .. } | Message::SettledAppend { entries, .. } if entries.is_empty());
     let carries_entries = |message: &Message| {
-        matches!(message, Message::AppendEntries { entries, .. } if !entries.is_empty())
+        matches!(message, Message::AppendEntries { entries, .. } | Message::SettledAppend { entries, .. } if !entries.is_empty())
             || matches!(message, Message::InstallSnapshot { .. })
     };
     if inbox.count(is_message) >= capacity {

@@ -64,6 +64,7 @@ fn a_persist_comes_back_at_the_next_open_and_a_truncation_removes_the_tail() {
                     config: None,
                     compact_to: None,
                     settled: false,
+                    votes_again: false,
                 })
                 .await
                 .unwrap();
@@ -76,6 +77,7 @@ fn a_persist_comes_back_at_the_next_open_and_a_truncation_removes_the_tail() {
                     config: None,
                     compact_to: None,
                     settled: false,
+                    votes_again: false,
                 })
                 .await
                 .unwrap();
@@ -326,6 +328,7 @@ fn the_config_key_comes_back_consistent_and_a_mismatch_is_refused() {
                     config: Some((2, joint)),
                     compact_to: None,
                     settled: false,
+                    votes_again: false,
                 })
                 .await
                 .unwrap();
@@ -412,6 +415,7 @@ fn two_group_prefixes_share_one_engine_and_nothing_else() {
                 config: None,
                 compact_to: None,
                 settled: false,
+                votes_again: false,
             })
             .await
             .unwrap();
@@ -437,6 +441,7 @@ fn two_group_prefixes_share_one_engine_and_nothing_else() {
                     config: None,
                     compact_to: None,
                     settled: false,
+                    votes_again: false,
                 })
                 .await
                 .unwrap();
@@ -542,6 +547,7 @@ fn user_keys_are_tenant_2_and_tenant_1_stays_empty() {
                     config: None,
                     compact_to: None,
                     settled: false,
+                    votes_again: false,
                 })
                 .await
                 .unwrap();
@@ -672,6 +678,7 @@ fn non_voter_split_crashed(seed: u64, removal: Removal) -> Result<Left, String> 
                     config: None,
                     compact_to: None,
                     settled: false,
+                    votes_again: false,
                 })
                 .await
                 .unwrap();
@@ -886,6 +893,7 @@ fn an_installed_replica_is_opened_with_its_voters_addresses() {
         quarantined: false,
         incarnation: 5,
         settled: false,
+        votes_again: false,
     };
     let (installed, voters) = (KeyPrefix::group(20), voters_with_addresses());
     let writes = repair_writes(&installed, &repair, 40, 9, &voters, &BTreeSet::new());
@@ -902,6 +910,7 @@ fn told(term: u64) -> Persist {
         config: None,
         compact_to: None,
         settled: true,
+        votes_again: false,
     }
 }
 
@@ -1003,10 +1012,11 @@ fn a_quarantine_value_that_no_build_writes_is_not_the_word() {
             assert_eq!(word.as_deref(), Some(&[2][..]), "the word's value");
 
             let mut batch = WriteBatch::new();
-            batch.put(key, Bytes::from_static(&[3]));
+            // 3 is a word since D-315, so a value that still nobody writes stands here.
+            batch.put(key, Bytes::from_static(&[4]));
             store.engine().write(batch, true).await.unwrap();
             let (_, recovered) = store.open_sibling(prefix()).await.unwrap();
-            assert!(recovered.quarantined && !recovered.settled);
+            assert!(recovered.quarantined && !recovered.settled && !recovered.votes_again);
         })
     });
 }
