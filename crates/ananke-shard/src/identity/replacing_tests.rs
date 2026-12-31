@@ -74,7 +74,7 @@ fn in_s3() -> Replacing {
 #[test]
 fn an_order_says_for_what_it_waits() {
     let both = || [1, 2].map(|node| (head(node, LIST), here(LIST)));
-    let with = |change: &dyn Fn(&mut [(Head, Here); 2])| {
+    let with = |change: &dyn Fn(&mut [Heard; 2])| {
         let mut answers = both();
         change(&mut answers);
         answers.to_vec()
