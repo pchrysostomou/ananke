@@ -55124,4 +55124,65 @@ replaces a store yet.
 
 ---
 
-_Next entry: D-319. Add one before implementing anything not covered above._
+## D-319 — The steps that put a new store in the place of a lost one, and whose list a node takes
+
+**What was missing.** A node whose disk is lost for good has no way back into its cluster.
+
+**The steps** (`identity/replacing.rs`), without a disk or a socket. Node 3 has lost its disk, Z is its new store, Y the
+old one.
+- *S1.* It asks nodes 1 and 2 until both are members of one cluster with its `[cluster]`, each speaks for the store that
+  stands on their joined list, both are settled, and for ten seconds neither has heard Y. *S2.* It draws Z, takes a
+  count that no other store has had, and writes the joined list with it.
+- *S3.* It asks on. As long as both say that they are settled and have not heard Y for ten seconds, it says `Take` to
+  whoever lacks Z, each time by answers to a question that was opened after the last `Take`. *S4.* Who is asked compares
+  the counts of all three, writes Z into its list, and then answers. One that has Z already says so, settled or not.
+- *S5 and S6.* Once both have Z by this very list, its engine gets the mark of a loss (`mark_lost`) and node 3 is a
+  member. Its server fills it as after any loss.
+- A person's word that the lost disk is gone stands in for "settled". Two new packets carry all this, `Take` and
+  `Refused`. A node of a version before drops both.
+
+**The ten seconds hold for each `Take`,** and begin anew with a start. Who has Z tells Y that it was replaced, and Y
+ends (D-318). Where Y does not reach that node, the other one says that it hears Y, and the order waits for that reason.
+And a member that was cut off may not know of a range that the two others have split off. That split needs Y, so it lies
+before the ten seconds, and the question to that member behind them.
+
+**Whose list counts. This changes the rule of D-314.** A node took the list of any member that answered its question,
+also of a store whose place another one has. With two orders under way, and no disk lost, that brought back what it had
+refused: Z lands at node 2, which is then not heard for a while. By 1 and Y node 2 gets a new store W, and node 1
+refuses Z, which was asked for by another list. Then the old node 2 answers node 1 and has Z on its list. Node 1 took Z
+from it, so its list was itself and two stores that have nothing, and Y, which has everything, was out. Now a list
+counts only where the store that gives it stands for its node on the joined list: by the file, by what waits for its
+write, and by the list itself, the highest count of the three. Under one count the one on file stays. The node and the
+model call one function without state for it (`lists::brings`). *Turned down:* to take a list only from a store on file,
+since a node with an older list would learn nothing from a new store.
+
+**What the first design had wrong besides,** with the course that the model showed
+- *It said `Take` each second without asking.* Both are settled when node 3 writes its order. Then node 1 is filled
+  again. The next `Take` goes to node 2, which is settled and takes Z, so its list has two stores that have nothing.
+- *A node that has Z and is not settled any more said no.* Then the order waits for ever, and Y is out already.
+
+**The model** (`replacing_model.rs`) tries every order of events on these functions themselves, 14 scenes, each whole. A
+process ends behind each write, a `Take` is heard at any later time and any number of times, answers are as old as the
+open question. Orders are typed again, on two machines, and for two nodes. Disks are lost, lists spread, and a member is
+filled again and keeps its disk. In each world one store for one node and count has its place, both others have written
+it before, no new store has a whole engine, no `Take` lands beside another list than its own, and no step leaves two
+stores of one list that are not settled (what was decided before a member was filled again is that mishap's doing, not a
+step's). An order that waits says a reason that is so. And no order goes round for ever: by the steps alone no world
+comes back and no count rises twice on one way. Where two machines have the order for one node they do raise it for
+ever, by the design. That is left out, and a test shows that the check sees it. *It leaves out* time (the ten seconds
+are always over, and nobody says that it has heard Y), a member's older list, an older copy of a disk (ananke#460), a
+file with another `[cluster]`, counts above 3 but in one scene, and two orders with two lost disks, which have more than
+400,000 worlds.
+
+**How it was tested.** Run 53047867685: all 114 tests of `identity::` green, with twelve broken rules in them, and
+beside them seven plants, each red at the words written down before. Since the model hashes each world once and asks
+each question once, none of its scenes takes a minute there. Run 53048892032, on the same code: all 1,221 tests of
+ananke-shard, and `names`, `own`, `again` and `founding` with 1,000 seeds. Run 53051551983: the digests of the 185
+families are the same as those kept on 30 December, before this piece.
+
+**What it leaves.** Nothing that runs calls these steps: a start still ends on `joining replace` (D-318). How a node
+knows that it is settled, the driver of the steps in the server, and the command each come with a change of their own.
+
+---
+
+_Next entry: D-320. Add one before implementing anything not covered above._
