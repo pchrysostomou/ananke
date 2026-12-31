@@ -2,8 +2,9 @@
 
 A store that a re-seed built has lost what the old one had promised. RAFT.md §1 says when it votes
 again (D-315, D-316). This file says why that is safe. Who changes the rule reads it first. The test
-`crates/ananke-raft/tests/votes_after_a_loss.rs` tries every order of events on small groups. The
-whole rule holds there, and without any one of its parts the test finds what goes wrong.
+`crates/ananke-raft/tests/votes_after_a_loss.rs` searches the orders of events on small groups; what
+it leaves out is said at the end. The whole rule holds there, and without any one of its parts the
+test finds what goes wrong.
 
 S is a server, S1 its first store, S2, S3 … those that re-seeds built after each loss. The *place*
 of an entry is (term, index), and places are compared as Raft compares logs.
@@ -28,10 +29,11 @@ The rule holds only where a host sets `rebuilt_stores_vote` beside `names_stores
 
 **Used of Raft.** A store's term never falls, it votes once in a term, and both are durable before
 the answer. A candidate's log does not change while it stands, and its entries are of terms below
-its own. A leader counts only on entries of its own term, and one place has one content. The
-configuration in force is the last one in the log, and the next goes in only behind its commit, so
-two neighbours share a set of voters. What a change waits for besides (D-231, D-317) is not used: it
-is there so that a group goes on.
+its own. A leader counts only on entries of its own term, and one place has one content as long as
+its term has one leader. The configuration in force is the last one in the log, and the next goes in
+only behind its commit. *Neighbours* are a configuration and its next one, or two next ones behind
+the same committed one: there is a set of voters of which both ask a majority. What a change waits
+for besides (D-231, D-317) is not used: it is there so that a group goes on.
 
 **A told store holds its fence.** S2 acknowledged its fence F to the leader of term W, so its log
 held F then. F is committed. By A below each leader of a later term has F and cuts nothing off
@@ -40,12 +42,16 @@ So S2's log holds F whenever it votes or stands. And it votes for nobody in term
 entry of W, and whoever stands in W has entries of lower terms alone.
 
 **A.** If a leader L of term T commits E, every leader N of a term T' > T has E in the log it stood
-with. **B.** A term has one leader. Both by induction on the term.
+with. **B.** A term has one leader. Both by induction on the term, and within T' in the order in
+which its leaders won: let N be the first of them that breaks A or B. Then T' had at most one other
+leader when N won, N', and N' has all that lower terms commit. Whoever votes for N in T' has heard
+nobody else in T' before. So nothing there cut off E, nor a fence that a lower term committed, nor
+one of T' itself, which is an entry of N'.
 
 *A for T'.* Suppose N lacks entries that lower terms committed. Take as E the one **committed first
-in time**, by L in T. If E's configuration were no neighbour of N's, N would lack a configuration
-that was committed earlier, or have one that only a log with E can have. So the majority that E was
-counted on and N's votes share a server X. It counted with store a and voted with store v.
+in time**, by L in T. If E's configuration were neither N's nor its neighbour, N would lack a
+configuration that was committed earlier, or have one that only a log with E can have. So the
+majority that E was counted on and N's votes share a server X. It counted with store a and voted with store v.
 - *a = v.* As in Raft: X had E when it voted, N's log is as new, and its last entry comes from a
   leader that has E.
 - *a > v, the vote came from an earlier store.* L counted a, so a's fence was committed before E: by
@@ -59,15 +65,19 @@ counted on and N's votes share a server X. It counted with store a and voted wit
   appended after it. W < T: L had F by A in the log it stood with, but it stood before a
   acknowledged E, so before the loss. This cannot be. So N has E. ∎
 
-*B for T'.* Let N and N' both lead T'. By A both have every configuration committed below T', so
-theirs are neighbours, and a server X voted for both. One store votes for one server in a term. If N
+*B for T'.* So N has A, and N' led T' before it. By A both have every configuration committed below
+T', so theirs are the same or neighbours, and a server X voted for both. One store votes for one server in a term. If N
 and N' are two stores of one server, or X's votes are from two, take the later store and its fence
 F, committed in a term W < T'. The other candidate stood before the loss, so without F. By A it has
 F. ∎
 
-**Reads.** L of term T confirms a read with a majority of answers of its term. If N led a later term
-before, some X voted for N and then answered in T, so with a later store, which had been told in a
-term up to T. N stood without that store's fence, and by A it does not lead. **Leases.** The word
+**Reads.** L of term T confirms a read with a majority of answers of its term. Suppose that leaders
+of later terms won before the read, and let N be the one of the lowest such term. By A it has each
+configuration that was committed up to T, and L has them too. One that a term between the two
+committed would have had a leader there, who won before N. So L's configuration and N's are the same
+or neighbours, and some X voted for N and then answered in T. It did so with a later store, which
+had been told in a term up to T. N stood without that store's fence, and by A it does not lead.
+**Leases.** The word
 comes with an append, so the store ignores requests for one shortest election timeout from there.
 What the lost store had promised is older and ends sooner. A start forgets it, so a told store waits
 then as every voter does.
@@ -84,10 +94,11 @@ W. And a store that never had the right half never had one of its right halves e
 
 ## Each part left out
 
-The first four are the shortest courses that the test finds on three servers. It plays them on real
-cores too, once with the part left out in the core and once with the whole rule. For the others it
-needs a change of the voters or five servers, and the promise has time in it, which the model has
-not.
+The first four points are the shortest courses that the test finds on three servers. It plays five
+of them on real cores too, once with the part left out in the core and once with the whole rule. The
+two others, a marked store that confirms reads and one fence for a server, it does not play. For the
+points behind them it needs a change of the voters or five servers, and the promise has time in it,
+which the model has not.
 
 - *the mark, or silence before the word.* A and B stand in term 1. C votes for B and loses its
   store, and its next one votes for A in the same term: two lead it.
@@ -128,13 +139,26 @@ not.
 
 ## What rests on what
 
-*The model* tried every order on three servers with three terms, three entries and two losses
-(2,971,334 states), and at the seeds of the premerge check and the night also with four entries
-(14,749,006), on four servers beside a change of the voters with one loss (12,575,677), and on five
-servers with two terms (31,321,768). Its change of the voters waits for less than the code's (D-231,
-D-317), so it tries every order that the code allows and more, and what holds there holds in the
-code. It leaves out time, snapshots, splits, merges, placeholders that become replicas, and more
-than two losses. *The real cores* play the shortest courses without the mark, without the fence,
+*The model* searched three servers with three terms, three entries and two losses (3,833,964
+states), and at the seeds of the premerge check and the night also four entries (20,774,487), four
+servers beside a change of the voters with one loss (14,427,915), and five servers with two terms
+(32,097,402). It leaves out an order where another one that it tries does no less: a loss, a word
+and an entry wait until somebody can tell, who stands waits until it has won, and what nobody can
+ask for any more is forgotten. The test compares this with a search that leaves nothing out, for
+each broken rule and the whole one, on small groups: at most three servers with two terms and three
+entries, or three terms and two, and four servers with two entries. It asks whether both find
+something wrong, not whether they find the same. The answer for a lost store is compared from a
+course of its own. Beside the test the whole rule held without anything left out on three servers at
+the size above (22,075,053 states) and beside the change of the voters (76,457,976; runs
+53053139982 and 53054569174).
+
+The one change that the model has, D for C with two terms and three entries, waits for less than the
+code's (D-231, D-317). For that change and at that size it allows what the code allows and more. It
+has no time, no snapshots, splits, merges or placeholders that become replicas, and no more than two
+losses. It has no start without a loss either: by reading that adds nothing, since all but the role
+is on the disk.
+
+*The real cores* play the shortest courses without the mark, without the fence,
 with the word before the commit, with the word for another store, and with a marked store that
 votes. Five more are played by hand in `sim/cores/tests/votes_again.rs`.
 

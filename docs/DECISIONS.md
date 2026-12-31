@@ -55136,27 +55136,33 @@ and what says that it is about the code?
    wrong without each part, and what is held by reading alone. The proof covers any number of servers, terms, losses and
    changes. It says too that a placeholder votes where its engine never held the range and no re-seed built it (D-251):
    it is then the first store with an empty log.
-2. *The model.* `crates/ananke-raft/tests/votes_after_a_loss.rs` tries every order of events of a small group. It has
-   one thread and no clock, and nothing in it is random. The whole rule holds in every order, and without any one of
-   nine parts the test finds what goes wrong. The number of states is asserted, so that a search that leaves something
-   out is seen.
+2. *The model.* `crates/ananke-raft/tests/votes_after_a_loss.rs` searches the orders of events of a small group. It has
+   one thread and no clock, and nothing in it is random. The whole rule holds, and without any one of nine parts the
+   test finds what goes wrong. The number of states is asserted, so that a search that leaves more out is seen.
 3. *The tie.* `votes_after_a_loss/cores.rs` plays the shortest courses on real cores, once with the part left out in the
    core and once with nothing left out. After each act but the last, the terms, the leaders and the entries of the cores
    are compared with the model's. Five parts are played there; five courses are in `sim/cores/tests/votes_again.rs`
    already, by hand.
 
-**What the model leaves out.** Time, snapshots, splits, merges, placeholders that become replicas, and more than two
-losses. Its change of the voters waits for nothing but the commit of the last configuration, where the code waits for
-more (D-231, D-317). So it tries every order that the code allows and more. It has no switch for D-317.
+**What the model leaves out.** Orders where another one that it tries does no less, by six reductions: a loss, a word and
+an entry wait until somebody can tell, who stands waits until it has won, and what nobody can ask for any more is
+forgotten. The test compares it with a search without them, for eleven rules on seven sizes, two of them below 1,000
+seeds: at most three servers with two terms and three entries, or three terms and two, and four servers with two
+entries. It asks whether something is wrong, not what. The slow answer has a comparison of its own. Beside the test the
+whole rule held without any reduction on three servers (22,075,053 states) and beside the change (76,457,976; runs
+53053139982 and 53054569174). The model has no time, snapshots, splits, merges, placeholders that become replicas or
+third loss, and no start without a loss, which by reading adds nothing: all but the role is on the disk. Its one change
+of the voters waits only for the commit of the last configuration, the code for more (D-231, D-317): so for this change
+and size it allows what the code allows and more. It has no switch for D-317.
 
-**Measured** (run 53042197499; the whole rule, one thread, the sweep profile):
+**Measured** (run 53054569174; the whole rule, one thread, the sweep profile):
 
 | Group | States | Time | Memory |
 |---|---|---|---|
-| 3 servers, 3 terms, 3 entries, 2 losses | 2,971,334 | 13.4 s (152 s without optimization) | 118 MB |
-| the same with 4 entries | 14,749,006 | 104.5 s | 781 MB |
-| 4 servers, a change of the voters, 2 terms, 1 loss | 12,575,677 | 54.8 s | 457 MB |
-| 5 servers, 2 terms, 3 entries, 2 losses | 31,321,768 | 234.6 s | 1,757 MB |
+| 3 servers, 3 terms, 3 entries, 2 losses | 3,833,964 | 20.7 s (256.1 s without optimization) | 203 MB |
+| the same with 4 entries | 20,774,487 | 110.4 s | 892 MB |
+| 4 servers, a change of the voters, 2 terms, 1 loss | 14,427,915 | 59.3 s | 754 MB |
+| 5 servers, 2 terms, 3 entries, 2 losses | 32,097,402 | 211.1 s | 1,786 MB |
 
 The last three run from 1,000 seeds on. The first runs at the gate, and not at CI's 100 seeds, whose shard builds
 without optimization: the gate runs it on the same head. The whole binary takes 14 s at 20 seeds and 281 s at 1,000 in
