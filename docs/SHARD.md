@@ -927,7 +927,7 @@ nothing. Otherwise one synced batch on each replica holds:
   term 1 and P's configuration at `s`, naming no checkpoint; the configuration key; and
   an incarnation drawn fresh for R's replica, with no quarantine flag, since a split does
   not copy P's quarantine to R (Q26) except where this replica of P is quarantined, when
-  the batch carries R's flag too (D-130), or not where P votes again and `s` lies behind its word
+  the batch carries R's flag too (D-130) unless P votes again and `s` lies behind its word
   (D-316);
 - no user key: with one engine per node R's data is already where it is (Q2).
 

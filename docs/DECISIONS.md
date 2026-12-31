@@ -54922,31 +54922,33 @@ run asks for that.
 **Turned down.** *A right half without a mark as soon as the parent was told.* It is the broken way of the tests: the
 half of an older split votes though the lost store may have (130 of 1,000 seeds, run 53017549772).
 
-**Four checks were blind.** `no_vote_after_a_loss` knew no right half that votes without a word of its own. In seed 175
+**Three checks were blind.** `no_vote_after_a_loss` knew no right half that votes without a word of its own. In seed 175
 of the merges a crash cut the word from the trace when the disk had it, and the check called the lead that followed a
 lost store's (run 53002679679). A start and an install say the word again now (`restored`), and the check asks it for
-its fence. The operator of the runs asked under a number that every node drops, so nothing split (run 52998195145). And
-the runs took a new right half for a voter before its store had said that it has a mark, so they took two stores of one
-range at once (run 53013276579).
+its fence. And the runs took a new right half for a voter before its store had said that it has a mark, so they took two
+stores of one range at once (run 53013276579).
 
-**Shown.** Each run has three nodes with the settings of the program's file and its clients, over 1,000 seeds.
+**Shown.** The first three are runs of three nodes with the settings of the program's file, under its clients, over
+1,000 seeds each.
 - *One node loses its store,* and then the one that led goes for good. All ranges go on on each seed. The rebuilt store
   elected the other one on 709 and led on 733. Where it never votes, the user range stands still on each (run
-  52996072803).
+  53020089622).
 - *Two nodes lose theirs, one after the other, while the user range is split.* Then the third goes for good, and both
   halves go on on each seed. A rebuilt node made its right half before the word on 320 seeds, from an older entry on 138
-  and behind the word on 356 (run 53017549772).
+  and behind the word on 356 (same run).
 - *The same with two merges* and a split between them. On 174 seeds node 3 took in a range before both stores had their
   word there (same run).
 - *The program with real processes:* a node whose store was damaged votes again as another one is killed. Without the
   switch the test fails (run 52998643482).
 - *Plants,* each red at its words beside a green control: the server's side (runs 52994167927 and 53006899887), the
-  checks (runs 53002719177, 53003349024 and 53010504701), and the floors (run RUN22).
-- *The digests* of the 185 families whose hosts do not set the switch are what they were (run RUNDIG).
+  checks (runs 53002719177, 53003349024 and 53010504701), and the floors (run 53019028335).
+- *The digests* of the 185 families whose hosts do not set the switch are what they were (run 53022572534).
 
-**Left out.** No run of `disks` tells a store. The program refuses to merge (D-261), so the runs of the merges set the
-wait themselves. A told leader that stands at a merge that it cannot apply hands over, as any other does (D-276): that
-is by reading.
+**Left out.** The program moves no range by itself (`rebalance: None`), so what the balance does with a rebuilt node is
+shown by the policy's own tests and its model. No run of these nodes changes the voters of a range; the core's own
+schedules do (D-315). No run of `disks` tells a store. The program refuses to merge (D-261), so the runs of the merges
+set the wait themselves. A told leader that stands at a merge that it cannot apply hands over, as any other does
+(D-276): that is by reading.
 
 ---
 
