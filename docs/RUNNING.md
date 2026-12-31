@@ -103,9 +103,9 @@ is that one which they name as the older copy, at its next start.
 ## When a node gets another address
 
 Stop the node. In its own file change `listen` and its line in `[cluster.nodes]`, and start it again. It finds the
-others by its file or by its `NODE` and tells them where it is. They need no change for that, and keep the new address
-in their own `NODE`. Change its line in their files too, and start each of them again when it suits. A client's
-`--nodes` needs the new address as well.
+others by its file or by its `NODE` and tells them where it is, once a second until each has the new address in its own
+`NODE`. They need no change for that. Change its line in their files too, and start each of them again when it suits. A
+client's `--nodes` needs the new address as well.
 
 If all three get another address, change them one after the other, or change all three files first. Two nodes that moved
 do not find each other if each knows only the old address of the other, from its file and its `NODE`: the third one does
