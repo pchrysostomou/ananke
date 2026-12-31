@@ -54827,8 +54827,7 @@ on two machines (run 52976045086), and machines 1 to 26 are divided again.
 
 ## D-315 — A store that was built after a loss votes again once it holds its own committed fence
 
-**Decided 2026-12-31** in step 10 of the program that runs real nodes (D-292), for #457. The host with many ranges
-follows.
+**Decided 2026-12-31** for #457, in step 10 of the program that runs real nodes (D-292).
 
 **Question.** A store that a re-seed built has lost what the old one had promised, so it never votes (D-035). Once two
 of a group's three stores have been rebuilt, nobody can win an election. When may such a store vote again?
@@ -54842,19 +54841,19 @@ of a group's three stores have been rebuilt, nobody can win an election. When ma
 - *From then on* it is a store like any other, over a start and an install too. At a start it owes its longest promise.
 - *"Not known" never counts in a majority.* A follower counts if its last answer in this term had no mark, or if the
   fence of the store that it answers from is committed. So a leader loses its office with one follower's next store on
-  its way and the third server gone.
+  its way and the third server gone, where D-049 could keep it.
 - *A change of the voters waits* for each open fence of a follower, also for that of a store it has lost since, and for
   a follower that does not count. The second holds for two minimum election timeouts of its silence, also where a new
-  leader has not heard it yet. So a dead server does not hold up its own removal.
+  leader has not heard it yet. So a dead server does not hold up its own removal. *Open:* one that answers without a
+  store does, until it is stopped (run 52993933422). No write is at risk by it.
 - *The word is a frame of its own* (kind 15). Where the rule holds, the older one (14, D-312) is not taken, and a store
   that was told by that one is told anew: an older leader says it at the commit of the fence alone.
 - *The switch.* The rule holds only where a host sets `RaftConfig::rebuilt_stores_vote` beside `names_stores`.
   `identity::run` sets the second alone, since the host with many ranges does not store the word yet.
 
 **Who asked whether a store was built after a loss.** Standing, a lead that is handed over, the timer that forgets a
-leader, the answer to a request for a vote and the two echoes that carry a promise now ask whether it was *and has not
-been told*. The mark on the disk and in a copy, the refusal of an empty store and what a start traces ask the first
-alone.
+leader, the answer to a request for a vote and the two echoes with a promise now ask *and has not been told*. The mark
+on the disk and in a copy, the refusal of an empty store and what a start traces ask the first alone.
 
 **What it amends.** D-035: "never" ends with the word. D-212: a fence for each store, and the word waits until the store
 holds it. D-231: its second rule asks for every open fence, and for a follower that does not count. D-109: a placeholder
@@ -54865,24 +54864,25 @@ comes later.
 leaders in one term with a server that was taken out, with one store lost twice, and with two lost stores of five. Under
 this rule none of the three does (`sim/cores/tests/votes_again.rs`, run 52986027660).
 
-**A mend of a check.** `commit_majority` kept the configuration of a store that was lost. In schedule 6612 server 1 lost
-a store with a joint entry that nobody had committed, was told, led on its new store and committed with a majority of
-its own voters, and the check asked for both sets. Now it forgets that configuration with the store (run 52989396244).
+**A mend of a check.** `commit_majority` kept a lost store's configuration. In schedule 6612 server 1 lost a store with
+a joint entry that nobody had committed, was told, and committed on its new store with a majority of its own voters. The
+check asked for both sets. Now it forgets the configuration with the store (run 52989396244).
 
 **Shown.**
 - *Random schedules* (`schedules::AGAIN`), 100,000 in each of five worlds with up to eight lost stores: none has two
-  leaders in a term, loses a committed entry or serves a stale read, and in none does a store vote, stand or promise
-  before a word that its own committed fence stands behind (run 52986010958). 42,202 leaders had too few votes without
-  those of such stores, and 311 late answers of a lost store came after the next one's. The group went on after each
-  (run 52984150512).
+  leaders in a term, loses a committed entry or serves a stale read, and no store votes, stands or promises before a
+  word with its own committed fence behind it (run 52986010958). 42,202 leaders needed the votes of such stores, and 311
+  late answers of a lost store came after the next one's. The group went on after each (run 52984150512).
+- *They leave out* snapshots, compaction, splits and placeholders: an install on a told store has directed tests alone.
+  They lose a store only while at most a minority is silent. Without that limit 500,000 held too (run 52993933422).
 - *Broken ways.* Of these 500,000 schedules 48,146 catch the word before the commit, 25,461 one fence for a server and
   1,047 the word before the store holds its fence (run 52984150512). None catches a store that forgets its promise at a
-  start: a lease held after 240,093 steps of the schedules with reads, and after none was there a later leader beside
-  it. The directed test shows the stale read (run 52987488509).
+  start: beside no lease that held was there a later leader. The directed test shows the stale read (run 52987488509).
 - *Plants,* each red at its words beside a green control: six parts of the rule on the schedules (run 52986010958), whom
   a change waits for (run 52986027660), the promise (run 52987488509), the mend of the check (run 52989396244), and the
   frame, the late word, and the word that a one-group server keeps over a start and an install (run 52985140664).
-- *With the switch off* the digests of the 185 families are what they were (run RUN12).
+- *With the switch off* the digests of the 185 families are what they were (run 52987468362). The three new rows were
+  weighed at 1,000 seeds on two machines (run 52992830838).
 - *No check got weaker.* `no_vote_after_a_loss` lets a store vote after its `RaftVotesAgain`, which has a check.
 
 ---
