@@ -54918,10 +54918,8 @@ too).
 
 **Turned down.**
 - *A fence for the number 0* says nothing of the new voters. (run 52997252442).
-- *A server that stays holds the change up until it has a store.* One without a store for good then held up every
-  change, also the one that takes it out and the one that replaces a server that is gone.
-- *One entry for all voters of a change.* A late answer covers it. Three courses stopped the group (run 53015320025, a
-  reviewer's trial).
+- *A server that stays holds the change up until it has a store.* For good, it held up every change.
+- *One entry for all voters of a change.* A late answer covers it. Three courses stopped the group (run 53015320025).
 
 **The limit on losses.** In the new worlds no store is lost where more than a minority of a set of voters would then be
 without a vote. That is asked of each set in force and of the voters of a change under way, since no leader knows of a
@@ -54938,14 +54936,13 @@ installed, and no limit was found for that. No host with many ranges sets the sw
   given up for a voter (run 53018745060).
 - *The late answer* is held by directed tests, each beside the same course without it. Random schedules without the
   limit did not show it (run 53015320025).
-- *The older worlds* (`schedules::AGAIN`) and the other tests of that binary are green at 1,000 seeds (run 53018745060).
-- *The broken way* (`AsksNobodyWhoStays`) stops 76 of 4,000 groups in the same run, and `UnknownStoreCounts` (D-315) is
-  still caught by its test.
+- *The older worlds* (`schedules::AGAIN`) and the other tests of that binary are green in the same run.
+- *The broken way* (`AsksNobodyWhoStays`) stops 76 of 4,000 groups in the same run; `UnknownStoreCounts` fails its test.
 - *Check 13* follows each server that a given-up change was to add, whoever was silent. It takes a give-up for a voter
   in force from every host, since the trace does not say who has the switch.
 - *Plants,* each red at its words beside a green control: the majorities and what counts for them (runs 53008086963 and
-  53011321230), the late answer, who stays, the end of the wait, the check and a floor (runs 53020862025, 53021441593
-  and 53026827733), and the older floors (runs 53008608884 and 53010386479).
+  53011321230), and the late answer, who stays, the end of the wait, the check and a floor (runs 53020862025,
+  53021441593 and 53026827733).
 - *With the switch off* the digests of the 185 families are what they were (run 53022572534).
 
 ---
