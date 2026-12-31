@@ -195,11 +195,11 @@ fn a_leader_on_a_rebuilt_store_is_not_asked_by_the_voters_that_the_lost_one_held
         term: 4,
         index: 1,
     };
-    let both = [joint.clone(), lost(), leads(), on(1), on(3), commit.clone()];
+    let both = [joint.clone(), lost(), leads(), on(2), on(1), commit.clone()];
     assert_eq!(commit_majority(&both, 3), Ok(()), "two of three hold it");
-    let one = [joint.clone(), lost(), leads(), on(3), commit.clone()];
+    let one = [joint.clone(), lost(), leads(), on(2), commit.clone()];
     assert!(commit_majority(&one, 3).is_err(), "one of three holds it");
-    let kept = [joint, leads(), on(1), on(3), commit];
+    let kept = [joint, leads(), on(2), on(1), commit];
     let why = commit_majority(&kept, 3).expect_err("the store that holds the joint entry leads");
     assert!(why.contains("joint with [2, 3, 5]"), "{why}");
 }
