@@ -642,12 +642,14 @@ fn a_member_asks_at_both_places_until_each_has_answered() {
         at(0),
     );
     assert_eq!(book.whither(two).0, place(9), "NODE knows a later start");
-    assert_eq!(book.questions(at(0)), [place(2), place(3), place(9)]);
+    let all = [(place(2), 5), (place(3), 6), (place(9), 7)];
+    assert_eq!(book.questions(at(0)), all);
     assert_eq!(book.questions(at(0)), [], "once a second");
     let here = book.here(5, CLUSTER, at(0)).encode();
     book.judge(place(2), &started(2, 4, Kind::Here, 101), &here, at(0));
     assert_eq!(book.whither(two).0, place(2), "where it answered");
-    assert_eq!(book.questions(at(1)), [place(3)], "node 2 has answered");
+    let left = [(place(3), 6)];
+    assert_eq!(book.questions(at(1)), left, "node 2 has answered");
 }
 
 /// Who asks is where its question comes from.
@@ -675,7 +677,8 @@ fn a_place_is_that_of_the_node_that_answers_there() {
         let here = book.here(5, CLUSTER, at(0)).encode();
         book.judge(place(2), &from(2, Kind::Here, 101), &here, at(0));
         let three = book.whither(name(ServerId(3))).0;
-        (found, three, book.elsewhere.clone(), book.questions(at(1)))
+        let asked = book.questions(at(1)).into_iter().map(|(at, _)| at);
+        (found, three, book.elsewhere.clone(), asked.collect())
     };
     let asks = Verdict::Answer(Kind::Ask, 0, ask(5));
     let told = vec![(3, place(2), 2)];
@@ -695,6 +698,111 @@ fn a_place_is_that_of_the_node_that_answers_there() {
         (Verdict::Done, place(2), 0),
         "the broken node goes on"
     );
+}
+
+/// An answer counts for the question that is open. Node 3 has answered at its place, and a second delivery of
+/// that is on its way when node 2 comes to the same address and is asked.
+// D-311
+#[test]
+fn an_answer_to_an_earlier_question_does_not_close_the_next_one() {
+    let at = |second| Instant::ZERO + Duration::from_secs(second);
+    let mut who = is(Standing::Member, Variant::Correct);
+    who.node.peers.get_mut(&3).expect("node 3").at = place(9).to_string();
+    let mut book = Book::new(who, 5);
+    let here = |book: &Book, question| book.here(question, CLUSTER, at(0)).encode();
+    let (_, first) = *book
+        .questions(at(0))
+        .last()
+        .expect("asked at node 3's place");
+    let answer = here(&book, first);
+    book.judge(place(9), &from(3, Kind::Here, 101), &answer, at(0));
+
+    let found = book.judge(place(9), &from(2, Kind::Found, 101), &Bytes::new(), at(1));
+    let Verdict::Answer(Kind::Ask, 0, next) = found else {
+        panic!("node 2 is not asked: {found:?}");
+    };
+    book.judge(place(9), &from(3, Kind::Here, 101), &answer, at(1));
+    assert_eq!(book.elsewhere, [], "the late answer closes no question");
+    let next = here(&book, asked(&next).expect("a question"));
+    book.judge(place(9), &from(2, Kind::Here, 101), &next, at(1));
+    assert_eq!(book.elsewhere, [(3, place(9), 2)], "node 2 is there");
+    let three = book.whither(name(ServerId(3))).0;
+    assert_eq!(three, place(3), "node 3 is where the file has it");
+}
+
+/// Node 3 ran at one address with its start 9, by `NODE` or by its packets. Then a packet comes from another
+/// address with a start that cannot follow, and whoever is there answers the question that it brings. If that
+/// is the start of the packet, node 3 runs on an older copy of its disk. The log says so once, and the node is
+/// not looked for there. If it is a start that can follow, the packet was only late.
+// D-311
+#[test]
+fn a_node_on_an_older_copy_of_its_disk_is_told_of() {
+    type Start = (u64, u32);
+    let at = |second| Instant::ZERO + Duration::from_secs(second);
+    let says = |(count, random): Start, kind| Head {
+        run: Run { count, random },
+        ..from(3, kind, 101)
+    };
+    let nothing = Bytes::new();
+    // Node 3 ran at `last`, and `sends` comes from `there`, where `answers` is. `meanwhile` is a start that is
+    // heard while that answer is on its way. Gives what the log says, where node 3 is thought to be, and how
+    // often this node has asked `there`.
+    let course = |by_node, [last, there]: [u64; 2], sends, answers, meanwhile: Option<Start>| {
+        let (last, there) = (place(last), place(there));
+        let mut who = is(Standing::Member, Variant::Correct);
+        let peer = who.node.peers.get_mut(&3).expect("node 3");
+        peer.at = last.to_string();
+        if by_node {
+            (peer.run.count, peer.run.random) = (9, 1);
+        }
+        let mut book = Book::new(who, 5);
+        if !by_node {
+            book.judge(last, &says((9, 1), Kind::Carried), &nothing, at(0));
+        }
+        let (mut told, mut asked) = (Vec::new(), 0);
+        let seconds = if meanwhile.is_some() { 1 } else { 3 };
+        for second in 0..seconds {
+            let now = at(second);
+            book.judge(there, &says(sends, Kind::Carried), &nothing, now);
+            let questions = book.questions(now);
+            if let Some(start) = meanwhile {
+                book.judge(last, &says(start, Kind::Carried), &nothing, now);
+            }
+            for (_, question) in questions.into_iter().filter(|(to, _)| *to == there) {
+                let here = book.here(question, CLUSTER, now).encode();
+                book.judge(there, &says(answers, Kind::Here), &here, now);
+                asked += 1;
+            }
+            told.extend(book.older.drain(..));
+        }
+        let told = told
+            .iter()
+            .map(|it: &Older| (it.answers, it.at, it.start, it.known));
+        let told: Vec<_> = told.collect();
+        (told, book.whither(name(ServerId(3))).0, asked)
+    };
+    // The packet alone brings one question. At the address of its file this node looks for node 3 until it has
+    // found it, so there it asks each second.
+    for (by_node, places, times) in [
+        (true, [3, 9], 1),
+        (false, [3, 9], 1),
+        (true, [9, 3], 3),
+        (false, [9, 3], 3),
+    ] {
+        let [last, there] = places.map(place);
+        let older = |start| (vec![(3, there, start, 9)], last, times);
+        let ends = |sends, answers| course(by_node, places, sends, answers, None);
+        assert_eq!(ends((6, 7), (6, 7)), older(6), "an earlier start");
+        assert_eq!(ends((9, 7), (9, 7)), older(9), "a second start 9");
+        assert_eq!(ends((6, 7), (9, 1)).0, [], "late, and start 9 is there");
+        assert_eq!(
+            ends((6, 7), (10, 7)).0,
+            [],
+            "late, and a later one is there"
+        );
+        let since = course(by_node, places, (6, 7), (9, 1), Some((10, 3))).0;
+        assert_eq!(since, [], "it started again after it had answered");
+    }
 }
 
 /// A client that names its cluster does so from its first packet on, and no answer changes it.

@@ -423,7 +423,7 @@ fn a_disk_lost_at_a_first_member_says_how_to_go_on() {
     assert_eq!(node.cluster(), cluster);
     stays(
         &three,
-        1,
+        (1, 1),
         0,
         cluster,
         "of cluster {} already, and nothing was done",
@@ -431,23 +431,25 @@ fn a_disk_lost_at_a_first_member_says_how_to_go_on() {
 }
 
 /// `init` at node 1, with and without `--give-up` for `cluster`, ends with `code` and `says`, and no node has
-/// changed what its disk says of it. The one at `lost` of the three has an empty disk.
-fn stays(three: &Three, lost: usize, code: i32, cluster: u64, says: &str) {
+/// changed what its disk says of it. The one at `lost` of the three has an empty disk, and each of the others
+/// is a member that has never heard as many of the three as `unheard` says.
+fn stays(three: &Three, (lost, unheard): (usize, usize), code: i32, cluster: u64, says: &str) {
     let stand = || -> Vec<String> {
         let of = |node: &Node| read(&node.dir.join("data/NODE"));
         three.nodes.iter().map(of).collect()
     };
     // D-311: a member writes down where it heard each other node, within a second or so, and that is no work of
-    // `init`. So the first picture has the start of each member at the other one, and it has stood for longer
-    // than lies between two such writes.
+    // `init`. So the first picture has the start of each one that it hears, and has stood for longer than lies
+    // between two such writes.
     let mut before = stand();
     wait("the members have written down whom they heard", || {
         RealEnv::run(|env| async move { env.clock().sleep(Duration::from_millis(1500)).await });
         let last = std::mem::replace(&mut before, stand());
         // The file has its text twice, so one copy of it is counted.
         let copy = |node: &String| node.split("\ncrc ").next().map(str::to_owned);
-        let unheard = |node| copy(node).map_or(0, |it| it.matches(" run 0 ").count());
-        last == before && before.iter().all(|node| unheard(node) <= 1)
+        let starts = |node| copy(node).map_or(0, |it| it.matches(" run 0 ").count());
+        let mut members = before.iter().filter(|node| !node.is_empty());
+        last == before && members.all(|node| starts(node) == unheard)
     });
     let number = cluster.to_string();
     for more in [&[][..], &["--give-up", &number]] {
@@ -472,7 +474,7 @@ fn a_cluster_with_a_member_is_not_given_up() {
     write(&file, own);
     three.nodes[0].loses_its_disk();
     let says = "belongs to cluster {}, so no other one is founded with it";
-    stays(&three, 0, 1, cluster, says);
+    stays(&three, (0, 0), 1, cluster, says);
 }
 
 /// While node 2 waits, a disk comes there with the engine of an earlier version, and `init` is typed before the

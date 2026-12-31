@@ -54643,11 +54643,9 @@ full has its code in a unit test, and no test by processes.
 
 **Decided 2026-12-31** as the first half of step 10 of the program that runs real nodes (D-292).
 
-**Question.** A node knows the others by their numbers, and each packet says who sent it (D-308). So an address says
-only where to send, and a node may get another one. Until now that worked only for as long as the others ran: `NODE`
-kept the addresses of the founding, and nothing asked at a start. After a restart a node knew the addresses of its own
-file alone. And where another node had taken an address over, packets went on going to the wrong one. How does a node
-find the others then?
+**Question.** A node knows the others by their numbers (D-308), so one may get another address. Until now that worked
+only while the others ran: `NODE` kept the addresses of the founding, and nothing asked at a start. And where another
+node had taken an address over, packets went on going to the wrong one. How does a node find the others?
 
 **Decided.**
 - *The place is kept.* `at` in the line of each other node in `NODE` is where the last packet of its store on file came
@@ -54659,34 +54657,40 @@ find the others then?
   and the exit code of a write that fails at a start.
 - *A member asks the two others* (`Ask`, for store 0) at its start, at the place in `NODE` and at the address of its
   file, each second until each has answered. The server does not wait for it. An `Ask` moves the place of who sends it,
-  as any packet does.
+  as any packet does. Each question has a number of its own, which its repeats keep. So an answer that counts was given
+  after that question was first asked.
 - *The wrong one.* A `Found` from the place of a node is answered with an `Ask`, and the `Here` says who is there. The
   place is that one's from then on. The other is where the file has it. Where the file names this very place, nothing is
   sent to it until it is heard, and the node goes on asking there. The log says it once, as a warning: "node 3 was
   thought to be at ADDRESS, and node 2 answers there" (`NodeElsewhere`).
+- *An older copy.* A start that cannot follow the last one known has a lower number, or the same and another random
+  number. A packet of it moves no place. It is late, or that node runs on an older copy of its disk and has forgotten
+  what it said (ananke#460). So the node asks there, and if that start answers, the log says it once, as a warning:
+  "node 3 at ADDRESS runs on an older copy of its disk" (`NodeOlder`). D-308 says that such a node, if it has moved as
+  well, is found once the others start again. This amends it: it is not found before its starts have caught up.
 - *A client can name its cluster*: `ananke-client --cluster NUMBER`, the number as `init` and a node's log print it. Its
   first packet has it, and no answer changes it.
 
 **Turned down.**
-- To take the place from the `Found` itself: a `Found` can be late, and the answer to an open question cannot be one
-  from before it.
+- To take the place from the `Found` itself: it can be a late one.
+- To look for a node on an older copy where it is now: it would take part with what it has forgotten.
 - To write at each packet: a place changes with a start, and a write a second is enough, since the start asks at both
   addresses.
 - To let a node pass on where a third one is: two nodes that moved and know only old addresses of each other do not find
   each other. `docs/RUNNING.md` says what to do.
 
 **How it is tested.**
-- A unit test for each rule, beside the node that leaves it out. Six planted faults each turn the test red that is meant
-  for it, beside a green control (run 52953850006).
+- A unit test for each rule, beside the node that leaves it out. Planted faults each turn the test red that is meant for
+  it, beside a green control (runs 52953850006 and RUN7).
 - In the simulator (`names::moved`) all three move, with crashes, cut links, a late second delivery and a client, on
-  1,000 seeds. The same course runs with `PlaceNotKept`, `LatePacketMovesAt`, `AskMovesNothing` and `WrongOneStays`, and
-  each is caught on every seed that it has (run 52972401624).
+  1,000 seeds, and nobody is said to run on an older copy. The same course runs with `PlaceNotKept`,
+  `LatePacketMovesAt`, `AskMovesNothing` and `WrongOneStays`, and each is caught on every seed that it has (run RUN7).
 - A write of `NODE` that fails while the server runs: in the simulator the node ends and its socket says nothing any
   more (`names::stuck`), and as a process it ends with code 21 and names `NODE`. A socket that speaks on and an error
-  without its words are planted and red (runs 52972401624 and 52964760880).
+  without its words are planted and red (run 52972401624).
 - By processes node 2 takes the address of node 3, which is away. Node 1 says so as a warning, writes where node 2 is,
-  and goes on with it after a restart. Planted without the warning's words and without the kept place, it is red at
-  each.
+  and goes on with it after a restart. And node 3 runs on a copy that was made before its last start, which the two
+  others say. Planted without either warning and without the kept place it is red (run RUN7).
 - The digests of the 185 families are what they were (run 52955245232).
 - The two new rows of the night are weighed on two machines (run 52972427153). One of them made its machine the heaviest
   of all, so machines 1 to 26 are divided again.

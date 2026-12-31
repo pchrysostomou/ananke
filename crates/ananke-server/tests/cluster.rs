@@ -69,10 +69,15 @@ impl Node {
 
     /// Gives `files` in the data directory the mode `mode`. Both go to the shell as they are.
     fn chmod(&self, mode: &str, files: &str) {
-        let line = format!("cd \"$0\" && chmod {mode} {files}");
-        let data = self.dir.join("data");
-        let done = Command::new("sh").args(["-c", &line]).arg(data).status();
-        assert!(done.expect("a shell").success(), "chmod {mode} {files}");
+        self.shell("data", &format!("chmod {mode} {files}"));
+    }
+
+    /// Runs `line` in the directory `below` of this node's own.
+    fn shell(&self, below: &str, line: &str) {
+        let line = format!("cd \"$0\" && {line}");
+        let there = self.dir.join(below);
+        let done = Command::new("sh").args(["-c", &line]).arg(there).status();
+        assert!(done.expect("a shell").success(), "{line}");
     }
 }
 
@@ -519,6 +524,44 @@ fn a_node_that_moved_is_found_and_who_is_not_there_any_more_is_named() {
     cluster.read_all(&[1, 2, 3]);
     cluster.nodes[0].running = None;
     cluster.put("without node 1", 3);
+}
+
+/// ananke#460: node 3 runs on a copy of its directory that was made before its last start. The two others say
+/// so while they run, each once. Nothing stops node 3 yet.
+// D-311
+#[test]
+fn a_node_on_an_older_copy_of_its_directory_is_named_by_the_others() {
+    let mut cluster = Cluster::new("");
+    cluster.put("before", 3);
+    let runs = |cluster: &Cluster| {
+        let of = |id: usize| read(&cluster.nodes[id].dir.join("data/NODE"));
+        let three = |text: String| {
+            let line = text.lines().find(|line| line.starts_with("peer 3 "));
+            line.map(str::to_owned)
+        };
+        [0, 1].map(|id| three(of(id)))
+    };
+    cluster.nodes[2].running = None;
+    cluster.nodes[2].shell(".", "cp -R data copy");
+    let before = runs(&cluster);
+    cluster.nodes[2].running = Some(start(&cluster.nodes[2].dir));
+    wait("the two others have written the new start down", || {
+        let now = runs(&cluster);
+        (0..2).all(|id| now[id].is_some() && now[id] != before[id])
+    });
+    cluster.nodes[2].running = None;
+    cluster.nodes[2].shell(".", "mv data last && mv copy data");
+    cluster.nodes[2].running = Some(start(&cluster.nodes[2].dir));
+    let there = cluster.nodes[2].addr;
+    let says = format!("node 3 at {there} runs on an older copy of its disk: ");
+    for id in [0, 1] {
+        wait("a node says that node 3 is an older copy", || {
+            cluster.nodes[id].says(&says) == 1
+        });
+        let log = cluster.nodes[id].log();
+        let line = log.lines().find(|line| line.contains(&says));
+        assert!(line.is_some_and(|line| line.contains(" WARN ")), "{line:?}");
+    }
 }
 
 /// ananke#43: node 1 may not make a file in its data directory any more while it runs. Node 2 starts again, which

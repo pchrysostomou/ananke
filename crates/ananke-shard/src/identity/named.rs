@@ -14,6 +14,10 @@
 //! From then on the place is that one's, and the other is where the configuration has it, or nowhere until
 //! it is heard ([`TraceEvent::NodeElsewhere`]).
 //!
+//! *An older copy.* A node says the number of its start, which its disk had first, and a random number that
+//! it has drawn. Where one of the others says what cannot follow its last start, the packet is late or that
+//! disk is an older copy. The node asks there, and the answer tells the two apart ([`TraceEvent::NodeOlder`]).
+//!
 //! *What is taken* ([`Book::judge`]), in this order:
 //! 0. A packet for another store is dropped. Its sender hears `Found`, once a second at most, if it is
 //!    a node of this cluster. One of kind 0 from a node has to name the store that it is for.
@@ -160,18 +164,57 @@ pub struct Book {
     asks: BTreeSet<u64>,
     /// Those that were thought to be where another node has answered, with the place and that one.
     elsewhere: Vec<(u64, SocketAddr, u64)>,
+    /// Where a packet came from that says of one of the others what cannot follow its last start
+    /// ([`goes_back`]). This node asks there who that is.
+    doubts: BTreeSet<SocketAddr>,
+    /// Those that have answered so and run on an older copy of their disk, for the log, and the start that it
+    /// has said of each.
+    older: Vec<Older>,
+    told: BTreeMap<u64, Run>,
     /// The other nodes that it heard of: each one's address and store.
     beyond: BTreeMap<u64, (SocketAddr, u64)>,
-    /// When it last heard each of these stores, and the newest start of it that it heard.
-    heard: BTreeMap<u64, (Instant, u64)>,
+    /// When it last heard each of these stores.
+    heard: BTreeMap<u64, Instant>,
     said: BTreeMap<(SocketAddr, Why), Instant>,
     found: BTreeMap<(SocketAddr, ()), Instant>,
-    /// The questions that wait for an answer.
-    asked: BTreeMap<(SocketAddr, ()), Instant>,
+    /// The questions that wait for an answer, by the address asked, and the number of the next one.
+    asked: BTreeMap<SocketAddr, Question>,
     question: u64,
     /// Whether the node has ended ([`Named::ends`]).
     // D-311
     ended: bool,
+}
+
+/// A question who is there that waits for its answer. An answer counts for it alone, so whoever gave it was
+/// there after this node first asked.
+#[derive(Clone, Copy, Debug)]
+struct Question {
+    /// Its number. It is asked again under the same one until it is answered, and the next one has another.
+    number: u64,
+    /// When it was asked last.
+    last: Instant,
+    /// The newest start of each of the three that this node knew of when it first asked.
+    known: [Run; 3],
+}
+
+/// One of the others has answered, and its start cannot follow the one that was known before it was asked. No
+/// start is said to anybody before it is on the disk, so that disk has gone back: it is an older copy.
+// D-311
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Older {
+    /// The node that has answered.
+    pub answers: u64,
+    /// Where.
+    pub at: SocketAddr,
+    /// The number of its start.
+    pub start: u64,
+    /// That of the newest one that was known.
+    pub known: u64,
+}
+
+/// Whether `run` is an earlier start than `known`, or another one under the same number.
+fn goes_back(run: Run, known: Run) -> bool {
+    run.count < known.count || (run.count == known.count && run.random != known.random)
 }
 
 /// Whether what `last` keeps of `key` is older than `after`, or is not there: then it is now.
@@ -212,6 +255,9 @@ impl Book {
             news: BTreeMap::new(),
             asks: others(&is),
             elsewhere: Vec::new(),
+            doubts: BTreeSet::new(),
+            older: Vec::new(),
+            told: BTreeMap::new(),
             is,
             beyond: BTreeMap::new(),
             heard: BTreeMap::new(),
@@ -254,33 +300,102 @@ impl Book {
         (keeps && next != self.is.node).then_some(next)
     }
 
-    /// Where this node asks now who is there, once a second at most: for each of the others that has not
-    /// answered yet at the place where it was last, and at the one of the configuration.
+    /// Where this node asks now who is there, once a second at most, and under which number: for each of the
+    /// others that has not answered yet at the place where it was last, and at the one of the configuration,
+    /// and wherever a packet came from that gives a doubt.
     // D-311
-    pub fn questions(&mut self, now: Instant) -> Vec<SocketAddr> {
+    pub fn questions(&mut self, now: Instant) -> Vec<(SocketAddr, u64)> {
+        let mut all = std::mem::take(&mut self.doubts);
         let at = |id: &u64| [self.places.get(id), self.is.places.get(id)];
-        let all = self.asks.iter().flat_map(at).flatten().copied();
-        let mut all: Vec<SocketAddr> = all.collect::<BTreeSet<_>>().into_iter().collect();
-        all.retain(|at| due(&mut self.asked, (*at, ()), now, ASKED));
-        all
+        all.extend(self.asks.iter().flat_map(at).flatten());
+        let asks = |at| Some((at, self.asks_at(at, now)?));
+        all.into_iter().filter_map(asks).collect()
+    }
+
+    /// The number under which `at` is asked now who is there. `None`: it was asked less than a second ago.
+    fn asks_at(&mut self, at: SocketAddr, now: Instant) -> Option<u64> {
+        let waits = |asked: &Question| now.duration_since(asked.last) < ASKED;
+        if let Some(asked) = self.asked.get_mut(&at) {
+            if waits(asked) {
+                return None;
+            }
+            asked.last = now;
+            return Some(asked.number);
+        }
+        if self.asked.len() >= KEPT {
+            self.asked.retain(|_, asked| waits(asked));
+            if self.asked.len() >= KEPT {
+                return None;
+            }
+        }
+        let number = self.question;
+        self.question = number.wrapping_add(1);
+        let known = self.is.three.map(|id| self.newest(id));
+        let last = now;
+        self.asked.insert(
+            at,
+            Question {
+                number,
+                last,
+                known,
+            },
+        );
+        Some(number)
+    }
+
+    /// The newest start of node `id`, by its store on file, that this node knows of.
+    fn newest(&self, id: u64) -> Run {
+        let on_file = self.is.node.peers.get(&id).map(|peer| peer.run);
+        let on_file = on_file.unwrap_or_default();
+        let heard = self.news.get(&id).map_or(on_file, |(_, run)| *run);
+        if heard.count < on_file.count {
+            on_file
+        } else {
+            heard
+        }
+    }
+
+    /// Takes note of an answer to `asked` from a start that cannot follow the one that was known then. The log
+    /// says it once for each start of that node.
+    // D-311
+    fn looks_back(&mut self, at: SocketAddr, head: &Head, asked: &Question) {
+        let mut three = self.is.three.into_iter().zip(asked.known);
+        let Some((id, known)) = three.find(|(id, _)| *id == head.node) else {
+            return;
+        };
+        let peer = self.is.node.peers.get(&id);
+        let on_file = peer.is_some_and(|peer| peer.store == head.store);
+        if on_file && goes_back(head.run, known) && self.told.insert(id, head.run) != Some(head.run)
+        {
+            self.older.push(Older {
+                answers: id,
+                at,
+                start: head.run.count,
+                known: known.count,
+            });
+        }
     }
 
     /// Takes note of where the store that sent `head` is, if it is the one on file for one of the three.
     fn hears(&mut self, at: SocketAddr, head: &Head, now: Instant) {
         let three = self.is.three.contains(&head.node);
         let peer = self.is.node.peers.get(&head.node);
-        let Some(peer) = peer.filter(|peer| three && peer.store == head.store) else {
+        if !peer.is_some_and(|peer| three && peer.store == head.store) {
             return;
-        };
+        }
         // An address changes only with a start, so a late packet of an earlier one moves nothing, also
-        // where this node has heard of the later start before its own last one.
-        let heard = self.heard.get(&head.store).map_or(0, |(_, start)| *start);
-        let late = head.run.count < heard.max(peer.run.count);
-        if late && self.is.rules != Variant::LatePacketMovesAt {
+        // where this node has heard of the later start before its own last one. If it is not late, that node
+        // runs on an older copy of its disk and has forgotten what it said (ananke#460). It is not looked for
+        // at a new address either, but the log says it: its answer to a question tells the two apart.
+        let back = goes_back(head.run, self.newest(head.node));
+        if back && self.is.rules != Variant::LatePacketMovesAt {
+            if self.told.get(&head.node) != Some(&head.run) && self.doubts.len() < KEPT {
+                self.doubts.insert(at);
+            }
             return;
         }
         self.places.insert(head.node, at);
-        self.heard.insert(head.store, (now, head.run.count));
+        self.heard.insert(head.store, now);
         if head.node != self.is.node.node {
             self.news.insert(head.node, (at, head.run));
         }
@@ -379,7 +494,7 @@ impl Book {
                 heard: self
                     .heard
                     .get(&peer.store)
-                    .map(|(at, _)| u32::try_from(ago(at)).unwrap_or(u32::MAX - 1)),
+                    .map(|at| u32::try_from(ago(at)).unwrap_or(u32::MAX - 1)),
             }
         });
         Here {
@@ -454,17 +569,21 @@ impl Book {
         }
         // It is a node of this cluster.
         let question = Here::decode(body).map(|here| here.question);
-        let answers = head.kind == Kind::Here
-            && question == Some(self.question)
-            && self.asked.remove(&(at, ())).is_some();
+        let open = self.asked.get(&at).copied();
+        let open = open.filter(|asked| head.kind == Kind::Here && question == Some(asked.number));
+        if let Some(asked) = &open {
+            self.asked.remove(&at);
+            self.looks_back(at, head, asked);
+        }
+        let answers = open.is_some();
         self.hears(at, head, now);
         if member && self.is.rules != Variant::WrongOneStays {
             // D-311: a `Found` says that this node has sent there what was meant for somebody else, and
             // only the answer to a question says who is there now.
             let others = |(id, place): (&u64, &SocketAddr)| *place == at && *id != head.node;
             let wrong = head.kind == Kind::Found && self.places.iter().any(others);
-            if wrong && due(&mut self.asked, (at, ()), now, ASKED) {
-                return Verdict::Answer(Kind::Ask, 0, ask(self.question));
+            if wrong && let Some(question) = self.asks_at(at, now) {
+                return Verdict::Answer(Kind::Ask, 0, ask(question));
             }
             let three = self.is.three.contains(&head.node);
             if answers && (!three || self.places.get(&head.node) == Some(&at)) {
@@ -626,11 +745,8 @@ impl<E: Environment> Named<E> {
         let Speaks::Node(book) = &self.speaks else {
             return;
         };
-        let (all, question) = {
-            let mut book = lock(book);
-            (book.questions(self.env.clock().now()), book.question)
-        };
-        for at in all {
+        let all = lock(book).questions(self.env.clock().now());
+        for (at, question) in all {
             // One that is lost is asked for again a second later.
             let _ = self.say(at, Kind::Ask, 0, &ask(question)).await;
         }
@@ -714,13 +830,23 @@ impl<E: Environment> Named<E> {
                 }
             };
             let now = self.env.clock().now();
-            let (verdict, first, elsewhere) = {
+            let (verdict, first, elsewhere, older) = {
                 let mut book = lock(book);
                 let before = book.knows(&head);
                 let verdict = book.judge(at, &head, &body, now);
                 let elsewhere = std::mem::take(&mut book.elsewhere);
-                (verdict, !before && book.knows(&head), elsewhere)
+                let older = std::mem::take(&mut book.older);
+                (verdict, !before && book.knows(&head), elsewhere, older)
             };
+            for it in older {
+                self.env.trace(TraceEvent::NodeOlder {
+                    node: lock(book).is.node.node,
+                    answers: it.answers,
+                    at: it.at,
+                    start: it.start,
+                    known: it.known,
+                });
+            }
             for (thought, at, answers) in elsewhere {
                 self.env.trace(TraceEvent::NodeElsewhere {
                     node: lock(book).is.node.node,
@@ -800,8 +926,8 @@ impl<E: Environment> Socket for Named<E> {
             let client = msg.first() == Some(&RANGED_RESPONSE_TAG);
             let store = store.or(client.then_some(0));
             let nowhere = named(at).is_some();
-            let asks = store.is_none() && !nowhere && due(&mut book.asked, (at, ()), now, ASKED);
-            let question = asks.then_some(book.question);
+            let asks = store.is_none() && !nowhere;
+            let question = asks.then(|| book.asks_at(at, now)).flatten();
             let broken = book.is.rules == Variant::NoReceiver;
             (member, (at, store), question, broken)
         };

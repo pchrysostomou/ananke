@@ -194,7 +194,7 @@ fn three_nodes_that_moved_find_each_other_after_a_loss_of_all_power() {
     let last = Some(Reply::Outcome(last));
     let (failed, all, first) = failing(seeds(), |seed| {
         let (rules, ran) = course(seed, Variant::Correct);
-        if rules == [true; 3] && ran.read == last {
+        if rules == [true; 3] && ran.read == last && ran.older == 0 {
             return Ok(());
         }
         Err(format!("seed {seed}: {ran:?}"))

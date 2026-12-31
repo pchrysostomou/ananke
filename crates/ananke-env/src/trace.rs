@@ -951,6 +951,21 @@ pub enum TraceEvent {
         /// The node that is there.
         answers: u64,
     },
+    /// A node has answered another one, and its start cannot follow the last one that was known before it was
+    /// asked. So it runs on an older copy of its disk (ananke#460).
+    // D-311
+    NodeOlder {
+        /// The node that asked.
+        node: u64,
+        /// The one that has answered.
+        answers: u64,
+        /// The address where it did.
+        at: SocketAddr,
+        /// The number of its start.
+        start: u64,
+        /// That of the last one that was known.
+        known: u64,
+    },
     /// A node drops packets of an address for this reason. It says so once a minute (ananke#43).
     // D-308
     NodeDrops {

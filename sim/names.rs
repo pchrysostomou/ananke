@@ -347,6 +347,8 @@ pub struct Moved {
     pub heard: BTreeSet<(u64, u64)>,
     /// What the key has at the end that was written while node 1 was away. None where somebody was not heard.
     pub read: Option<Reply>,
+    /// How often a node said of another that it runs on an older copy of its disk. None does.
+    pub older: usize,
 }
 
 /// Three nodes in a cluster, each a process that goes by `rules`.
@@ -479,7 +481,10 @@ pub fn moved(seed: u64, rules: Variant) -> Moved {
         cluster.call_at(FIRST_RANGE, Command::Get { key }, server_addr(place(leads)))
     });
     let soon = soon.into_iter().filter(|(_, of)| *of == 1);
+    let older = |record: &&TraceRecord| matches!(record.event, TraceEvent::NodeOlder { .. });
+    let older = cluster.sim.trace().iter().filter(older).count();
     Moved {
+        older,
         soon: soon.map(|(who, _)| who).collect(),
         wrong,
         heard,
