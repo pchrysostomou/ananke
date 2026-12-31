@@ -54926,26 +54926,26 @@ from the trace that the disk had, and the check took the next lead for a lost st
 install say the word again now (`restored`), and the check asks it for its fence. And the runs took a new right half for
 a voter before its store had said that it has a mark (run 53013276579).
 
-**Shown.** First 1,000 seeds each of three nodes with the program's settings, under its clients (run 53020089622).
+**Shown.** First 1,000 seeds each of three nodes with the program's settings, under its clients (run 53036394870).
 - *One node loses its store,* and then the one that led goes for good. All ranges go on on each seed. The rebuilt store
   elected the other one on 709 and led on 733. Where it never votes, the user range stands still on each.
 - *Two nodes lose theirs, one after the other, while the user range is split.* Then the third goes for good, and both
   halves go on on each seed. A rebuilt node made its right half before the word on 320 seeds, from an older entry on 138
   and behind the word on 356.
-- *The same with two merges* and a split between them. On 174 seeds node 3 took a range in before both stores had their
-  word.
+- *The same with two merges* and a split between them. On 174 seeds node 3 took a range in before both had their word.
 - *The program with real processes:* a node whose store was damaged votes again as another one is killed. Without the
   switch the test fails (run 52998643482).
 - *Plants,* each red at its words beside a green control: the server's side (runs 52994167927 and 53006899887), the
   checks (runs 53002719177, 53003349024 and 53010504701), the floors (run 53019028335), and the number of a right half
   and the word of a rebuilt node (run 53029294280).
-- *The digests* of the 185 families whose hosts do not set the switch are what they were (run 53022572534).
+- *The digests* of the 185 families whose hosts do not set the switch are what they were (run 53036652520). The five
+  rows of the night are weighed on two machines (run 53026340270).
 
 **Left out.** The program moves no range by itself (`rebalance: None`), so what the balance does with a rebuilt node is
 shown by the policy's own tests and its model. No run of these nodes splits a right half, or takes a store from a node a
 second time after it voted again: by reading the server does right in both. None changes the voters of a range; the
-core's own schedules do (D-315). No run of `disks` tells a store. The program refuses to merge (D-261), so the runs of
-the merges set the wait themselves. By reading, a told leader at a merge that it cannot apply hands over (D-276).
+core's own schedules do (D-315, D-317). No run of `disks` tells a store. The program refuses to merge (D-261), so its
+runs set the wait themselves. By reading, a told leader at a merge that it cannot apply hands over (D-276).
 
 ---
 
@@ -54991,7 +54991,7 @@ loss that nobody told it. With the sets in force alone 265 of 100,000 groups of 
 53015320025). The price: a change beside such a server has one loss less to spare until its next store votes again.
 
 **Open.** By reading, a user range of a node whose store was refused answers without one until a copy from its leader is
-installed, and no limit was found for that. No host with many ranges sets the switch yet.
+installed, and no limit was found for that. This goes for the program's nodes (D-316); no run of them changes voters.
 
 **Shown.**
 - *Random schedules* (`schedules::BARE`), 100,000 in each of two worlds in which a server answers without a store for a
