@@ -773,7 +773,7 @@ fn a_node_on_an_older_copy_of_its_disk_is_told_of() {
                 book.judge(there, &says(answers, Kind::Here), &here, now);
                 asked += 1;
             }
-            told.extend(book.older.drain(..));
+            told.append(&mut book.older);
         }
         let told = told
             .iter()
