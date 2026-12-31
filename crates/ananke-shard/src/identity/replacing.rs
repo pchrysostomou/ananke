@@ -9,7 +9,7 @@
 //! |---|---|---|---|
 //! | S1 | 3 | asks 1 and 2. Both have to be members of one cluster with its `[cluster]`, each has to speak for the store that stands on their joined list, both have to be settled, and for ten seconds neither may have heard Y | |
 //! | S2 | 3 | draws Z, takes a count that no other store has had, and writes the joined list with it | 3: `joining replace` |
-//! | S3 | 3 | asks both on. As long as both answers say that they are settled, it says `Take` to whoever does not have Z yet. The counts in the head are those of S2 | |
+//! | S3 | 3 | asks both on. As long as both say that they are settled, and that nobody has heard Y for ten seconds, it says `Take` to whoever does not have Z yet. The counts in the head are those of S2 | |
 //! | S4 | 1, 2 | compare the counts, write Z into their lists, and only then say `Here` | 1 and 2: Z |
 //! | S5 | 3 | has heard from both, by this very list, that they have Z: its engine gets the mark of a loss | 3: an empty engine, lost |
 //! | S6 | 3 | has its place, and its server fills it as after any loss | 3: `member` |
@@ -24,6 +24,11 @@
 //! have Z the old store is out, and a no would bring nothing back. It would only keep Z from being filled at all.
 //! But a node can lose what it has between S2 and S4 and keep its list. So no `Take` goes out by what a node has
 //! said before the last one.
+//!
+//! *The ten seconds hold for each `Take`, and behind a start they begin anew.* Whoever has Z tells Y so, and Y
+//! ends (D-318). Where Y does not reach that node, the other one says that it hears Y, and the order waits. And a
+//! member that was cut off may not know of a range that the two others have split off. That split needs Y, so it
+//! lies before the ten seconds, and the question to that member lies behind them.
 //!
 //! *Why the counts of the two others are compared* (S4). Node 1 is away. Node 2 takes Z, and then its disk
 //! is lost. Y was not lost, and comes back. Node 2 gets a new store, by 1 and Y, and is not settled yet. Now a
@@ -195,7 +200,7 @@ pub struct Replacing {
     refused: BTreeMap<u64, No>,
     /// For how many seconds nobody has heard the old store since the first question.
     quiet: Option<u32>,
-    /// Whether the open question was asked after the ten seconds. Only its answers count for S2.
+    /// Whether the open question was asked after the ten seconds. Only its answers count for S2 and for a `Take`.
     last: bool,
     /// Who has heard the old store in that time, and who has a second new one.
     old_runs: Option<u64>,
@@ -282,12 +287,10 @@ impl Replacing {
         if self.rests() {
             return Vec::new();
         }
-        if !self.takes {
-            self.quiet = Some(self.quiet.map_or(0, |quiet| quiet.saturating_add(1)));
-            if self.quiet >= Some(QUIET) && !self.last {
-                (self.question, self.last) = (None, true);
-                self.heard.clear();
-            }
+        self.quiet = Some(self.quiet.map_or(0, |quiet| quiet.saturating_add(1)));
+        if self.quiet >= Some(QUIET) && !self.last {
+            (self.question, self.last) = (None, true);
+            self.heard.clear();
         }
         let question = *self.question.get_or_insert(fresh);
         let cluster = self.node.as_ref().map_or(0, |node| node.cluster);
@@ -415,7 +418,9 @@ impl Replacing {
             if let Some((head, here)) = not.filter(|_| !landed) {
                 return Err(Waits::Unsettled(head.node, here.unsettled));
             }
-            if !self.last && !self.takes {
+            // Nobody asks for the old one any more once both have the new one.
+            let any = lack.is_empty() || self.rules == Variant::TakesBesideTheOld;
+            if !self.last && !(self.takes && any) {
                 let another = self.another.map(Waits::AnotherStore);
                 let waits = another.or(self.old_runs.map(Waits::OldRuns));
                 return Err(waits.unwrap_or(Waits::Quiet));
@@ -535,8 +540,10 @@ impl Replacing {
     /// Every action of the last step has ended well.
     pub fn done(&mut self) {
         if let Some(node) = self.next.take() {
+            // The ten seconds of S1 go on in S3.
+            let (quiet, last) = (self.quiet, self.last);
             self.back(None);
-            self.takes = true;
+            (self.takes, self.quiet, self.last) = (true, quiet, last);
             self.node = Some(node);
         }
     }

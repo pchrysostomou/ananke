@@ -11,7 +11,7 @@ fn head(node: u64, list: [(u16, u64); 3]) -> Head {
         kind: Kind::Here,
         cluster: 7,
         node,
-        store: list[usize::try_from(node).expect("small") - 1].1,
+        store: list[at(node)].1,
         run: Run::default(),
         to: 0,
         counts: list.map(|(count, _)| count),
@@ -35,6 +35,10 @@ fn here(list: [(u16, u64); 3]) -> Here {
     }
 }
 
+fn at(node: u64) -> usize {
+    usize::try_from(node).expect("small") - 1
+}
+
 fn three(node: u64) -> Configured {
     Configured {
         node,
@@ -56,6 +60,15 @@ fn a_second(order: &mut Replacing, answers: &[(Head, Here)]) -> Vec<Action> {
         wrote.extend(order.hears(head, here, 23));
     }
     wrote
+}
+
+/// To whom `actions` say `Take`.
+fn to(actions: &[Action]) -> Vec<u64> {
+    let to = actions.iter().filter_map(|action| match action {
+        Action::Send(To::Node(node), Packet::Take(_)) => Some(*node),
+        _ => None,
+    });
+    to.collect()
 }
 
 /// Behind S2, by the list that both others have.
@@ -159,13 +172,6 @@ fn a_take_goes_out_only_by_what_both_have_said_since_the_last_one() {
         list[2] = Z;
         list
     };
-    let to = |actions: &[Action]| -> Vec<u64> {
-        let to = actions.iter().filter_map(|action| match action {
-            Action::Send(To::Node(node), Packet::Take(_)) => Some(*node),
-            _ => None,
-        });
-        to.collect()
-    };
     let old = |node| (head(node, LIST), here(LIST));
     let new = |node| (head(node, taken), here(taken));
     let mut order = in_s3();
@@ -201,6 +207,86 @@ fn a_take_goes_out_only_by_what_both_have_said_since_the_last_one() {
         order.refused(&head(1, LIST), &Refused { question, why });
         assert_eq!(order.waits(), Some(waits), "{why:?}");
         assert_eq!(!order.takes, asks, "{why:?}: whether it is back in S1");
+    }
+}
+
+/// S3: a `Take` goes out only behind ten seconds in which nobody has heard the old store. They go on from S1, begin
+/// anew with a start and with each word that it was heard, and nobody waits for them once both have the new one.
+#[test]
+fn no_take_goes_out_while_somebody_hears_the_old_store() {
+    let mut taken = LIST;
+    taken[2] = Z;
+    let begins = |start: bool, rules| {
+        let order = Replacing { rules, ..in_s3() };
+        if !start {
+            return order;
+        }
+        let none = EngineSays {
+            newest: None,
+            first: None,
+            others: false,
+        };
+        let node = order.node().expect("written").clone();
+        let goes = Replacing::goes_on(three(3), node, &none, 2, rules);
+        let (mut order, _) = goes.expect("its own disk");
+        order.done();
+        order
+    };
+    // By which lists 1 and 2 answer, in which second node 2 hears the old store, in which one the order does
+    // something, to whom it says `Take` then, and for what it has waited.
+    let (quiet, runs) = (Waits::Quiet, Waits::OldRuns(2));
+    for (name, start, lists, heard, does, takes, waited) in [
+        ("behind S2", false, [LIST; 2], 0, 1, vec![1, 2], vec![]),
+        ("a start", true, [LIST; 2], 0, 11, vec![1, 2], vec![quiet]),
+        (
+            "one has it",
+            false,
+            [taken, LIST],
+            1,
+            11,
+            vec![2],
+            vec![runs],
+        ),
+        (
+            "a start, and one has it",
+            true,
+            [taken, LIST],
+            6,
+            16,
+            vec![2],
+            vec![quiet, runs],
+        ),
+        ("both have it", true, [taken; 2], 0, 1, vec![], vec![]),
+    ] {
+        let goes = |rules| {
+            let (mut order, mut waited) = (begins(start, rules), Vec::new());
+            for second in 1..30 {
+                let answer = |node| (head(node, lists[at(node)]), here(lists[at(node)]));
+                let mut both = [1, 2].map(answer);
+                if second == heard {
+                    both[1].1.list[2].heard = Some(0);
+                }
+                let actions = a_second(&mut order, &both);
+                if !actions.is_empty() {
+                    return (second, to(&actions), waited);
+                }
+                waited.extend(order.waits());
+                waited.dedup();
+            }
+            (0, Vec::new(), waited)
+        };
+        let right = goes(Variant::Correct);
+        assert_eq!(
+            right,
+            (does, takes.clone(), waited),
+            "{name}: the right order"
+        );
+        let broken = goes(Variant::TakesBesideTheOld);
+        assert_eq!(
+            broken,
+            (1, takes, vec![]),
+            "{name}: the broken one waits for nobody"
+        );
     }
 }
 

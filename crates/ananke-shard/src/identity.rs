@@ -318,6 +318,9 @@ pub enum Variant {
     /// Known-buggy: a new store asks for its place on without asking whether both are still settled.
     // D-319
     TakesUnasked,
+    /// Known-buggy: only before its first write does a new store ask whether somebody hears the old one.
+    // D-319
+    TakesBesideTheOld,
 }
 
 impl Variant {
