@@ -823,7 +823,8 @@ persisted nothing keeps heartbeating.
   abandons the stream in progress (snapshot.rs:92-94, 859-915), so they restart each
   other until §11's raft item 14 keys staging by range.
 - Quarantine. Each of those 300 replicas is then on a re-seeded store and never votes
-  again (D-035; RAFT.md:530-533). Once two nodes have each lost a table, the ranges with
+  again (D-035; RAFT.md:530-533). Where rebuilt stores vote again, as on the nodes of the program
+  (D-316), this holds of a replica only until its leader has told it so. Once two nodes have each lost a table, the ranges with
   replicas on both, 8 of every 120 placements of three replicas on ten nodes, about 67,
   have one replica that can vote: each can keep a leader it has and cannot elect one, and
   those whose leader was on either refused node have none. The rebalancer moves
@@ -926,7 +927,8 @@ nothing. Otherwise one synced batch on each replica holds:
   term 1 and P's configuration at `s`, naming no checkpoint; the configuration key; and
   an incarnation drawn fresh for R's replica, with no quarantine flag, since a split does
   not copy P's quarantine to R (Q26) except where this replica of P is quarantined, when
-  the batch carries R's flag too (D-130);
+  the batch carries R's flag too (D-130) unless P votes again and `s` lies behind its word
+  (D-316);
 - no user key: with one engine per node R's data is already where it is (Q2).
 
 R's Raft state is written only on a node that is a voter of P's configuration at `s`, and
@@ -966,7 +968,7 @@ apply is (RAFT.md §3); a crash after it restarts both replicas from their keys.
 | snapshot record | P's last take, which covers P's whole span | the floor at `s`, with no checkpoint behind it: the first stream asks for a take (node.rs:1759-1766) |
 | proposals remembered (node.rs:952-957, 2031) | P's; entries above `s` for right-half keys apply as nothing (§3) | none |
 | pending reads | right-half keys refused at serving | none |
-| store incarnation (D-042), quarantine (D-035) | P's replica's | an incarnation drawn fresh; no quarantine, P's replica's not being copied (Q26), except that a replica of R made on a quarantined replica of P takes its quarantine (D-130) |
+| store incarnation (D-042), quarantine (D-035) | P's replica's | an incarnation drawn fresh; no quarantine, P's replica's not being copied (Q26), except that a replica of R made on a quarantined replica of P takes its quarantine (D-130), unless `s` lies behind the word that P votes again (D-316) |
 | abort records of merges (§6) | those whose L starts below `key` | those whose L starts at `key` or above, in the split's batch (D-243) |
 | meta record | P's until the leader's update | none until then; P's record still names R's span at generation g, so meta has no gap (§1) |
 
@@ -979,7 +981,8 @@ applies `s` and makes R a second time, and the replica of R the node lost may ha
 The apply cannot tell that replay from a first apply, since what would tell them apart was
 in the engine the node lost, so a replica of R made by the apply of `s` on a quarantined
 replica of P takes the quarantine, in the same batch, and is stated quarantined at its
-creation (D-130). Q15 refuses a whole node at a loss and
+creation (D-130). Where that replica of P was told that it votes again, the index that it keeps with the
+word tells them apart: an `s` behind it was made after the loss, and R has no quarantine (D-316). Q15 refuses a whole node at a loss and
 re-seeds each of its replicas from its own leader, so each re-seeded replica draws its
 own incarnation and carries its own quarantine flag; that is why both are per replica
 (Q26). Kept per node store, a node that lost one table would be quarantined in every
@@ -1635,7 +1638,7 @@ rebalancer knows, and draws nothing: among equals the lowest id comes first. It 
 in flight as done. One step fills every free move slot, in this order:
 
 - A quarantined replica is moved off its node (Q33): first for the ranges with two of
-  them, then for those with one.
+  them, then for those with one. Where rebuilt stores vote again none is moved for that (D-316).
   While one waits for a node that is full, no move that is less urgent begins, also where a slot is
   free: it would take the room that the replica waits for (D-277). The leaders are evened out all the
   same, and a range whose leader is being asked to hand over holds no move back. The five rounds in which its
@@ -1680,7 +1683,9 @@ After that it asks for at most one leader transfer:
 
 A replica that leads its range is not moved. Its node hands the leadership over first, which
 is the step's one transfer, and a later step moves the replica. A node whose engine a re-seed
-built gets nothing, since every replica installed there is quarantined (D-035). The step
+built gets nothing, since every replica installed there is quarantined (D-035). Where rebuilt stores
+vote again it gets nothing only until it has a replica of each range that meta has it in, and each
+replica on it has been told so (D-316). The step
 touches no range that is 0 or 1 (Q9), is not `Live`, has something in flight, or has no
 known leader. Ranges 0 and 1 count towards their nodes' loads.
 
@@ -1828,7 +1833,8 @@ a phase (Q34).
 
 **Quarantined replicas.** A replica on a store a re-seed rebuilt never votes again
 (D-035), and it counts for commits once its range's leader has committed a fence behind
-the loss (RAFT.md §1, D-212).
+the loss (RAFT.md §1, D-212). Where rebuilt stores vote again (D-316) it votes once its leader has told
+it so, and the rebalancer moves none off for its loss.
 D-035 rejected replacing such a server by a membership change because the
 recovery path then had no membership machinery and needed an operator per refusal
 (DECISIONS.md:1522-1524). Phase 3 has both, and needs them: with Q15's whole-node
@@ -2488,7 +2494,8 @@ are held. The bound is set from the worst gap measured on the correct system plu
 count, separately, are within 10 % of their means, both edges included, asked in whole
 numbers: 9 × total ≤ 10 × count × nodes ≤ 11 × total. The means are over the nodes that are
 registered, are not removed and have an engine that no re-seed built, since every replica on
-a re-seeded engine is quarantined and is to leave it. A removed node has neither replica nor
+a re-seeded engine is quarantined and is to leave it. Where rebuilt stores vote again such a node counts
+once each of its replicas was told so (D-316). A removed node has neither replica nor
 leader. The scenario asserts that each window opened, since a trace without one passes. A run in
 which faults come all the time has a stretch without one after each of the two changes, once the
 cluster is at rest, and holds the fold against a second reading of its whole trace (D-283).

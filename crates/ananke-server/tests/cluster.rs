@@ -373,6 +373,45 @@ fn a_node_that_was_away_for_long_gets_a_copy() {
     assert!(cluster.nodes[away - 1].log().contains("RaftSnapshot {"));
 }
 
+/// A node whose store is damaged while it is down starts on a new one. It votes again once the leader of each range has
+/// told it so. So the cluster writes and reads on when another node is killed then, with one node left that never lost
+/// anything, and the rebuilt one leads when it is asked to.
+// D-316
+#[test]
+fn a_node_that_lost_its_store_votes_again_when_another_one_is_killed() {
+    let mut cluster = Cluster::new("");
+    cluster.put("before", 4);
+    let dir = cluster.nodes[2].dir.clone();
+    cluster.nodes[2].running = None;
+    let before = cluster.nodes[2].log().len();
+    cluster.nodes[2].shell("data/engine", "printf 'no manifest' > CURRENT");
+    cluster.nodes[2].running = Some(start(&dir));
+    let now = |cluster: &Cluster| cluster.nodes[2].log()[before..].to_owned();
+    // The two system ranges and the one with the keys.
+    for range in 0..=2 {
+        let of_it = format!(" range: {range},");
+        wait(&format!("node 3 votes again in range {range}"), || {
+            let log = now(&cluster);
+            let mut words = log.lines().filter(|line| line.contains("RaftVotesAgain {"));
+            words.any(|line| line.contains(&of_it))
+        });
+    }
+    let lost = now(&cluster).contains("RaftRefused {");
+    assert!(lost, "node 3 kept its store: {}", now(&cluster));
+
+    cluster.put("meanwhile", 2);
+    let mut leads = None;
+    wait("a node leads", || {
+        leads = cluster.leader(KEYS);
+        leads.is_some()
+    });
+    let gone = leads.filter(|leads| *leads != 3).unwrap_or(1);
+    cluster.nodes[gone - 1].running = None;
+    cluster.put("after", 4);
+    cluster.read_all(&[1, 2, 3]);
+    cluster.read_all(&[3]);
+}
+
 /// A start that may not read a file of its store ends as at any error of the disk, and has given nothing up:
 /// once it may, the node leads and has every key. Where the store is lost and no new one can be made beside
 /// it, the start ends so too, and a later one fills the node again. Root sees this fail, since no mode of a

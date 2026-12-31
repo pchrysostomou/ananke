@@ -169,7 +169,7 @@ async fn build_store(env: &SimEnv, dir: &str) -> Arc<RaftStore<SimEnv>> {
             config: None,
             compact_to: None,
             settled: false,
-            votes_again: false,
+            votes_again: None,
         })
         .await
         .unwrap();
@@ -1093,7 +1093,7 @@ async fn build_leader(env: &SimEnv) -> (Arc<RaftStore<SimEnv>>, PathBuf) {
             config: None,
             compact_to: None,
             settled: false,
-            votes_again: false,
+            votes_again: None,
         })
         .await
         .unwrap();
@@ -1236,7 +1236,7 @@ fn an_unreadable_record_beside_a_store_is_lost_state_and_the_adoption_rewrites_i
                         quarantined: true,
                         incarnation: 77,
                         settled: false,
-                        votes_again: false,
+                        votes_again: None,
                     },
                 )
                 .await
@@ -1298,7 +1298,7 @@ fn an_unreadable_record_beside_a_store_is_lost_state_and_the_adoption_rewrites_i
                             quarantined: true,
                             incarnation: 77,
                             settled: false,
-                            votes_again: false,
+                            votes_again: None,
                         },
                     )
                     .await
@@ -1474,7 +1474,7 @@ fn the_format_record_survives_the_engine_the_adoptions_and_the_sweeps() {
                             quarantined: false,
                             incarnation: 5,
                             settled: false,
-                            votes_again: false,
+                            votes_again: None,
                         },
                     )
                     .await
@@ -1784,7 +1784,7 @@ fn a_checkpoint_carries_its_record_and_a_stream_of_another_format_is_refused_unr
                             quarantined: false,
                             incarnation: 5,
                             settled: false,
-                            votes_again: false,
+                            votes_again: None,
                         },
                     )
                     .await
@@ -1859,7 +1859,7 @@ fn a_checkpoint_carries_its_record_and_a_stream_of_another_format_is_refused_unr
                         quarantined: false,
                         incarnation: 5,
                         settled: false,
-                        votes_again: false,
+                        votes_again: None,
                     },
                 )
                 .await

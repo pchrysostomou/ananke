@@ -1026,8 +1026,8 @@ async fn incarnation<E: Environment>(
     // D-212: the word that a re-seeded store's loss is settled belongs to the store, so a
     // restart keeps it and an adopted install brings it back.
     // D-315: a word that said too that the store holds its fence gives the vote back.
-    if recovered.votes_again {
-        core.vote_again();
+    if let Some(told_at) = recovered.votes_again {
+        core.vote_again(told_at);
     } else if recovered.settled {
         core.settle();
     }
@@ -1160,6 +1160,16 @@ async fn incarnation<E: Environment>(
             RecoveredAs::Neither
         },
     });
+    // D-316: the word that this store keeps, which a crash can have cut from the trace.
+    if let Some(told_at) = core.told_at() {
+        env.trace(TraceEvent::RaftVotesAgain {
+            server,
+            range: SINGLE_GROUP,
+            term: core.term(),
+            last_index: told_at,
+            restored: true,
+        });
+    }
     env.trace(TraceEvent::RaftTerm {
         server,
         range: SINGLE_GROUP,
@@ -1602,7 +1612,7 @@ async fn install_decision<E: Environment>(
             // above is no older than the word. D-212: a re-seeded follower counts behind a
             // fence.
             settled: core.settled(),
-            votes_again: core.votes_again(),
+            votes_again: core.told_at(),
             // An install into a live store keeps its incarnation: the kept tail
             // is everything acknowledged past the snapshot, so nothing a leader
             // matched is lost. D-042: store incarnations.
@@ -2674,7 +2684,7 @@ async fn reseed<E: Environment>(
                             // D-212: a store that a re-seed built starts without the word,
                             // whatever the lost one had been told.
                             settled: false,
-                            votes_again: false,
+                            votes_again: None,
                             incarnation,
                         };
                         let identity = ready.echoed();

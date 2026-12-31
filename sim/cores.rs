@@ -54,8 +54,8 @@ struct Store {
     quarantined: bool,
     /// Whether a leader has told it that its loss is settled.
     settled: bool,
-    /// Whether that word gave it its vote back (D-315).
-    votes_again: bool,
+    /// Whether that word gave it its vote back (D-315), and the index that it keeps with the word (D-316).
+    votes_again: Option<Index>,
     /// Its incarnation (D-042). A store that was made fresh has the first.
     incarnation: u64,
     /// The voters that a server starts with where its log names none.
@@ -70,7 +70,7 @@ impl Store {
             log: Vec::new(),
             quarantined: false,
             settled: false,
-            votes_again: false,
+            votes_again: None,
             incarnation: 1,
             initial: initial.to_vec(),
         }
@@ -80,7 +80,7 @@ impl Store {
         self.term = persist.term;
         self.vote = persist.vote;
         self.settled |= persist.settled;
-        self.votes_again |= persist.votes_again;
+        self.votes_again = self.votes_again.max(persist.votes_again);
         assert!(persist.compact_to.is_none(), "no log here is compacted");
         if let Some(from) = persist.truncate_from {
             self.log.retain(|entry| entry.index < from);
@@ -273,8 +273,8 @@ impl Group {
             store.log,
             store.quarantined,
         );
-        if store.votes_again {
-            core.vote_again();
+        if let Some(told_at) = store.votes_again {
+            core.vote_again(told_at);
         } else if store.settled {
             core.settle();
         }
@@ -367,7 +367,7 @@ impl Group {
     // D-315
     fn silent(&self, id: u64) -> bool {
         let store = &self.stores[&id];
-        store.quarantined && !store.votes_again
+        store.quarantined && store.votes_again.is_none()
     }
 
     fn leads(&self, id: u64) -> bool {

@@ -1724,7 +1724,7 @@ fn a_host_collects_on_a_durable_append_under_the_variant_alone() {
                 config: Some((1, voters)),
                 compact_to: None,
                 settled: false,
-                votes_again: false,
+                votes_again: None,
             };
             let mut writing = host.persist(held.range, persist);
             let early = std::future::poll_fn(|cx| {

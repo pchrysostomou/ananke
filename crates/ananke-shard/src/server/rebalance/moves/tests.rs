@@ -141,7 +141,7 @@ impl Round {
         let held = held.into_iter().collect();
         moves.correct(&mut records, &held);
         let known = (&held, &behind(&answers, &records));
-        let mut view = View::of(&nodes, &records, &answers);
+        let mut view = View::of(&nodes, &records, &answers, false);
         let now = Instant::ZERO + Duration::from_millis(self.now);
         let next = moves.settle(&mut view, &answers, known, now, self.never_retried);
         let given_up = moves.asked.get(&RANGE).map(|moved| moved.stands) == Some(Stands::GivenUp);
@@ -400,7 +400,7 @@ fn a_range_whose_leadership_comes_back_each_time_holds_up_no_other() {
         let held = ranges.iter().map(|range| (range.range, range.clone()));
         let held = held.collect();
         let known = (&held, &behind(&answers, &ranges));
-        let mut view = View::of(&nodes, &ranges, &answers);
+        let mut view = View::of(&nodes, &ranges, &answers, false);
         moves.settle(&mut view, &answers, known, now, false);
         for action in step(&view, &settings) {
             let (Action::Move { range, .. } | Action::Transfer { range, .. }) = action;
@@ -852,7 +852,7 @@ fn a_range_whose_leader_is_further_and_silent_is_passed_over_alone() {
         let nothing = BTreeMap::new();
         moves.correct(&mut records, &nothing);
         let known = (&nothing, &behind(&answers, &records));
-        let mut view = View::of(&nodes, &records, &answers);
+        let mut view = View::of(&nodes, &records, &answers, false);
         let next = moves.settle(&mut view, &answers, known, Instant::ZERO, false);
         assert_eq!(next, vec![]);
         let begun = step(&view, &Settings::default()).into_iter();

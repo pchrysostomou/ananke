@@ -90,7 +90,7 @@ fn persist(term: Term, append: Vec<Entry>, compact_to: Option<Index>) -> Persist
         config: None,
         compact_to,
         settled: false,
-        votes_again: false,
+        votes_again: None,
     }
 }
 
@@ -304,7 +304,7 @@ impl Receiver {
                     tail: Vec::new(),
                     quarantined: true,
                     settled: false,
-                    votes_again: false,
+                    votes_again: None,
                     incarnation: 7,
                 };
                 self.assembler.finish(&staged, &repair).await.unwrap();

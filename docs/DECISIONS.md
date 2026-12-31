@@ -54949,6 +54949,68 @@ check asked for both sets. Now it forgets the configuration with the store (run 
 
 ---
 
+## D-316 — The program's nodes let a rebuilt store vote again, and a right half made after the word has no mark
+
+**Decided 2026-12-31** for #457 and #459, in step 13 of the program that runs real nodes (D-292).
+
+**Question.** Where a host sets it, a store that was built after a loss votes again (D-315). The program's nodes have
+many ranges, which split, merge and are moved. What does such a node keep with the word, which of its new ranges need a
+mark, and does it still have to be emptied?
+
+**Decided,** in the order in which it happens:
+- *The word keeps an index:* the one at which the store's own log ended as the word came, in the same batch. It does not
+  lie before the fence, since the store holds that by then. A start and an install into the store hand both back, and a
+  later word never lowers the index. A word without one is none, and the store gives its mark again.
+- *A right half behind that index has no mark.* What lies behind the fence was made after the loss, so no store of this
+  node had a vote in the range before. Any other one takes the mark, and gets a fence and a word of its own. The word
+  alone does not tell the two apart: a split can be in the log before it and apply after it.
+- *What an install makes on a rebuilt engine* has a mark, as before (D-109). A placeholder there votes for nobody.
+- *A merge changes neither the mark nor the word of its left range.* By reading: it is an entry of that range's log, and
+  what it takes over is what the right range had committed.
+- *The node is not emptied.* It says for good that its engine was rebuilt, and of each replica whether it waits for its
+  word. What it held before it does not know. So the view, which has meta's voters, takes it for a healthy one once it
+  names a replica of each range that it votes on, and none that waits. Until then no replica and no leader goes there,
+  and nothing leaves it: whoever empties it takes away what the balance has just brought, and never rests. A node whose
+  replica never comes back, or is never told, stays so.
+- *The switch.* `identity::run` sets `rebuilt_stores_vote` beside `names_stores`; no other host of many ranges does.
+
+**What it amends.** D-130: the right half takes its parent's mark unless it lies behind the word. D-246: when a node
+whose engine was rebuilt is well. D-241 and D-242: where the rule holds nothing leaves a rebuilt node for its loss, and
+it counts in the means once one of its replicas was told and none waits for its word. That a split which finds its right
+half owes nothing rests on D-225 now, by which no node of the rule comes there, and each run asks for that.
+
+**Turned down.** *A right half without a mark as soon as the parent was told.* It is the broken way of the tests: the
+half of an older split votes though the lost store may have (130 of 1,000 seeds, run 53017549772).
+
+**Three checks were blind.** `no_vote_after_a_loss` knew no right half that votes without a word of its own, and then
+none with a lower number than its parent, though each node takes numbers from a lease of its own. A crash cut a word
+from the trace that the disk had, and the check took the next lead for a lost store's (run 53002679679): a start and an
+install say the word again now (`restored`), and the check asks it for its fence. And the runs took a new right half for
+a voter before its store had said that it has a mark (run 53013276579).
+
+**Shown.** First 1,000 seeds each of three nodes with the program's settings, under its clients (run 53036394870).
+- *One node loses its store,* and then the one that led goes for good. All ranges go on on each seed. The rebuilt store
+  elected the other one on 709 and led on 733. Where it never votes, the user range stands still on each.
+- *Two nodes lose theirs, one after the other, while the user range is split.* Then the third goes for good, and both
+  halves go on on each seed. A rebuilt node made its right half before the word on 320 seeds, from an older entry on 138
+  and behind the word on 356.
+- *The same with two merges* and a split between them. On 174 seeds node 3 took a range in before both had their word.
+- *The program with real processes:* a node whose store was damaged votes again as another one is killed. Without the
+  switch the test fails (run 52998643482).
+- *Plants,* each red at its words beside a green control: the server's side (runs 52994167927 and 53006899887), the
+  checks (runs 53002719177, 53003349024 and 53010504701), the floors (run 53019028335), and the number of a right half
+  and the word of a rebuilt node (run 53029294280).
+- *The digests* of the 185 families whose hosts do not set the switch are what they were (run 53036652520). The five
+  rows of the night are weighed on two machines (run 53026340270).
+
+**Left out.** The program moves no range by itself (`rebalance: None`), so what the balance does with a rebuilt node is
+shown by the policy's own tests and its model. No run of these nodes splits a right half, or takes a store from a node a
+second time after it voted again: by reading the server does right in both. None changes the voters of a range; the
+core's own schedules do (D-315, D-317). No run of `disks` tells a store. The program refuses to merge (D-261), so its
+runs set the wait themselves. By reading, a told leader at a merge that it cannot apply hands over (D-276).
+
+---
+
 ## D-317 — A change of the voters waits for voters that vote, and for no server that has no store
 
 **Decided 2026-12-31** for the point that D-315 left open, in step 13 of the program that runs real nodes (D-292).
@@ -54991,7 +55053,7 @@ loss that nobody told it. With the sets in force alone 265 of 100,000 groups of 
 53015320025). The price: a change beside such a server has one loss less to spare until its next store votes again.
 
 **Open.** By reading, a user range of a node whose store was refused answers without one until a copy from its leader is
-installed, and no limit was found for that. No host with many ranges sets the switch yet.
+installed, and no limit was found for that. This goes for the program's nodes (D-316); no run of them changes voters.
 
 **Shown.**
 - *Random schedules* (`schedules::BARE`), 100,000 in each of two worlds in which a server answers without a store for a

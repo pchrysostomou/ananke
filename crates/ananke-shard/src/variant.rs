@@ -653,6 +653,11 @@ pub enum NodeVariant {
     /// counts for good against what the node lets wait.
     // D-295
     ReadsOutliveTheirCore,
+    /// A split's apply on a replica that a re-seed built makes the right half with no mark as soon as the parent has
+    /// been told that it votes again, wherever the split's entry lies. The entry can be one that the lost engine had
+    /// applied, and that engine may have voted in the right half. The word speaks of the parent's votes alone.
+    // D-316
+    SplitTrustsTheParentsWord,
 }
 
 impl NodeVariant {
@@ -727,6 +732,7 @@ impl NodeVariant {
         NodeVariant::SocketEndsUnsaid,
         NodeVariant::ReadsWaitWithoutABound,
         NodeVariant::ReadsOutliveTheirCore,
+        NodeVariant::SplitTrustsTheParentsWord,
     ];
 
     /// Q15's whole-node refusal and re-seed, in order: the seven ways to get a node's
@@ -989,6 +995,8 @@ impl NodeVariant {
             // D-295
             NodeVariant::ReadsWaitWithoutABound => 1 << 67,
             NodeVariant::ReadsOutliveTheirCore => 1 << 68,
+            // D-316
+            NodeVariant::SplitTrustsTheParentsWord => 1 << 69,
         }
     }
 
@@ -1065,6 +1073,7 @@ impl NodeVariant {
             NodeVariant::SocketEndsUnsaid => "SocketEndsUnsaid",
             NodeVariant::ReadsWaitWithoutABound => "ReadsWaitWithoutABound",
             NodeVariant::ReadsOutliveTheirCore => "ReadsOutliveTheirCore",
+            NodeVariant::SplitTrustsTheParentsWord => "SplitTrustsTheParentsWord",
         }
     }
 }
@@ -1198,7 +1207,7 @@ mod tests {
         // is not said.
         // D-295: one lets reads wait without a bound, and one leaves them registered when an install
         // replaces their core.
-        assert_eq!(NodeVariant::BUGS.len(), 69);
+        assert_eq!(NodeVariant::BUGS.len(), 70);
         for variant in NodeVariant::SNAPSHOT
             .iter()
             .chain(NodeVariant::WIRING)
