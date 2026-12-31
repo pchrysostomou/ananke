@@ -1,19 +1,21 @@
-//! Two nodes of the program lose their engines one after the other, while ranges are split and merged, and then the
-//! third is away for good.
+//! Two nodes of the program lose their engines one after the other, while ranges are split and merged, and
+//! then the third is away for good.
 //!
-//! It is the run of [`super`] with an operator beside the clients. He asks for a split or a merge until it has been
-//! done, and asks every node each time, so more than one entry can come of it. The seed says when he begins while node 3
-//! is rebuilt: as it goes down, as its replica of the range that he asks about has its state again, or once every
-//! replica there votes. In between the first one can bring the split into the log of a replica that is told just then
-//! that it votes again.
+//! It is the run of [`super`] with an operator beside the clients. He asks for a split or a merge until it
+//! has been done, and asks every node each time, so more than one entry can come of it. The seed says when he
+//! begins while node 3 is rebuilt: as it goes down, as its replica of the range that he asks about has its
+//! state again, or once every replica there votes. In between the first one can bring the split into the log
+//! of a replica that is told just then that it votes again.
 //!
-//! The second node loses its engine only once every replica of node 3 votes again. In the end each range has one replica
-//! of either, and none that never lost its store. So a leader is elected by two stores that were built after a loss.
+//! The second node loses its engine only once every replica of node 3 votes again. In the end each range has
+//! one replica of either, and none that never lost its store. So a leader is elected by two stores that were
+//! built after a loss.
 //!
 //! The file of the program has nodes refuse to merge. The run of a merge sets the wait that lets them.
 // D-316
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::iter::repeat_n;
 use std::num::NonZeroU64;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
@@ -34,6 +36,7 @@ use ananke_shard::server::ServerConfig;
 use ananke_shard::system::FIRST_USER_RANGE;
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use bytes::Bytes;
+use moirae_sched::Pcg32;
 
 use super::{CLIENTS, MOST, Shared, client, holds, loses_its_engine};
 use crate::identity::{FOUNDING, found_by, founder};
@@ -46,14 +49,19 @@ const FIRST: u64 = 3;
 const CUT: &str = KEYS[2];
 /// How many ticks a merge's coordinator waits for the range to the right.
 const WAIT: u64 = 200;
+/// The number that the operator asks by. The three highest bits say which of a node's own tasks asks, and a
+/// node drops a client's packet that has the second one.
+const OPERATOR: u64 = u64::MAX >> 3;
+/// How the nodes start: by the rules, whatever a run breaks.
+const RULES: Variant = Variant::Correct;
 
 /// What the operator asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Course {
     /// One split, while node 3 is rebuilt.
     Split,
-    /// A split before the first loss, a merge while node 3 is rebuilt, a split once its replicas vote again, and a merge
-    /// once those of the second node do.
+    /// A split before the first loss, a merge while node 3 is rebuilt, a split once its replicas vote again,
+    /// and a merge once those of the second node do.
     Merge,
 }
 
@@ -68,8 +76,8 @@ enum When {
 /// What the operator is to ask for: the range, its generation, and the command.
 type Wanted = Arc<Mutex<Option<(u64, u64, Command)>>>;
 
-/// Asks every node for what is wanted, each time as a new request, until it is wanted no more. What comes of it is in
-/// the trace.
+/// Asks every node for what is wanted, each time as a new request, until it is wanted no more. What comes of
+/// it is in the trace.
 async fn operator(env: SimEnv, wanted: Wanted, wait: Duration) {
     let at = client_addr(CLIENTS);
     let sock = env.net().bind(at).await.expect("a socket");
@@ -85,7 +93,7 @@ async fn operator(env: SimEnv, wanted: Wanted, wait: Duration) {
                     range: RangeId(range),
                     generation,
                     request: Request {
-                        client: u64::MAX / 3,
+                        client: OPERATOR,
                         seq,
                         command: command.clone(),
                     },
@@ -121,7 +129,8 @@ struct Seen {
     /// The right range of each split, in the order of their first apply, and of each merge.
     splits: Vec<u64>,
     merges: BTreeSet<u64>,
-    /// How many splits a rebuilt node applied that found the right half there, and how many merges one applied.
+    /// How many splits a rebuilt node applied that found the right half there, and how many merges one
+    /// applied.
     found: usize,
     joined: usize,
 }
@@ -192,8 +201,8 @@ impl Seen {
         live.copied().collect()
     }
 
-    /// Whether every range has had a leader and has a replica on `node` that votes. One on a node that never lost its
-    /// store does.
+    /// Whether every range has had a leader and has a replica on `node` that votes. One on a node that never
+    /// lost its store does.
     fn votes(&self, node: u64) -> bool {
         self.ranges().iter().all(|range| {
             let (at, led) = ((node, *range), self.leaders.contains_key(range));
@@ -202,10 +211,171 @@ impl Seen {
         })
     }
 
+    /// Whether every replica of every range votes.
+    fn all_vote(&self) -> bool {
+        (1..=NODES).all(|node| self.votes(node))
+    }
+
     /// The right half of the last split, until a merge takes it in.
     fn right(&self) -> Option<u64> {
         let right = self.splits.last().copied();
         right.filter(|right| !self.merges.contains(right))
+    }
+
+    fn is_split(&self) -> bool {
+        self.right().is_some()
+    }
+
+    fn is_merged(&self) -> bool {
+        !self.splits.is_empty() && self.right().is_none()
+    }
+}
+
+/// A step of a run that did not end in time.
+type Late = &'static str;
+
+/// A run while it goes on.
+struct Stage {
+    sim: Sim,
+    seen: Seen,
+    nodes: Vec<NodeId>,
+    configs: Vec<ServerConfig>,
+    timeout: Duration,
+    drawn: Pcg32,
+    wanted: Wanted,
+    shared: Arc<Mutex<Shared>>,
+    /// Where the trace stood as the last node went away for good.
+    alone: Option<usize>,
+}
+
+impl Stage {
+    /// Goes on until it is `done`.
+    ///
+    /// # Errors
+    ///
+    /// `what`, if it is not done in time. The next steps count on it: a second store is lost only once the
+    /// first one votes. So the run ends there.
+    fn until(&mut self, what: Late, done: impl Fn(&Seen) -> bool) -> Result<(), Late> {
+        // The first steps are short, so that what is asked for at once comes at once.
+        let short = repeat_n(Duration::from_millis(1), 1_000);
+        let long = repeat_n(self.timeout, pick(MOST.into()));
+        let in_time = short.chain(long).any(|step| {
+            self.sim.run_for(step);
+            self.seen.read(&self.sim, &self.nodes);
+            done(&self.seen)
+        });
+        in_time.then_some(()).ok_or(what)
+    }
+
+    /// Has the operator ask for `command` on the user range.
+    fn asks(&self, command: Command) {
+        let user = FIRST_USER_RANGE;
+        let generation = self.seen.generations.get(&user).copied();
+        *tally(&self.wanted) = Some((user, generation.unwrap_or_default(), command));
+    }
+
+    /// Goes on until what the operator asks for is `done`, and has him ask no more.
+    fn until_done(&mut self, what: Late, done: impl Fn(&Seen) -> bool) -> Result<(), Late> {
+        self.until(what, done)?;
+        *tally(&self.wanted) = None;
+        Ok(())
+    }
+
+    fn loses_its_engine(&mut self, id: u64, what: Late) -> Result<(), Late> {
+        let at = pick(id - 1);
+        let (node, config) = (self.nodes[at], &self.configs[at]);
+        loses_its_engine(&mut self.sim, node, config, self.timeout, RULES);
+        self.until(what, |seen| seen.lost.contains(&id))
+    }
+
+    /// By chance the first node goes down once more, and comes back with what it has.
+    fn first_goes_down_again(&mut self) {
+        if self.drawn.below(2) != 0 {
+            return;
+        }
+        let pause = u32::try_from(self.drawn.below(200)).expect("small");
+        self.sim.run_for(self.timeout * pause / 100);
+        let first = pick(FIRST - 1);
+        self.sim.crash(self.nodes[first]);
+        self.sim.run_for(self.timeout);
+        self.sim.restart(self.nodes[first]);
+        let (env, config) = (self.sim.env(self.nodes[first]), self.configs[first].clone());
+        env.clone()
+            .spawn("node", founder(env, config, FOUNDING, RULES));
+    }
+
+    /// Every step of a run by `course`.
+    fn goes(&mut self, course: Course) -> Result<(), Late> {
+        let split = || Command::Split {
+            key: Bytes::from_static(CUT.as_bytes()),
+            right: 0,
+        };
+        self.until("the start", |seen| {
+            seen.leaders.contains_key(&FIRST_USER_RANGE) && seen.all_vote()
+        })?;
+        self.sim.run_for(self.timeout * 5);
+        if course == Course::Merge {
+            self.asks(split());
+            self.until_done("the first split", Seen::is_split)?;
+            self.until("the first right half", Seen::all_vote)?;
+        }
+
+        // The first node loses its engine, and the operator asks.
+        let when = [When::Down, When::Filled, When::Told][pick(self.drawn.below(3))];
+        let (command, done): (Command, fn(&Seen) -> bool) = match course {
+            Course::Split => (split(), Seen::is_split),
+            Course::Merge => {
+                let right = self.seen.right().unwrap_or_default();
+                (Command::RequestMerge { right }, Seen::is_merged)
+            }
+        };
+        if when == When::Down {
+            self.asks(command.clone());
+        }
+        self.loses_its_engine(FIRST, "the first loss")?;
+        match when {
+            When::Down => {}
+            When::Filled => self.until("the first range", |seen| {
+                seen.held.contains(&(FIRST, FIRST_USER_RANGE))
+            })?,
+            When::Told => self.until("the first word", |seen| seen.votes(FIRST))?,
+        }
+        let pause = Duration::from_millis(self.drawn.below(20));
+        self.sim.run_for(pause);
+        self.asks(command);
+        self.first_goes_down_again();
+        self.until_done("what the operator asked", done)?;
+        self.until("the first node's votes", Seen::all_vote)?;
+        if course == Course::Merge {
+            self.asks(split());
+            self.until_done("the second split", Seen::is_split)?;
+            self.until("the second right half", Seen::all_vote)?;
+        }
+
+        // Then the second one, once every replica of the first one votes.
+        let second = self.drawn.below(2) + 1;
+        self.loses_its_engine(second, "the second loss")?;
+        self.first_goes_down_again();
+        self.until("the second node's votes", Seen::all_vote)?;
+        if course == Course::Merge {
+            let right = self.seen.right().unwrap_or_default();
+            self.asks(Command::RequestMerge { right });
+            self.until_done("the second merge", Seen::is_merged)?;
+            self.until("the votes after it", Seen::all_vote)?;
+        }
+
+        // The one that lost nothing goes for good.
+        let away = FIRST - second;
+        self.alone = Some(self.sim.trace_len());
+        self.sim.crash(self.nodes[pick(away - 1)]);
+        self.sim.run_for(self.timeout * 40);
+        self.until("a leader for each range", |seen| {
+            let led = |range: &u64| seen.leaders[range].1 != away;
+            seen.ranges().iter().all(led)
+        })?;
+        tally(&self.shared).stop = true;
+        let shared = self.shared.clone();
+        self.until("the clients", |_| tally(&shared).ended == CLIENTS)
     }
 }
 
@@ -238,7 +408,6 @@ pub struct Report {
 /// If the settings do not fit, or a disk does not take what a start needs.
 #[must_use]
 pub fn run(seed: u64, course: Course, bug: Option<NodeVariant>) -> Report {
-    let rules = Variant::Correct;
     let file = file(seed);
     let timeout = Duration::from_millis(file.election_timeout_ms);
     let mut drawn = moirae_sched::stream(seed, "again-resized");
@@ -292,135 +461,27 @@ pub fn run(seed: u64, course: Course, bug: Option<NodeVariant>) -> Report {
         env.clone().spawn("node", async move {
             let made = env.fs().create_dir_all(&config.engine.dir).await;
             made.expect("a directory");
-            let written = found_by(env.clone(), &config, rules).await;
+            let written = found_by(env.clone(), &config, RULES).await;
             written.expect("the disk takes it");
-            founder(env, config, FOUNDING, rules).await;
+            founder(env, config, FOUNDING, RULES).await;
         });
     }
 
-    let (mut seen, mut late) = (Seen::default(), None);
-    let mut until =
-        |sim: &mut Sim, seen: &mut Seen, what: &'static str, done: &dyn Fn(&Seen) -> bool| {
-            // The first steps are short, so that what is asked for at once comes at once.
-            let short = (0..1_000).map(|_| Duration::from_millis(1));
-            let long = (0..MOST).map(|_| timeout);
-            let in_time = late.is_some()
-                || short.chain(long).any(|step| {
-                    sim.run_for(step);
-                    seen.read(sim, &nodes);
-                    done(seen)
-                });
-            if !in_time {
-                late = Some(what);
-            }
-        };
-    let user = FIRST_USER_RANGE;
-    let all = |seen: &Seen| (1..=NODES).all(|node| seen.votes(node));
-    let asks = |seen: &Seen, command: Command| {
-        let generation = seen.generations.get(&user).copied().unwrap_or_default();
-        *tally(&wanted) = Some((user, generation, command));
+    let mut stage = Stage {
+        sim,
+        seen: Seen::default(),
+        nodes,
+        configs,
+        timeout,
+        drawn,
+        wanted,
+        shared,
+        alone: None,
     };
-    let split = || Command::Split {
-        key: Bytes::from_static(CUT.as_bytes()),
-        right: 0,
-    };
-    let is_split = |seen: &Seen| seen.right().is_some();
-    let is_merged = |seen: &Seen| !seen.splits.is_empty() && seen.right().is_none();
-    until(&mut sim, &mut seen, "the start", &|seen| {
-        seen.leaders.contains_key(&user) && all(seen)
-    });
-    sim.run_for(timeout * 5);
-    if course == Course::Merge {
-        asks(&seen, split());
-        until(&mut sim, &mut seen, "the first split", &is_split);
-        *tally(&wanted) = None;
-        until(&mut sim, &mut seen, "the first right half", &all);
-    }
-
-    // The first node loses its engine, and the operator asks.
-    let first = pick(FIRST - 1);
-    let when = [When::Down, When::Filled, When::Told][pick(drawn.below(3))];
-    let (command, done): (Command, &dyn Fn(&Seen) -> bool) = match course {
-        Course::Split => (split(), &is_split),
-        Course::Merge => {
-            let right = seen.right().unwrap_or_default();
-            (Command::RequestMerge { right }, &is_merged)
-        }
-    };
-    if when == When::Down {
-        asks(&seen, command.clone());
-    }
-    loses_its_engine(&mut sim, nodes[first], &configs[first], timeout, rules);
-    until(&mut sim, &mut seen, "the first loss", &|seen| {
-        seen.lost.contains(&FIRST)
-    });
-    match when {
-        When::Down => {}
-        When::Filled => until(&mut sim, &mut seen, "the first range", &|seen| {
-            seen.held.contains(&(FIRST, user))
-        }),
-        When::Told => until(&mut sim, &mut seen, "the first word", &|seen| {
-            seen.votes(FIRST)
-        }),
-    }
-    sim.run_for(Duration::from_millis(drawn.below(20)));
-    asks(&seen, command);
-    // By chance the rebuilt node goes down again on the way, and comes back with what it has.
-    let again = |sim: &mut Sim, pause: u64| {
-        sim.run_for(timeout * u32::try_from(pause).expect("small") / 100);
-        sim.crash(nodes[first]);
-        sim.run_for(timeout);
-        sim.restart(nodes[first]);
-        let (env, config) = (sim.env(nodes[first]), configs[first].clone());
-        env.clone()
-            .spawn("node", founder(env, config, FOUNDING, rules));
-    };
-    if drawn.below(2) == 0 {
-        again(&mut sim, drawn.below(200));
-    }
-    until(&mut sim, &mut seen, "what the operator asked", done);
-    *tally(&wanted) = None;
-    until(&mut sim, &mut seen, "the first node's votes", &all);
-    if course == Course::Merge {
-        asks(&seen, split());
-        until(&mut sim, &mut seen, "the second split", &is_split);
-        *tally(&wanted) = None;
-        until(&mut sim, &mut seen, "the second right half", &all);
-    }
-
-    // Then the second one, once every replica of the first one votes.
-    let second = drawn.below(2) + 1;
-    let at = pick(second - 1);
-    loses_its_engine(&mut sim, nodes[at], &configs[at], timeout, rules);
-    until(&mut sim, &mut seen, "the second loss", &|seen| {
-        seen.lost.contains(&second)
-    });
-    if drawn.below(2) == 0 {
-        again(&mut sim, drawn.below(200));
-    }
-    until(&mut sim, &mut seen, "the second node's votes", &all);
-    if course == Course::Merge {
-        let right = seen.right().unwrap_or_default();
-        asks(&seen, Command::RequestMerge { right });
-        until(&mut sim, &mut seen, "the second merge", &is_merged);
-        *tally(&wanted) = None;
-        until(&mut sim, &mut seen, "the votes after it", &all);
-    }
-
-    // The one that lost nothing goes for good.
-    let away = FIRST - second;
-    let alone = sim.trace_len();
-    sim.crash(nodes[pick(away - 1)]);
-    sim.run_for(timeout * 40);
-    until(&mut sim, &mut seen, "a leader for each range", &|seen| {
-        let led = |range: &u64| seen.leaders[range].1 != away;
-        seen.ranges().iter().all(led)
-    });
-    tally(&shared).stop = true;
-    until(&mut sim, &mut seen, "the clients", &|_| {
-        tally(&shared).ended == CLIENTS
-    });
-
+    let late = stage.goes(course).err();
+    let Stage {
+        sim, seen, alone, ..
+    } = stage;
     let (run, records) = (sim.run_header(), sim.trace());
     let leads = |record: &&TraceRecord| matches!(record.event, TraceEvent::RaftLeader { .. });
     let mut marked = BTreeSet::new();
@@ -436,7 +497,7 @@ pub fn run(seed: u64, course: Course, bug: Option<NodeVariant>) -> Report {
         halves: (seen.halves.len(), seen.halves.intersection(&marked).count()),
         found: seen.found,
         merges: seen.joined,
-        led: records[alone..].iter().filter(leads).count(),
+        led: alone.map_or(0, |from| records[from..].iter().filter(leads).count()),
         run,
         records,
     }
