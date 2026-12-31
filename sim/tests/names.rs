@@ -295,6 +295,7 @@ fn the_two_that_stay_go_on_by_the_new_list_and_never_hear_the_old_store() {
     // D-318
     const AGAIN: Duration = Duration::from_millis(500);
     let (starts, longest) = (Mutex::new(BTreeMap::new()), Mutex::new([Duration::ZERO; 4]));
+    let least = Mutex::new(usize::MAX);
     let (failed, all, first) = failing(seeds(), |seed| {
         let ran = names::replaced(seed, Variant::Correct);
         let fails = |what: String| Err(format!("seed {seed}: {what}"));
@@ -354,6 +355,11 @@ fn the_two_that_stay_go_on_by_the_new_list_and_never_hear_the_old_store() {
         if ran.beside == 0 {
             return fails("no old store is left that anybody could hear".to_owned());
         }
+        if ran.late_of_old == 0 {
+            return fails("nothing that the old store sent before it ended comes later".to_owned());
+        }
+        let mut least = least.lock().unwrap();
+        *least = ran.late_of_old.min(*least);
         *starts.lock().unwrap().entry(ran.found).or_insert(0_u64) += 1;
         let mut longest = longest.lock().unwrap();
         let took = [joined, led, ended, again];
@@ -364,6 +370,8 @@ fn the_two_that_stay_go_on_by_the_new_list_and_never_hear_the_old_store() {
     });
     let (starts, longest) = (starts.into_inner().unwrap(), longest.into_inner().unwrap());
     println!("node 2 started again with {starts:?}");
+    let least = least.into_inner().unwrap();
+    println!("at least {least} packets of the old store came after its end");
     println!(
         "list, leader, the old store's end and that of a later start took {longest:?} at most"
     );

@@ -713,6 +713,10 @@ pub struct Replaced {
     /// How long after all links were whole the old store ended.
     // D-318
     pub ended: Option<Duration>,
+    /// How many packets came a second time that the old store had sent before it ended, once its machine had
+    /// crashed.
+    // D-318
+    pub late_of_old: usize,
     /// How many packets an old store that runs on sent once the second store was back.
     // D-318
     pub beside: usize,
@@ -920,8 +924,21 @@ pub fn replaced(seed: u64, rules: Variant) -> Replaced {
     let sim = &mut cluster.sim;
     runs_on(sim);
     let late = [(two, one), (old, one), (old, two)];
+    let (crashed, released) = (replaced_at(sim, healed, old).is_some(), sim.trace_len());
     let late = late.map(|(from, to)| sim.release_frames(from, to));
     sim.run_for(FOUNDED);
+    let old_place = server_addr(place(3));
+    let sends = |record: &TraceRecord| match &record.event {
+        TraceEvent::MessageSent { id, from, .. } if *from == old_place => Some(*id),
+        _ => None,
+    };
+    let fresh = sim.trace_from(healed);
+    let fresh: BTreeSet<_> = fresh.iter().filter_map(sends).collect();
+    let kept = |record: &&TraceRecord| {
+        matches!(&record.event, TraceEvent::MessageDelivered { id, from, dup: true, .. }
+            if *from == old_place && !fresh.contains(id))
+    };
+    let late_of_old = sim.trace_from(released).iter().filter(kept).count();
     runs_on(sim);
     let mark = sim.trace_len();
     comes(sim, new, file(3, |id| id));
@@ -970,6 +987,7 @@ pub fn replaced(seed: u64, rules: Variant) -> Replaced {
         read,
         wrote,
         late: late.into_iter().sum(),
+        late_of_old: if crashed { late_of_old } else { 0 },
         heard,
         last,
         ended: ended.map(|at| at.duration_since(whole)),
