@@ -54874,7 +54874,7 @@ spread?
   52989529575).
 - *What the course leaves out:* nothing in it replaces a store. The scenario writes the second store's disk.
 - Green on 1,000 seeds, with `founding` and `disks` on 100 and all tests of the two crates (run 52995206065).
-- Planted faults were red at the words that were written down for them, beside green controls (runs 52985411483,
+- Planted faults were red at their own words, but for one that changed nothing, beside green controls (runs 52985411483,
   52987991693, 52995137713, 52995069226, 52989578567 and 52990601610).
 
 **Open.** What a node took from the old store before it wrote the list counts as said before. The two that stay are then
