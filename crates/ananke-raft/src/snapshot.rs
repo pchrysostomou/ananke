@@ -979,8 +979,9 @@ pub struct Repair {
     /// without it. It means nothing where `quarantined` is false.
     // D-212: a re-seeded follower counts behind a fence.
     pub settled: bool,
-    /// Whether that word said too that the store holds its fence, so that it votes (D-315).
-    pub votes_again: bool,
+    /// Whether that word said too that the store holds its fence, so that it votes (D-315): the index that the store
+    /// keeps with the word, which an install into a live store does not change (D-316).
+    pub votes_again: Option<Index>,
     /// The incarnation number the staged store carries (RAFT.md §3): the
     /// receiver's own on an install into a live store, and a fresh one on a
     /// re-seed, so a leader that recorded a match index against the lost store

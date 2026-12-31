@@ -209,7 +209,7 @@ async fn joins(host: &ServerHost<SimEnv>, beside: &RaftStore<SimEnv>, range: &Ra
         config: None,
         compact_to: None,
         settled: false,
-        votes_again: false,
+        votes_again: None,
     };
     store.persist(&persist).await.expect("a persist");
     let applied = Applied {

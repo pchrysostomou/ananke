@@ -1930,7 +1930,9 @@ impl<E: Environment> ServerHost<E> {
             // core beside the term above, so the switch makes both durable or neither, and
             // the word never stands without the term it came in (D-212).
             settled: core.settled(),
-            votes_again: core.votes_again(),
+            // And the word that the store votes again, with the index that it was kept with. An
+            // install changes what the store holds of the log, and not what it was told (D-316).
+            votes_again: core.told_at(),
             // An install into a live store keeps its incarnation: the kept tail is
             // everything acknowledged past the snapshot, so nothing a leader matched
             // is lost (D-042).
@@ -2014,7 +2016,10 @@ impl<E: Environment> ServerHost<E> {
         );
         // D-212: an install keeps the word that the store's loss is settled, as `repair`
         // wrote it from this same core.
-        if core.settled() {
+        // D-316: and the word that it votes again, which gives it its promise back too.
+        if let Some(told_at) = core.told_at() {
+            restored.vote_again(told_at);
+        } else if core.settled() {
             restored.settle();
         }
         // The `apply` task's applied state moves with the replica, as the core's
@@ -4165,6 +4170,18 @@ impl<E: Environment> ServerApplier<E> {
         Ok(true)
     }
 
+    /// Whether the entry at `index` was made after the loss that the mark of `store` speaks of. It was where it lies
+    /// behind the index that the store keeps with its word ([`RaftStore::told_at`]). The replica's fence is not behind
+    /// that index, and a leader puts the fence into the log once it has heard of the loss. So a range that the entry
+    /// makes was not there before, and nobody on this node had voted in it, not for a placeholder either.
+    // D-316: a right half behind the word starts without a mark.
+    fn made_after_the_loss(&self, store: &RaftStore<E>, index: Index) -> bool {
+        let variant = NodeVariant::SplitTrustsTheParentsWord;
+        let trusts = self.node_variants.contains(variant);
+        let behind = |told_at| index > told_at || trusts;
+        self.raft.votes_again() && store.told_at().is_some_and(behind)
+    }
+
     /// The split's apply on this replica of `range`, at `index`, cutting at `key` with
     /// `right` the right half's id (SHARD.md §5; D-100). Every replica
     /// re-checks here what the leader checked, against state every replica shares:
@@ -4175,7 +4192,8 @@ impl<E: Environment> ServerApplier<E> {
     /// halves' descriptors at the next generation and, on a voter of that
     /// configuration, the right half's Raft state at the floor `(index, 1)` with a
     /// fresh incarnation and, where this replica of the parent is quarantined, its
-    /// quarantine (Q20, Q26, D-130); a replica that is not a voter
+    /// quarantine (Q20, Q26, D-130), unless the split was made after the loss
+    /// ([`made_after_the_loss`](Self::made_after_the_loss)); a replica that is not a voter
     /// gets the shrunk descriptor and a range delete of the right span instead, in the
     /// same atomic step (`RaftStore::apply_removing`, D-107). Then
     /// the right half's store is opened beside the parent's, its core restored from
@@ -4388,9 +4406,11 @@ impl<E: Environment> ServerApplier<E> {
         let incarnation = self.range_variants.new_incarnation(&self.env, right);
         // A quarantined replica of P has lost its engine (D-035), and this apply cannot
         // tell a first apply of the split from a replay of one the lost engine held, which
-        // would make R a second time with its votes gone. R takes the quarantine.
+        // would make R a second time with its votes gone. R takes the quarantine. It can tell
+        // them apart where the parent has the word that it votes again (D-316).
         // D-130: the owner's ruling of 2026-11-09 on #175.
         let quarantined = store.quarantined()
+            && !self.made_after_the_loss(store, index)
             && !self
                 .node_variants
                 .contains(NodeVariant::SplitLeavesQuarantineBehind);
@@ -6748,7 +6768,10 @@ pub(crate) async fn run_at<E: Environment>(
         );
         // D-212: the word that the store's loss is settled belongs to the store, so a
         // restart keeps it.
-        if recovered.settled {
+        // D-316: so does the word that it votes again, and the start owes the longest promise.
+        if let Some(told_at) = recovered.votes_again {
+            core.vote_again(told_at);
+        } else if recovered.settled {
             core.settle();
         }
         let applied = store.applied();
@@ -10111,6 +10134,8 @@ mod tests {
     /// settled, in the repair that the switch writes and in the core that it restores. The
     /// replica that a placeholder's install creates has none, though the same node's engine
     /// was built by the same re-seed: nobody could tell a placeholder anything.
+    ///
+    /// Where such a store votes again it is the same with that word, and the index that it was kept with stays (D-316).
     // D-212: a re-seeded follower counts behind a fence.
     #[test]
     fn an_install_keeps_the_word_and_a_filled_placeholder_has_none() {
@@ -10121,8 +10146,10 @@ mod tests {
         let node = sim.add_node();
         let env = sim.env(node);
         let seen: Arc<Mutex<Vec<(bool, bool, bool)>>> = Arc::default();
+        type Kept = (Option<Index>, Option<Index>);
+        let words: Arc<Mutex<Vec<Kept>>> = Arc::default();
         env.clone().spawn("test", {
-            let (env, seen) = (env.clone(), seen.clone());
+            let (env, seen, words) = (env.clone(), seen.clone(), words.clone());
             async move {
                 let mut host = install_host(&env, 0, NodeVariants::correct()).await;
                 host.on_a_reseed = true;
@@ -10134,13 +10161,15 @@ mod tests {
                     last_term: 2,
                     take: 0,
                 };
-                for told in [false, true] {
+                for (rule, told) in [(false, false), (false, true), (true, true)] {
+                    host.raft.names_stores = rule;
+                    host.raft.rebuilt_stores_vote = rule;
                     let mut core = Raft::restore_compacted(
                         ServerId(1),
                         config.clone(),
                         RaftConfig {
                             range: R2.get(),
-                            ..RaftConfig::default()
+                            ..host.raft.clone()
                         },
                         7,
                         2,
@@ -10151,7 +10180,9 @@ mod tests {
                         Vec::new(),
                         true,
                     );
-                    if told {
+                    if rule {
+                        core.vote_again(6);
+                    } else if told {
                         core.settle();
                     }
                     let repair = host.repair(R2, &core, at.last_index, at.last_term);
@@ -10160,11 +10191,13 @@ mod tests {
                         .installed(R2, &core, &at, &config, held, held)
                         .expect("the switch left a replica");
                     lock(&seen).push((repair.settled, restored.settled(), restored.quarantined()));
+                    lock(&words).push((repair.votes_again, restored.told_at()));
                 }
                 let created = host
                     .created_by_install(R2, &at, &config, Some(&descriptor))
                     .expect("the switch left a replica");
                 lock(&seen).push((false, created.settled(), created.quarantined()));
+                lock(&words).push((None, created.told_at()));
             }
         });
         sim.run_for(Duration::from_secs(1));
@@ -10173,8 +10206,16 @@ mod tests {
             [
                 (false, false, true),
                 (true, true, true),
+                (true, true, true),
                 (false, false, true)
             ]
+        );
+        let kept = (Some(6), Some(6));
+        let none = (None, None);
+        assert_eq!(
+            *lock(&words),
+            [none, none, kept, none],
+            "the word and its index"
         );
     }
 
@@ -11967,6 +12008,19 @@ mod tests {
         held: Option<Held>,
         /// The node's mark of R, where it has left it.
         left: Option<Mark>,
+        /// The loss of P's replica here, where a re-seed built its store.
+        lost: Option<Lost>,
+    }
+
+    /// The replica of P in [`split_after`] on a store that a re-seed built.
+    // D-316
+    #[derive(Clone, Copy, Debug)]
+    struct Lost {
+        /// The index that the store keeps with the word that it votes again. None before that word.
+        told_at: Option<Index>,
+        /// Whether such a store votes again on this node.
+        rule: bool,
+        variant: Option<NodeVariant>,
     }
 
     /// [`split_on`] under `range_variants`, and, where `held` says so, on a node that holds R
@@ -12001,7 +12055,10 @@ mod tests {
         use ananke_env::sim::{Sim, SimConfig, SimEnv};
 
         let replays = before.held.is_some() || before.left.is_some();
-        let Before { held, left } = before;
+        let Before { held, left, lost } = before;
+        let rule = lost.is_some_and(|lost| lost.rule);
+        let bug = lost.and_then(|lost| lost.variant);
+        let node_variants = bug.map_or_else(NodeVariants::correct, |bug| NodeVariants::of(&[bug]));
 
         let case = split_case();
         let (p, r) = (case.parent.range, case.r);
@@ -12027,13 +12084,27 @@ mod tests {
             );
             async move {
                 let prefix = KeyPrefix::group(p.get());
-                let (store, _) = RaftStore::open_dir(
+                let (mut store, _) = RaftStore::open_dir(
                     env.clone(),
                     EngineConfig::new(PathBuf::from("/n1")),
                     prefix.clone(),
                 )
                 .await
                 .expect("the store opens");
+                if let Some(lost) = lost {
+                    store.mark_reseeded(5, true).await.expect("the mark");
+                    let word = Persist {
+                        term: store.term(),
+                        vote: store.vote(),
+                        truncate_from: None,
+                        append: Vec::new(),
+                        config: None,
+                        compact_to: None,
+                        settled: lost.told_at.is_some(),
+                        votes_again: lost.told_at,
+                    };
+                    store.persist(&word).await.expect("the word");
+                }
                 let store = Arc::new(store);
                 for index in 1..=8 {
                     let mut batch = WriteBatch::new();
@@ -12057,7 +12128,7 @@ mod tests {
                         quarantined: held.quarantined,
                         incarnation: 77,
                         settled: false,
-                        votes_again: false,
+                        votes_again: None,
                     };
                     let mut batch = ananke_raft::snapshot::repair_writes(
                         &right,
@@ -12100,7 +12171,7 @@ mod tests {
                     local: Queue::new(),
                     snaps: Queue::new(),
                     engine_dir: PathBuf::from("/n1"),
-                    node_variants: NodeVariants::correct(),
+                    node_variants,
                     range_variants,
                     cores: Variants::default(),
                     descriptors: table.clone(),
@@ -12116,7 +12187,11 @@ mod tests {
                         .into(),
                     )),
                     id_block: 8,
-                    raft: RaftConfig::default(),
+                    raft: RaftConfig {
+                        names_stores: rule,
+                        rebuilt_stores_vote: rule,
+                        ..RaftConfig::default()
+                    },
                     switching: Arc::default(),
                     marks: Marks::as_left(
                         &left.map(|mark| (r, mark)).into_iter().collect::<Vec<_>>(),
@@ -12411,6 +12486,70 @@ mod tests {
             "no core and no store of R"
         );
         assert_eq!(found.table, case.between, "P shrunk and no R in the table");
+    }
+
+    /// The right half of a split at entry 9, on a node whose replica of P stands on a store that a re-seed built. It
+    /// starts as on any other node where 9 lies behind the index that P's store keeps with its word, since the split was
+    /// made after the loss then. In every other case it starts with the mark, on its store and in the trace, and
+    /// without a word: R's lost votes are not in P's log. The broken node beside it asks only whether P has the word.
+    // D-316: a right half behind the word starts without a mark.
+    #[test]
+    fn a_right_half_is_marked_unless_the_split_lies_behind_its_parents_word() {
+        let mark_of_r = |told_at, rule, variant| {
+            let lost = Lost {
+                told_at,
+                rule,
+                variant,
+            };
+            let before = Before {
+                lost: Some(lost),
+                ..Before::default()
+            };
+            let voters = Configuration::of(&[ServerId(1), ServerId(2), ServerId(3)]);
+            let found = split_after(ServerId(1), voters, before, RangeVariants::correct());
+            let took = Some((ApplyEffect::Took, Outcome::Done));
+            assert_eq!(found.answered, took, "{lost:?}");
+            let key = KeyPrefix::group(9).key(ananke_raft::store::PURPOSE_META, b"reseeded");
+            let mark = found.right_state.iter().find(|(at, _)| *at == key);
+            let mark = mark.map(|(_, value)| value.to_vec());
+            let states = |event: &_| matches!(event, TraceEvent::RaftReseeded { range: 9, .. });
+            let stated = found.traced.iter().any(states);
+            assert_eq!(
+                mark.is_some(),
+                stated,
+                "R's store and its statement: {lost:?}"
+            );
+            mark
+        };
+        let marked = Some(vec![1]);
+        assert_eq!(
+            mark_of_r(Some(8), true, None),
+            None,
+            "the split is behind the word"
+        );
+        assert_eq!(
+            mark_of_r(Some(9), true, None),
+            marked,
+            "the split is at the word's index"
+        );
+        assert_eq!(
+            mark_of_r(Some(12), true, None),
+            marked,
+            "the split is before the word"
+        );
+        assert_eq!(mark_of_r(None, true, None), marked, "P has no word");
+        assert_eq!(
+            mark_of_r(Some(8), false, None),
+            marked,
+            "no store votes again here"
+        );
+        let trusts = Some(NodeVariant::SplitTrustsTheParentsWord);
+        assert_eq!(
+            mark_of_r(Some(12), true, trusts),
+            None,
+            "the word alone is asked"
+        );
+        assert_eq!(mark_of_r(None, true, trusts), marked, "and P has none");
     }
 
     /// The voter's twin of the non-voter's test above. Node 1, a voter of {1, 2, 3} at `s`,
@@ -12783,6 +12922,7 @@ mod tests {
         let keys = [split_on_keys()[..7].to_vec(), part.keys()].concat();
         for id in [voter, other] {
             let before = Before {
+                lost: None,
                 left: Some(Mark {
                     excluded_at: born + 1,
                     term: 4,

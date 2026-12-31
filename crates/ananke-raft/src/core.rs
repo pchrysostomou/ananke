@@ -1073,9 +1073,11 @@ pub struct Persist {
     // D-212: a re-seeded follower counts behind a fence.
     pub settled: bool,
     /// The word says too that this store holds its fence, so it votes from now on ([`Raft::votes_again`]). Only beside
-    /// `settled`, and kept so that a start can tell it from a word which said less.
+    /// `settled`, and kept so that a start can tell it from a word which said less. It is the index at which the log
+    /// ended when the word came ([`Raft::told_at`]), and a host keeps it with the word.
     // D-315: a store that was built after a loss votes again.
-    pub votes_again: bool,
+    // D-316: the word keeps an index.
+    pub votes_again: Option<Index>,
 }
 
 /// What the core wants done, in order.
@@ -1587,8 +1589,9 @@ pub struct Raft {
     // D-212: a re-seeded follower counts behind a fence.
     settled: bool,
     /// Whether that word said too that this store holds its fence (D-315): from then on it is a store like any other,
-    /// though a re-seed built it.
-    votes_again: bool,
+    /// though a re-seed built it. It holds the index at which the log ended when the word came.
+    // D-316: the word keeps an index.
+    votes_again: Option<Index>,
     commit: Index,
     applied: Index,
     /// Votes or pre-votes granted in the round under way, this server included.
@@ -1775,7 +1778,7 @@ impl Raft {
             take_pending: false,
             quarantined,
             settled: false,
-            votes_again: false,
+            votes_again: None,
             // Everything the snapshot covers is committed and applied by
             // construction (RAFT.md §1).
             commit: snap_index,
@@ -1922,10 +1925,12 @@ impl Raft {
     /// Restores the word that this store holds its committed fence (D-315), on a core that was just restored. The store
     /// can have promised a leader something since then, so it keeps the longest promise as every other one does (D-215).
     /// Where such a store does not vote again, this is [`Raft::settle`].
+    ///
+    /// `told_at` is the index that the store keeps with the word ([`Raft::told_at`]).
     // D-315: a store that was built after a loss votes again.
-    pub fn vote_again(&mut self) {
+    pub fn vote_again(&mut self, told_at: Index) {
         self.settled = self.quarantined;
-        self.votes_again = self.quarantined && self.config.votes_again();
+        self.votes_again = (self.quarantined && self.config.votes_again()).then_some(told_at);
         let forgets = [
             Variant::PromiseForgottenAtStart,
             Variant::ToldStorePromisesNothing,
@@ -1933,7 +1938,7 @@ impl Raft {
         let forgets = forgets
             .into_iter()
             .any(|v| self.config.variants.contains(v));
-        if self.votes_again && self.term > 0 && !forgets {
+        if self.votes_again() && self.term > 0 && !forgets {
             self.promised_until = self.ticks + self.config.election_ticks.0;
         }
     }
@@ -1942,6 +1947,14 @@ impl Raft {
     // D-315
     #[must_use]
     pub fn votes_again(&self) -> bool {
+        self.votes_again.is_some()
+    }
+
+    /// The index at which this store's log ended when it was told that it holds its committed fence. The fence is not
+    /// behind it, so each entry behind it was made after the loss. None on a store that has not been told.
+    // D-316: the word keeps an index.
+    #[must_use]
+    pub fn told_at(&self) -> Option<Index> {
         self.votes_again
     }
 
@@ -1949,7 +1962,7 @@ impl Raft {
     /// does not vote again. [`Raft::quarantined`] says only the first.
     // D-315
     fn silenced(&self) -> bool {
-        self.quarantined && !self.votes_again
+        self.quarantined && !self.votes_again()
     }
 
     /// Whether this server's AppendEntries answers carry the re-seeded mark: it runs on a
@@ -2739,7 +2752,7 @@ impl Raft {
                     .then(|| (self.membership_index, self.membership.clone())),
                 compact_to: self.compacted_to.take(),
                 settled: self.settled_changed,
-                votes_again: self.settled_changed && self.votes_again,
+                votes_again: self.votes_again.filter(|_| self.settled_changed),
             }));
             self.hard_state_changed = false;
             self.config_changed = false;
@@ -4958,7 +4971,7 @@ impl Raft {
         });
         // D-315: a word that says less is not heard where a store votes again (`Message::heard_by`).
         if self.config.votes_again() {
-            self.votes_again = true;
+            self.votes_again = Some(self.last_index());
             self.trace(TraceEvent::RaftVotesAgain {
                 server: self.id.0,
                 range: self.config.range,

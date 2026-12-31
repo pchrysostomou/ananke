@@ -266,7 +266,7 @@ pub(super) async fn with_q(host: &ServerHost<SimEnv>, frozen: RangeDescriptor) {
         config: None,
         compact_to: None,
         settled: false,
-        votes_again: false,
+        votes_again: None,
     };
     store.persist(&first).await.expect("a persist");
     let mut state = WriteBatch::new();
