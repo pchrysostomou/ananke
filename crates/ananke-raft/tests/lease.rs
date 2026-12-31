@@ -1097,6 +1097,7 @@ fn a_server_that_starts_ignores_vote_requests_for_one_election_timeout() {
         last_index: 0,
         last_term: 0,
         transfer,
+        asker: None,
     };
 
     let mut core = started(3, Variant::Correct, false);
@@ -1213,6 +1214,7 @@ fn a_promise_keeps_every_kind_of_answer_out() {
         Message::RequestVoteResponse {
             term,
             granted: false,
+            asker: None,
         },
         Message::AppendEntriesResponse {
             term,

@@ -90,6 +90,7 @@ fn spawn_follower(sim: &Sim, node: NodeId, id: u64, quarantined: bool) {
                 Message::RequestVote { term, .. } => Message::RequestVoteResponse {
                     term,
                     granted: true,
+                    asker: None,
                 },
                 Message::AppendEntries {
                     term,
@@ -1919,6 +1920,7 @@ fn a_server_whose_store_lost_state_asks_to_be_reseeded_and_grants_nothing() {
                     last_index: 0,
                     last_term: 0,
                     transfer: false,
+                    asker: None,
                 },
                 Message::AppendEntries {
                     term: 5,

@@ -570,6 +570,7 @@ fn an_election_while_joint_needs_majorities_of_both_voter_sets() {
                     message: Message::RequestVoteResponse {
                         term: term + 1,
                         granted: true,
+                        asker: None,
                     },
                     now: 0,
                 },
@@ -946,6 +947,7 @@ fn a_change_in_flight_names_whom_it_adds_until_the_joint_entry_does() {
             message: Message::RequestVoteResponse {
                 term,
                 granted: false,
+                asker: None,
             },
             now: 0,
         },
@@ -4108,6 +4110,7 @@ fn a_late_copy_of_a_vote_request_keeps_the_name_of_a_leader_no_longer_heard() {
             last_index: 0,
             last_term: 0,
             transfer: false,
+            asker: None,
         },
         now: 0,
     };
@@ -4508,6 +4511,7 @@ fn a_deposed_leader_waits_the_timeout_that_it_had_drawn() {
                 Message::RequestVoteResponse {
                     term,
                     granted: false,
+                    asker: None,
                 },
             ),
             (
@@ -4559,6 +4563,7 @@ fn a_leader_whose_log_beats_its_successors_stands_at_its_next_tick() {
                 last_index: 2,
                 last_term: term,
                 transfer: true,
+                asker: None,
             },
             now: 0,
         },
@@ -4605,6 +4610,7 @@ fn only_a_leader_that_a_newer_term_deposes_waits() {
         message: Message::RequestVoteResponse {
             term: term + 2,
             granted: false,
+            asker: None,
         },
         now: 0,
     });
@@ -4790,6 +4796,7 @@ fn a_stalled_replica_grants_no_vote_and_does_not_stand() {
                     last_index,
                     last_term,
                     transfer: false,
+                    asker: None,
                 }
             };
             let now = group.now;

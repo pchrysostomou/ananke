@@ -116,7 +116,7 @@ impl Ticker {
     /// risen, and it never falls, so what does not wait is refused then too.
     #[must_use]
     pub fn waits(message: &Message, term: Term) -> bool {
-        matches!(message, Message::AppendEntries { term: of, .. } if *of >= term)
+        matches!(message, Message::AppendEntries { term: of, .. } | Message::SettledAppend { term: of, .. } if *of >= term)
     }
 
     /// Whether the answers that wait go before the next tick at `core`: whether that tick would
@@ -271,7 +271,11 @@ mod tests {
             "to an append of an earlier term"
         );
         let granted = true;
-        let vote = Message::RequestVoteResponse { term: 5, granted };
+        let vote = Message::RequestVoteResponse {
+            term: 5,
+            granted,
+            asker: None,
+        };
         assert!(!Ticker::answers(&vote, 5));
     }
 
@@ -310,8 +314,13 @@ mod tests {
                 last_index,
                 last_term,
                 transfer: false,
+                asker: None,
             },
-            Message::RequestVoteResponse { term: 6, granted },
+            Message::RequestVoteResponse {
+                term: 6,
+                granted,
+                asker: None,
+            },
             Message::TimeoutNow { term: 6 },
             Message::AppendEntriesResponse {
                 term: 6,

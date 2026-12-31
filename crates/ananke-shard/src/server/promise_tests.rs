@@ -50,6 +50,7 @@ async fn asked(env: &SimEnv, host: &ServerHost<SimEnv>, candidate: u64) -> Optio
             last_index: 40,
             last_term: 2,
             transfer: false,
+            asker: None,
         },
         stamps: Stamps {
             decided: env.decision(),
@@ -62,7 +63,7 @@ async fn asked(env: &SimEnv, host: &ServerHost<SimEnv>, candidate: u64) -> Optio
     let mut sent = answer.early.iter().chain(&answer.later);
     sent.find_map(|output| match output {
         Output::Send {
-            message: Message::RequestVoteResponse { term, granted },
+            message: Message::RequestVoteResponse { term, granted, .. },
             ..
         } => Some((*term, *granted)),
         _ => None,

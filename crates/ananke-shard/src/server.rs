@@ -59,7 +59,7 @@ use ananke_raft::apply::{Command, Outcome, SplitRefusal, apply_command, user_key
 use ananke_raft::client::{Reply, Request, Response};
 use ananke_raft::core::{RaftConfig, Role, SnapshotAction, Variant, Variants};
 use ananke_raft::format::{Verdict, check_format, record_numbered_format};
-use ananke_raft::message::NO_STORE;
+use ananke_raft::message::{Incarnation, NO_STORE};
 use ananke_raft::node::{Start, StartOrder, start_store};
 use ananke_raft::queue::Queue;
 use ananke_raft::snapshot::Repair;
@@ -2544,7 +2544,7 @@ impl<E: Environment> Host for ServerHost<E> {
                     },
                 });
             }
-            Message::RequestVote { term, .. } if grants => {
+            Message::RequestVote { term, asker, .. } if grants => {
                 outputs.push(Output::Trace(TraceEvent::RaftVote {
                     server: self.id.0,
                     range: range.get(),
@@ -2558,6 +2558,7 @@ impl<E: Environment> Host for ServerHost<E> {
                     message: Message::RequestVoteResponse {
                         term,
                         granted: true,
+                        asker,
                     },
                 });
             }
@@ -3572,7 +3573,8 @@ impl<E: Environment> Host for ServerHost<E> {
             .cloned()
             .map_or(0, |store| store.incarnation());
         match message {
-            Message::AppendEntries { sent, term, .. } => {
+            Message::AppendEntries { sent, term, .. }
+            | Message::SettledAppend { sent, term, .. } => {
                 // D-297: the core has put there what it gave the latest read, which can be ahead.
                 *sent = now_nanos(&self.env).max(*sent);
                 self.took_office(range, *term);
@@ -3589,8 +3591,21 @@ impl<E: Environment> Host for ServerHost<E> {
             Message::InstallSnapshotResponse {
                 incarnation: mine, ..
             } => *mine = incarnation,
+            // D-312: a candidate runs on the store that is in the table.
+            Message::RequestVote {
+                asker: Some(asker), ..
+            } => *asker = Incarnation(incarnation),
             _ => {}
         }
+    }
+
+    // D-312
+    fn heard(&self, range: RangeId, message: Message) -> Option<Message> {
+        message.heard_by(&self.raft, || {
+            lock(&self.stores)
+                .get(&range)
+                .map_or(0, |store| store.incarnation())
+        })
     }
 
     fn ship(&self, to: ServerId, frame: Bytes) -> Boxed<'_, bool> {
@@ -8951,6 +8966,7 @@ mod tests {
             last_index: 30,
             last_term: 2,
             transfer: false,
+            asker: None,
         };
 
         let (timeout, _) = RaftConfig::default().election_ticks;
@@ -9425,7 +9441,7 @@ mod tests {
             };
             sent.push(match message {
                 Message::PreVoteResponse { term, granted }
-                | Message::RequestVoteResponse { term, granted } => (*term, *granted),
+                | Message::RequestVoteResponse { term, granted, .. } => (*term, *granted),
                 Message::AppendEntriesResponse { term, success, .. } => (*term, *success),
                 other => panic!("no answer of a placeholder: {other:?}"),
             });
@@ -9449,6 +9465,7 @@ mod tests {
             last_index: 11,
             last_term: 1,
             transfer,
+            asker: None,
         }
     }
 
@@ -9653,6 +9670,7 @@ mod tests {
             last_index: 11,
             last_term: 1,
             transfer,
+            asker: None,
         };
         // What the maker read, and the steps that were taken, in their order.
         let steps: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -9791,8 +9809,11 @@ mod tests {
                     env.clone().spawn("listen", async move {
                         while let Ok((_, frame)) = socket.recv().await {
                             for tagged in decode(&frame).expect("a batch frame").messages {
-                                let Message::RequestVoteResponse { term, granted } =
-                                    tagged.frame.message
+                                let Message::RequestVoteResponse {
+                                    term,
+                                    granted,
+                                    asker: None,
+                                } = tagged.frame.message
                                 else {
                                     panic!("an answer to a candidate: {tagged:?}")
                                 };
@@ -9843,6 +9864,7 @@ mod tests {
                                     last_index: 11,
                                     last_term: 1,
                                     transfer: false,
+                                    asker: None,
                                 },
                                 bytes: 64,
                                 received: env.decision(),
@@ -10525,7 +10547,11 @@ mod tests {
                                     *lock(&votes) += 1;
                                     (
                                         Builder::for_one(cap, ServerId(named)),
-                                        Message::RequestVoteResponse { term, granted },
+                                        Message::RequestVoteResponse {
+                                            term,
+                                            granted,
+                                            asker: None,
+                                        },
                                     )
                                 }
                                 _ => continue,
@@ -11235,6 +11261,7 @@ mod tests {
                 Message::RequestVoteResponse {
                     term,
                     granted: true,
+                    asker: None,
                 },
             ] {
                 core.step(Input::Message {

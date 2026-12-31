@@ -153,6 +153,7 @@ fn answer(core: &mut Raft, outputs: Vec<Output>) {
             Message::RequestVote { term, .. } => Message::RequestVoteResponse {
                 term,
                 granted: true,
+                asker: None,
             },
             _ => continue,
         };

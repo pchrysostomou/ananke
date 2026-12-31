@@ -150,9 +150,14 @@ impl<E: Environment> ServerHost<E> {
     /// while it hears a leader. Another message gets no answer.
     pub(super) fn candidate_asks(&self, asked: &Unheld) -> Answer {
         let (range, from) = (asked.range, asked.from);
-        let (term, pre, transfer) = match &asked.message {
-            Message::PreVote { term, .. } => (*term, true, false),
-            Message::RequestVote { term, transfer, .. } => (*term, false, *transfer),
+        let (term, pre, transfer, asker) = match &asked.message {
+            Message::PreVote { term, .. } => (*term, true, false, None),
+            Message::RequestVote {
+                term,
+                transfer,
+                asker,
+                ..
+            } => (*term, false, *transfer, *asker),
             _ => return Answer::default(),
         };
         let Some(votes) = &self.votes else {
@@ -196,6 +201,8 @@ impl<E: Environment> ServerHost<E> {
             message: Message::RequestVoteResponse {
                 term: next.term,
                 granted,
+                // D-312: this node has no store here, and the number is the asker's.
+                asker,
             },
         };
         let forgets = self

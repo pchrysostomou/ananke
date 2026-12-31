@@ -1141,7 +1141,11 @@ fn spawn_peer(sim: &Sim, node: NodeId, id: u8, chunks: Arc<AtomicUsize>, answers
             let granted = true;
             let message = match frame.message {
                 Message::PreVote { term, .. } => Message::PreVoteResponse { term, granted },
-                Message::RequestVote { term, .. } => Message::RequestVoteResponse { term, granted },
+                Message::RequestVote { term, .. } => Message::RequestVoteResponse {
+                    term,
+                    granted,
+                    asker: None,
+                },
                 Message::AppendEntries {
                     term,
                     prev_index,
