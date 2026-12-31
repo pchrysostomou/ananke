@@ -384,7 +384,7 @@ impl Message {
             Message::PreVoteResponse { .. } => "pre-vote-response",
             Message::RequestVote { .. } => "request-vote",
             Message::RequestVoteResponse { .. } => "request-vote-response",
-            Message::AppendEntries { .. } => "append-entries",
+            Message::AppendEntries { .. } | Message::SettledAppend { .. } => "append-entries",
             Message::AppendEntriesResponse { .. } => "append-entries-response",
             Message::TimeoutNow { .. } => "timeout-now",
             Message::InstallSnapshot { .. } => "install-snapshot",
