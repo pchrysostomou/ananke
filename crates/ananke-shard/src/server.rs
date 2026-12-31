@@ -8733,6 +8733,7 @@ mod tests {
                     asker: Some(Incarnation(store)),
                 };
                 let word = |store| Message::SettledAppend {
+                    holds: false,
                     store: Incarnation(store),
                     term: 3,
                     prev_index: 28,
