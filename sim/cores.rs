@@ -176,10 +176,11 @@ struct Group {
     /// The voters of the last change that each server took as a leader.
     // D-317
     wanted: BTreeMap<u64, Vec<ServerId>>,
-    /// How many joint entries took a server out that answers without a store, and how many changes were given up for the
-    /// silence of a voter in force.
+    /// How many joint entries took a server out that answers without a store, how many kept one, and how many changes were
+    /// given up for a voter in force.
     // D-317
     let_go: u64,
+    went_past: u64,
     given_up: u64,
     /// Counts the starts and the rebuilt stores, which gives each a number of its own.
     numbers: u64,
@@ -223,6 +224,7 @@ impl Group {
             bare: BTreeMap::new(),
             wanted: BTreeMap::new(),
             let_go: 0,
+            went_past: 0,
             given_up: 0,
             clock: 1_000_000_000,
             stands: false,
@@ -506,8 +508,9 @@ impl Group {
                 joint: true,
                 ..
             } if self.leads(id) => {
-                let goes = |server: &u64| !new.contains(server) && self.bare.contains_key(server);
-                self.let_go += u64::from(old.iter().any(goes));
+                let bare = |server: &&u64| self.bare.contains_key(server);
+                self.let_go += u64::from(old.iter().filter(bare).any(|id| !new.contains(id)));
+                self.went_past += u64::from(new.iter().any(|id| self.bare.contains_key(id)));
             }
             _ => {}
         }

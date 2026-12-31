@@ -257,7 +257,10 @@ pub struct Tally {
     /// The joint entries that take such a server out.
     // D-317
     pub let_go: u64,
-    /// The changes that were given up for the silence of a voter in force.
+    /// The joint entries that keep one.
+    // D-317
+    pub went_past: u64,
+    /// The changes that were given up for a voter in force that is silent or has no store.
     // D-317
     pub given_up: u64,
 }
@@ -280,6 +283,7 @@ impl Tally {
         self.overheard += other.overheard;
         self.kept_bare += other.kept_bare;
         self.let_go += other.let_go;
+        self.went_past += other.went_past;
         self.given_up += other.given_up;
     }
 }
@@ -728,6 +732,7 @@ fn schedule(
         overheard: group.overheard,
         kept_bare,
         let_go: group.let_go,
+        went_past: group.went_past,
         given_up: group.given_up,
     };
     let verdict = group.verdict();
