@@ -59,9 +59,15 @@ impl Group {
 
     /// Whether `id` is elected by these, who have heard no leader for a while. Nothing but the election arrives.
     fn wins(&mut self, id: u64, by: &[u64]) -> bool {
-        by.iter()
-            .filter(|&&other| other != id)
-            .for_each(|&other| self.tick(other, WINDOW));
+        // A leader asks once in a window whom it has heard, so it can take two of them until it leads no longer. As long
+        // as it does, it votes for nobody.
+        for &each in by {
+            self.tick(each, if each == id { 0 } else { WINDOW });
+            for _ in 0..2 * WINDOW {
+                self.tick(each, u64::from(self.leads(each)));
+            }
+            assert!(!self.leads(each), "{}", self.show());
+        }
         self.wins_at_once(id, by)
     }
 
@@ -223,7 +229,8 @@ fn a_store_that_votes_again_keeps_its_promise_over_a_restart() {
     for (variants, broken) in [(forgets, true), (Variants::default(), false)] {
         let mut group = Group::again(&[1, 2, 3], &[], variants);
         group.lose(2);
-        group.pass(&[1, 2, 3], 2 * WINDOW);
+        // So long that leader 1 trusts the others' clocks, without which it has no lease.
+        group.pass(&[1, 2, 3], 60 * WINDOW);
         assert!(group.core(2).votes_again(), "{}", group.show());
         group.tick(3, WINDOW);
         group.beat(1, &[1, 2]);
@@ -234,6 +241,7 @@ fn a_store_that_votes_again_keeps_its_promise_over_a_restart() {
             group.settle(&[2, 3]);
             group.beat(3, &[2, 3]);
         }
+        assert!(group.core(1).lease_holds(group.clock), "{}", group.show());
         group.read(1);
         let verdict = group.verdict();
         assert_eq!(verdict.is_err(), broken, "{verdict:?}");
@@ -258,7 +266,11 @@ fn a_late_answer_of_a_lost_store_lets_no_change_past_its_open_fence() {
     group.arrives(&late, |_, _, _| true);
     assert!(group.overheard > 0, "the answer came after the mark");
     group.tick(1, HEARTBEAT);
-    assert!(!group.has_a_joint_entry(1), "{}", group.show());
+    assert!(
+        !group.has_a_joint_entry(1),
+        "a joint entry went in past the open fence\n{}",
+        group.show()
+    );
     assert!(
         group.goes_on(1, &[1, 2, 3]) || group.comes_back(&[1, 2, 3]),
         "{}",
@@ -277,7 +289,12 @@ fn a_change_waits_for_a_follower_that_a_new_leader_has_not_heard() {
         group.lose(2);
         assert!(group.wins(3, &[1, 3]), "{}", group.show());
         group.step(3, Input::Change(ids(&[2, 3])));
-        assert_eq!(group.has_a_joint_entry(3), broken, "{}", group.show());
+        assert_eq!(
+            group.has_a_joint_entry(3),
+            broken,
+            "a joint entry went in before server 2 was heard, or a broken leader waited\n{}",
+            group.show()
+        );
         let on = group.goes_on(3, &[1, 2, 3]) || group.comes_back(&[1, 2, 3]);
         assert_eq!(on, !broken, "{}", group.show());
         assert!(
@@ -301,7 +318,7 @@ fn a_server_that_is_gone_does_not_hold_up_its_own_removal() {
         group.pass(&[1, 3, 4], 6 * WINDOW);
         assert!(
             group.has_changed_to(leader, &[1, 3, 4]),
-            "later {later}\n{}",
+            "the change that takes server 2 out waits for it, under a later leader: {later}\n{}",
             group.show()
         );
         group.verdict().unwrap();
