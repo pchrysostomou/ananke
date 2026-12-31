@@ -308,6 +308,7 @@
 11	reseed	43.6	a_reseeded_nodes_right_half_keeps_its_keys_whichever_install_lands_first	1
 11	node	19.5	the_range_layers_folds_agree_one_by_one_and_checks_7_8_and_9_trip_under_split_not_atomic	5
 11	names	12.1	the_first_state_has_no_address_of_a_file	3
+11	names	100.0	three_nodes_that_moved_find_each_other_after_a_loss_of_all_power	3
 11	node	3.8	the_node_names_the_same_tied_read_peak_with_one_worker_and_four	3
 11	shard	0.6	seed_386_reads_that_a_leader_keeps_are_named_below_its_own_bound	6
 11	raft	0.4	the_seed_42_trace_is_written_for_the_studio	3

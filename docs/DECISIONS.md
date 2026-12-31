@@ -54640,3 +54640,41 @@ full has its code in a unit test, and no test by processes.
 ---
 
 _Next entry: D-311. Add one before implementing anything not covered above._
+
+## D-311 — A node keeps where the others are, asks them at each start, and finds out who answers at a wrong address
+
+**Decided 2026-12-31** as the first half of step 10 of the program that runs real nodes (D-292).
+
+**Question.** A node knows the others by their numbers, and each packet says who sent it (D-308). So an address says
+only where to send, and a node may get another one. Until now that worked only for as long as the others ran: `NODE`
+kept the addresses of the founding, and nothing asked at a start. After a restart a node knew the addresses of its own
+file alone. And where another node had taken an address over, packets went on going to the wrong one. How does a node
+find the others then?
+
+**Decided.**
+- *The place is kept.* `at` in the line of each other node in `NODE` is where the last packet of its store on file came
+  from, and `run` is the start that it was of. A packet of an earlier start moves neither, also where only `NODE` knows
+  of the later one. In memory the place is used at once, since it says nothing about who somebody is.
+- *One task writes `NODE`* while the server runs (`identity::keep`), beside it in `identity::run`. It writes what is
+  new, once a second at most, and nothing where nothing is new. The node goes by a new `NODE` only once that is on the
+  disk (`Named::wrote`), which is what a list that is joined will need. A write that fails ends the node with the words
+  and the exit code of a write that fails at a start.
+- *A member asks the two others* (`Ask`, for store 0) at its start, at the place in `NODE` and at the address of its
+  file, each second until each has answered. The server does not wait for it. An `Ask` moves the place of who sends it,
+  as any packet does.
+- *The wrong one.* A `Found` from the place of a node is answered with an `Ask`, and the `Here` says who is there. The
+  place is that one's from then on. The other is where the file has it. Where the file names this very place, nothing is
+  sent to it until it is heard, and the node goes on asking there. The log says it once, as a warning: "node 3 was
+  thought to be at ADDRESS, and node 2 answers there" (`NodeElsewhere`).
+- *A client can name its cluster*: `ananke-client --cluster NUMBER`, the number as `init` and a node's log print it. Its
+  first packet has it, and no answer changes it.
+
+**Turned down.**
+- To take the place from the `Found` itself: a `Found` can be late, and the answer to an open question cannot be one
+  from before it.
+- To write at each packet: a place changes with a start, and a write a second is enough, since the start asks at both
+  addresses.
+- To let a node pass on where a third one is: two nodes that moved and know only old addresses of each other do not find
+  each other. `docs/RUNNING.md` says what to do.
+
+TESTED

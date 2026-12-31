@@ -1,13 +1,14 @@
 //! Nodes that know each other by names, and packets that say which store they are for (ananke#43).
 //!
-//! Three courses, each driven by hand on a network that loses nothing, so that every seed comes to what
+//! Four courses, each driven by hand on a network that loses nothing, so that every seed comes to what
 //! its course is about. The seed changes how long each packet and each write takes, and the elections.
 //!
 //! - [`exchanged`]: two nodes exchange their addresses while a yes to a vote is under way.
 //! - [`first_states`]: files that differ in addresses alone, at a founding and at a re-seed.
 //! - [`to_the_end`]: the node of a dropped replica asks for its descriptor, and a leader looks up where
 //!   another node is.
-// D-308
+//! - [`moved`]: each node in turn gets another address, which its own file alone has.
+// D-308, D-311
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -329,6 +330,48 @@ pub fn to_the_end(seed: u64, rules: Variant) -> Ended {
         looked_up: copied.map(|at| at.duration_since(order)),
         records: cluster.sim.trace(),
     }
+}
+
+/// Each of the three in turn comes back under another address, which its own file alone has. Then all power
+/// goes, and all are back with those files. So of the two others each file has the old addresses, and where
+/// they are now stands in `NODE` alone. Gives who heard whom at the new address within three seconds.
+#[must_use]
+pub fn moved(seed: u64, rules: Variant) -> BTreeSet<(u64, u64)> {
+    let mut sim = Sim::with_panic_decoder(SimConfig::new(seed), &ananke_shard::frame::studio);
+    let nodes = [1, 2, 3].map(|_| sim.add_node());
+    let machine = |id: u64| nodes[id as usize - 1];
+    let its_own = |own: u64| file(own, |id| if id == own { id + 10 } else { id });
+    for id in 1..=3 {
+        founds(&sim, machine(id), &file(id, |id| id), rules);
+    }
+    sim.run_for(FOUNDED);
+    for id in 1..=3 {
+        starts(&sim, machine(id), file(id, |id| id), rules);
+    }
+    sim.run_for(FOUNDED);
+    let back = Duration::from_secs(3);
+    for id in 1..=3 {
+        sim.crash(machine(id));
+        sim.restart(machine(id));
+        starts(&sim, machine(id), its_own(id), rules);
+        sim.run_for(back);
+    }
+    for at in nodes {
+        sim.crash(at);
+    }
+    let mark = sim.trace_len();
+    for id in 1..=3 {
+        sim.restart(machine(id));
+        starts(&sim, machine(id), its_own(id), rules);
+    }
+    sim.run_for(back);
+    let heard = |record: &TraceRecord| match record.event {
+        TraceEvent::NodeHears { node, from, at, .. } if at == server_addr(from + 10) => {
+            Some((node, from))
+        }
+        _ => None,
+    };
+    sim.trace_from(mark).iter().filter_map(heard).collect()
 }
 
 /// Runs until something is traced from here on that `is` it, [`WAITS`] at most, and says when.

@@ -171,3 +171,32 @@ fn a_collection_and_a_lookup_end_where_nodes_have_names() {
     println!("a sender by its address: on {caught} of {all} seeds {first}");
     assert_eq!(caught, all, "the broken node ends neither");
 }
+
+/// Each of the three gets another address, one after the other, and no file but its own has it. After a loss
+/// of all power they find each other by what `NODE` kept.
+// D-311
+#[test]
+fn three_nodes_that_moved_find_each_other_after_a_loss_of_all_power() {
+    let (failed, all, first) = failing(seeds(), |seed| {
+        let heard = names::moved(seed, Variant::Correct);
+        if heard.len() == 6 {
+            return Ok(());
+        }
+        Err(format!(
+            "seed {seed}: only these pairs were heard: {heard:?}"
+        ))
+    });
+    assert_eq!(
+        failed, 0,
+        "the right node, {failed} of {all} seeds: {first}"
+    );
+    let (caught, all, first) = failing(seeds().min(BROKEN), |seed| {
+        let heard = names::moved(seed, Variant::PlaceNotKept);
+        if heard.is_empty() {
+            return Err(format!("seed {seed}: nobody was heard"));
+        }
+        Ok(())
+    });
+    println!("the places are not kept: nobody heard on {caught} of {all} seeds: {first}");
+    assert_eq!(caught, all, "the broken node finds nobody");
+}
