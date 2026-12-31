@@ -499,12 +499,12 @@ fn an_error_of_the_disk_is_told_as_one() {
     assert!(said.contains("File too large"), "{said}");
 }
 
-/// The directory of an engine that may not be read is named in the words of the refusal.
+/// The directory of an engine that has no mark and may not be read is named in the words of the refusal.
 // D-314
 #[test]
 fn an_engine_directory_that_may_not_be_read_is_named() {
     let node = Node::member();
-    let line = "D=\"${1%/*}/data/engine\"; chmod 300 \"$D\"; \"$0\" node --config \"$1\"; code=$?; \
+    let line = "D=\"${1%/*}/data/engine\"; rm \"$D/RAFT-STORE\"; chmod 300 \"$D\"; \"$0\" node --config \"$1\"; code=$?; \
                 chmod 700 \"$D\"; exit $code";
     let (code, said) = node.runs(line);
     let last = said.lines().last().unwrap_or_default();

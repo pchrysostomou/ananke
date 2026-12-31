@@ -555,9 +555,8 @@ pub fn unmarked(seed: u64) -> Vec<String> {
         let dir = config.engine.dir.clone();
         let marked = mark_store_lost(&env, &dir, "the scenario lost this node's store").await;
         marked.expect("the store's directory is there");
-        let fresh = generation_dir(&dir, 1);
-        env.fs().refuse_next(Refused::Create, move |path| {
-            path.starts_with(&fresh) && path.ends_with("RAFT-STORE.tmp")
+        env.fs().refuse_next(Refused::Create, |path| {
+            path.to_string_lossy().ends_with("-g1/RAFT-STORE.tmp")
         });
         process(env, config, Variant::Correct).await;
     });
