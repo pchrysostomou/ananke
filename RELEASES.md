@@ -18,6 +18,13 @@ story of each phase in its [devlog](docs/devlog).
   has this only where it gives the node an identity. Still open: a node of `ananke-server` whose disk is lost cannot be
   filled again ([#459](https://github.com/pchrysostomou/ananke/issues/459)), and one that goes on from an older copy of its
   disk is not stopped ([#460](https://github.com/pchrysostomou/ananke/issues/460)).
+- **A node may get another address, and the nodes go by one list of their stores.** A node keeps where it heard the others
+  last, and asks for them at each start. [docs/RUNNING.md](docs/RUNNING.md) says how to give one another address.
+  `ananke-client --cluster NUMBER` names the cluster that you mean. Where a node runs on an older copy of its disk, the log
+  of the others can say so. A vote, its answer and the word that a loss is settled name the store that they are for. And two
+  nodes hear each other only where both have the same list of the three stores: the one with the older list gets the newer
+  one first. This is for a node with a new disk, and the command that gives it one is still open (#459, above). All this too
+  is there only for a node that has an identity.
 - **A leader copies a range only for a node that needs the copy, and a log has a bound on its bytes.** Up to 0.4.0 it copies at
   each `snapshot_threshold` entries, needed or not, and meanwhile no range of that node applies anything
   ([#461](https://github.com/pchrysostomou/ananke/issues/461)). With `ananke-server node` a log is due to be cut at 4,096

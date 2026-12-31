@@ -94,9 +94,11 @@ says what to look at before anybody types that. A wrong word there can cost the 
 
 **A directory that comes from a copy** is not empty, so the node runs with it. That is not safe. The copy does not know
 what the node has acknowledged since, and writes that were done can be lost
-([#460](https://github.com/pchrysostomou/ananke/issues/460)). Nothing stops such a node yet. If the node has started since
-the copy was made, the others find it out, and each says once, as a warning: "node 3 at ADDRESS runs on an older copy of its
-disk". Stop that node then. At a new address the others do not look for it.
+([#460](https://github.com/pchrysostomou/ananke/issues/460)). Nothing stops such a node yet. If the node has started
+since the copy was made, the others find it out, and each says once, as a warning: "node 3 at ADDRESS runs on an older
+copy of its disk". Stop that node then. At a new address the others do not look for it. And do not start it again and
+again: once the copy has had more starts than the others know of, they believe it. Put the right disk back then, and it
+is that one which they name as the older copy, at its next start.
 
 ## When a node gets another address
 
@@ -112,6 +114,21 @@ not pass addresses on. Set the addresses in their files right and start them aga
 A line "node 3 was thought to be at ADDRESS, and node 2 answers there" says that a file or a `NODE` has an old or a
 wrong address of node 3. It comes at each start until node 3 is heard. If node 3 runs and it comes again, set the file
 right.
+
+## When the lists of two nodes differ
+
+Each `NODE` lists the stores of the three nodes, and how many stores each of them has had. That is 1 for each from the
+founding on, and no command gives a node a second store yet
+([#459](https://github.com/pchrysostomou/ananke/issues/459)). Two nodes hear each other only with the same list. Where
+two lists differ, the log says so, most of it only with `log = "debug"`:
+
+- **A node waits for a list.** The others drop what it sends. Their log has `NodeDrops` with `another-list` for it, once
+  a minute. The node asks them for their list. All that it needs is that they reach each other.
+- **It takes a newer one.** Its log has `NodeWritten` with the new `counts`. From then on it goes by that list, and
+  those that have the same one hear it.
+- **An old store comes back,** after its node got a new one. Whoever has the newer list drops what it sends, as above.
+  It keeps its own list, and its log has a warning at the level `info` too: "node 3 has another store by what ADDRESS
+  says". It does not end by itself yet, so stop it.
 
 ## When a node does not start
 
