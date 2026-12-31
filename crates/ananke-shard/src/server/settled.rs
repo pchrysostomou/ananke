@@ -135,6 +135,11 @@ impl<E: Environment> ServerHost<E> {
 
     /// Counts in how many ranges the node is not settled, and says it from now on.
     pub(super) fn settles(&self, cores: &Cores, placed: &Placed) {
+        self.sock.unsettled(self.counts(cores, placed));
+    }
+
+    /// In how many ranges the node is not settled by what it has now.
+    fn counts(&self, cores: &Cores, placed: &Placed) -> Option<u32> {
         // By the store, which has a word once it is on the disk. The core has it before, and a crash can take it back.
         let told = lock(&self.stores);
         let told: BTreeMap<RangeId, Option<Index>> = told
@@ -154,8 +159,7 @@ impl<E: Environment> ServerHost<E> {
             core.is_none_or(|core| waits(core.quarantined(), **told_at, core.applied()))
         });
         let rules = self.sock.rules();
-        let number = count(rules, waiting.count(), &held, &spans, placed);
-        self.sock.unsettled(number);
+        count(rules, waiting.count(), &held, &spans, placed)
     }
 }
 
@@ -232,7 +236,15 @@ pub(super) async fn asks<E: Environment>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use ananke_env::sim::{Sim, SimConfig};
+    use ananke_raft::RaftConfig;
+    use ananke_raft::types::Configuration;
+
+    use super::super::tests::install_host;
     use super::*;
+    use crate::variant::NodeVariants;
 
     fn span(start: &str, end: &str) -> Span {
         Bytes::copy_from_slice(start.as_bytes())..Bytes::copy_from_slice(end.as_bytes())
@@ -319,6 +331,32 @@ mod tests {
             assert_eq!(number(gap, &[0, 1, 2]), Some(1), "{gap:?}");
             assert_eq!(number(gap, &[0, 1, 2, 3]), Some(1), "{gap:?}");
         }
+    }
+
+    /// An install and a split put a span into the table before the store is there. Such a span closes no gap.
+    #[test]
+    fn a_span_without_its_store_is_a_range_that_the_node_lacks() {
+        const R2: RangeId = RangeId(2);
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let counted = Arc::new(Mutex::new(Vec::new()));
+        env.clone().spawn("test", {
+            let (env, counted) = (env.clone(), counted.clone());
+            async move {
+                let host = install_host(&env, 0, NodeVariants::correct()).await;
+                let voters = Configuration::of(&[ServerId(1)]);
+                let mut cores = Cores::new(NodeVariants::correct());
+                cores.insert(R2, Raft::new(ServerId(1), voters, RaftConfig::default(), 7));
+                let mut placed = placed(Some(&[]));
+                placed.whole = Arc::from(vec![span("k0", "k9")]);
+                let with_its_store = host.counts(&cores, &placed);
+                lock(&host.stores).remove(&R2);
+                *lock(&counted) = vec![with_its_store, host.counts(&cores, &placed)];
+            }
+        });
+        sim.run_for(Duration::from_secs(1));
+        assert_eq!(*lock(&counted), [Some(0), Some(1)]);
     }
 
     /// While an install is being made the node does not know: what it leaves behind is counted after it.

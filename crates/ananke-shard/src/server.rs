@@ -8866,7 +8866,7 @@ mod tests {
     }
 
     /// A live replica with its task and store applied through `held`.
-    async fn install_host(
+    pub(super) async fn install_host(
         env: &ananke_env::sim::SimEnv,
         held: Index,
         variants: NodeVariants,
