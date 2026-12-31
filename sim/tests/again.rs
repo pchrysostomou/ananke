@@ -66,9 +66,9 @@ fn a_rebuilt_store_that_never_votes_leaves_the_user_range_without_a_leader_for_g
 /// A run of nodes whose ranges are split and merged, with what its check says.
 type Resized = (resized::Report, Result<(), String>);
 
-/// The runs of `course` on nodes with `bug`, each with what its check says.
-fn resized(name: &str, course: Course, bug: Option<NodeVariant>) -> Vec<Resized> {
-    let runs = sweep(seeds(), |seed| {
+/// The runs of `course` on the first `seeds` seeds, on nodes with `bug`, each with what its check says.
+fn resized(name: &str, seeds: u64, course: Course, bug: Option<NodeVariant>) -> Vec<Resized> {
+    let runs = sweep(seeds, |seed| {
         let mut report = resized::run(seed, course, bug);
         let checked = report.check();
         if checked.is_err() && bug.is_none() {
@@ -97,8 +97,46 @@ fn reached(runs: &[Resized]) -> BTreeMap<&'static str, (usize, usize)> {
     reached
 }
 
-/// No run of `runs` is wrong.
-fn right(runs: &[Resized]) {
+/// What the runs of a course have to come to: how often for a hundred seeds, and on how many of them.
+///
+/// The three beginnings go by the seed's number. Each other floor is at most half of what 1,000 seeds came to (run
+/// 53017549772), and so low that a hundred seeds that are drawn miss it in fewer than one of 10,000 cases.
+type Floors = [(&'static str, usize, usize)];
+
+/// The right halves are on the rebuilt nodes. Before the word means that the parent's store had none yet, and an older
+/// entry is one from before the word that applied after it. Both have a mark, and one behind the word has none.
+const SPLITS: [(&str, usize, usize); 7] = [
+    ("asked as the node went down", 25, 25),
+    ("asked as it had the range again", 25, 25),
+    ("asked once it voted", 25, 25),
+    ("right halves before the word", 16, 16),
+    ("right halves of an older entry", 3, 3),
+    ("right halves behind the word", 17, 17),
+    ("rebuilt stores led", 160, 50),
+];
+
+/// The merges are those that a rebuilt node applied. The first is asked while node 3 is rebuilt, and on some seeds it
+/// applies there before the stores of both ranges have their word. The second is asked once both nodes vote again.
+const MERGES: [(&str, usize, usize); 7] = [
+    ("asked as the node went down", 25, 25),
+    ("asked as it had the range again", 25, 25),
+    ("asked once it voted", 25, 25),
+    ("right halves behind the word", 50, 50),
+    ("merges before a word", 5, 5),
+    ("merges after both", 140, 50),
+    ("rebuilt stores led", 120, 50),
+];
+
+/// How many seeds each course runs at the least. Of twenty, some come to the rarest thing on none.
+const LEAST: u64 = 100;
+
+/// How many seeds the broken way runs, in every tier. It was caught on 80 of 1,000 where it was caught least (run
+/// 53013960341). By that share this many miss it in fewer than one of 100,000 cases.
+const BROKEN: u64 = 150;
+
+/// No run of `course` is wrong, and together they come to what `floors` says.
+fn right(name: &str, course: Course, floors: &Floors) {
+    let runs = resized(name, seeds().max(LEAST), course, None);
     let wrong: Vec<&String> = runs
         .iter()
         .filter_map(|(_, is)| is.as_ref().err())
@@ -109,13 +147,21 @@ fn right(runs: &[Resized]) {
         wrong.len(),
         wrong[0]
     );
+    let (reached, seeds) = (reached(&runs), runs.len());
+    for (what, times, on) in floors {
+        let (met, met_on) = reached[what];
+        assert!(
+            met * 100 >= times * seeds && met_on * 100 >= on * seeds,
+            "{what}: {met} times on {met_on} of {seeds} seeds, and the floor for a hundred is {times} on {on}"
+        );
+    }
 }
 
 /// Two nodes are rebuilt one after the other, and the user range is split while the first one is. Once the third node is
 /// gone for good, both halves go on by the votes of the two.
 #[test]
 fn both_halves_of_a_split_go_on_by_the_votes_of_two_rebuilt_stores() {
-    right(&resized("split", Course::Split, None));
+    right("split", Course::Split, &SPLITS);
 }
 
 /// Where a right half has no mark as soon as its parent was told, some split comes into the parent's log before the word
@@ -123,7 +169,7 @@ fn both_halves_of_a_split_go_on_by_the_votes_of_two_rebuilt_stores() {
 #[test]
 fn a_right_half_that_trusts_its_parents_word_votes_too_early() {
     let trusts = Some(NodeVariant::SplitTrustsTheParentsWord);
-    let runs = resized("trusts", Course::Split, trusts);
+    let runs = resized("trusts", BROKEN, Course::Split, trusts);
     let caught = |is: &Result<(), String>| {
         is.as_ref()
             .is_err_and(|why| why.starts_with("a lost store: "))
@@ -136,5 +182,5 @@ fn a_right_half_that_trusts_its_parents_word_votes_too_early() {
 /// The same with a merge while the first node is rebuilt, and one once the stores of both were told that they vote.
 #[test]
 fn a_merged_range_goes_on_by_the_votes_of_two_rebuilt_stores() {
-    right(&resized("merge", Course::Merge, None));
+    right("merge", Course::Merge, &MERGES);
 }
