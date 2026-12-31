@@ -2920,15 +2920,15 @@ fn what_a_leader_gave_up_in_an_older_term_is_forgotten_in_a_later_one() {
 }
 
 /// A change can be given up for the silence of a voter that it keeps (D-317). That one stays a follower, so the leader takes
-/// its answers. Of a server that the change was to add it takes none, and one that the change did not ask for is none of
-/// both.
-// D-317: a wait for a silent voter has an end.
+/// its answers. Of a server that the change was to add it takes none, whoever was silent. A server that the change did not
+/// ask for is none of both.
+// D-317: each wait for a voter has an end.
 #[test]
 fn a_leader_takes_the_answers_of_a_voter_whose_silence_ended_a_change() {
-    let run = |silent: u64, configured: &[u64]| {
+    let run = |silent: u64, configured: &[u64], answers: u64| {
         let matched = TraceEvent::RaftMatchStarted {
             range: 9,
-            follower: silent,
+            follower: answers,
             incarnation: 1,
             matched: 7,
         };
@@ -2955,14 +2955,23 @@ fn a_leader_takes_the_answers_of_a_voter_whose_silence_ended_a_change() {
             (1, matched),
         ])
     };
-    assert_eq!(run(2, &[1, 2, 3]), Ok(()));
-    assert_eq!(run(5, &[1, 5, 3]), Ok(()));
-    for (silent, configured, words) in [
-        (5, [1, 2, 3], "took an answer of 5"),
-        (2, [1, 3, 5], "took an answer of 2"),
-        (3, [1, 2, 3], "for the silence of 3, which is none of them"),
+    assert_eq!(run(2, &[1, 2, 3], 2), Ok(()));
+    assert_eq!(run(5, &[1, 5, 3], 5), Ok(()));
+    assert_eq!(run(5, &[1, 2, 3], 2), Ok(()));
+    for (silent, configured, answers, words) in [
+        (5, [1, 2, 3], 5, "took an answer of 5"),
+        (2, [1, 3, 5], 2, "took an answer of 2"),
+        // The change had server 5 to add too, and the leader forgets both.
+        (2, [1, 2, 3], 5, "took an answer of 5"),
+        (2, [1, 3, 4], 5, "took an answer of 5"),
+        (
+            3,
+            [1, 2, 3],
+            3,
+            "for the silence of 3, which is none of them",
+        ),
     ] {
-        let said = run(silent, &configured).expect_err(words);
+        let said = run(silent, &configured, answers).expect_err(words);
         assert!(said.contains(words), "{said}");
     }
 }
