@@ -7,9 +7,14 @@
 //! What is an input: that a store is settled once both others are, by one list. What an old store does once
 //! it is told: it ends (D-318). What is left out: *time*, so the ten seconds have always gone by and nobody ever
 //! says that it has heard the old store. That is the worst case for what must not happen, and the tests of the
-//! steps have the rest. A list goes from one member to another as it stands, and not as it stood. A member
-//! that loses its replicas' state and keeps its disk is not here: the design counts it as a lost disk.
-//! And no disk comes back in an older state (#460).
+//! steps have the rest. A list goes from one member to another as it stands, and not as it stood. And no disk
+//! comes back in an older state (#460).
+//!
+//! *A member whose replicas are filled again* keeps its disk and its list, and is not settled any more. That
+//! can leave two stores of one list that are not settled, and no step of an order may. The model tells the two
+//! apart by what was decided first: a `Take` that was said before that mishap is marked with it, and whatever
+//! lands by one is the mishap's doing, as is a list that had a new store already. Answers from before it are
+//! dropped with it. Whoever goes by one could have done so just before.
 // D-319
 
 use std::collections::BTreeSet;
@@ -80,6 +85,8 @@ struct Taking {
     list: List,
     gone: bool,
     to: u8,
+    /// It was said before a member was filled again.
+    before: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -91,6 +98,9 @@ struct World {
     /// Which store has ever written which new one on its list: its own, then as above.
     wrote: BTreeSet<(u8, u8, u8, u8)>,
     wipes: u8,
+    refills: u8,
+    /// Two stores of one list are not settled since a member was filled again.
+    by_mishap: bool,
     fault: Option<&'static str>,
 }
 
@@ -101,6 +111,8 @@ enum Happens {
     /// An order, with the person's word or without it.
     Order(usize, bool),
     Loses(usize),
+    IsFilledAgain(usize),
+    AsksAgain(usize),
     Hears(usize),
     EndsBehindAWrite(usize),
     IsRefused(usize, usize),
@@ -119,6 +131,8 @@ struct Scene {
     orders: u8,
     /// How many disks are lost. The old one of node 3 is there all the time.
     wipes: u8,
+    /// How often node 1 or 2 loses what its replicas have and keeps its disk.
+    refills: u8,
     /// The highest count. Two machines that go on for ever would raise it for ever.
     counts: u8,
     /// Whether an order can have the word that the lost disk is gone. In this model it never is.
@@ -132,6 +146,8 @@ struct Seen {
     /// Whether no world is left that was not tried.
     whole: bool,
     fault: Option<&'static str>,
+    /// How the orders go on for ever by themselves.
+    round: Option<&'static str>,
     /// How it came to that.
     trail: Vec<Happens>,
     /// In how many worlds nothing more happens and an order waits.
@@ -256,6 +272,7 @@ impl Machine {
             list: self.disk.list,
             gone: self.gone,
             to: self.disk.list[at(node)].1,
+            before: false,
         }
     }
 
@@ -293,6 +310,8 @@ impl World {
             members: BTreeSet::from([(1, 1, 1), (2, 1, 2), (3, 1, 3)]),
             wrote: BTreeSet::new(),
             wipes: scene.wipes,
+            refills: scene.refills,
+            by_mishap: false,
             fault: None,
         }
     }
@@ -304,34 +323,41 @@ impl World {
     }
 
     /// What the member at `from` answers now to the open question of the machine `to`.
-    fn answer(&self, scene: &Scene, from: usize, to: usize) -> Option<(u8, Disk)> {
+    fn answer(&self, from: usize, to: usize) -> Option<(u8, Disk)> {
         let (from, to) = (&self.machines[from], &self.machines[to]);
-        let has = |take: Taking| {
-            take.to == from.disk.store
-                && take.asks(from.node, &from.disk, scene.rules) == Answer::Has
-        };
-        let says = match to.does {
-            Does::Nothing => false,
-            Does::Asks => true,
-            Does::Takes => from.node != to.node && has(to.take(from.node)),
-        };
-        (says && from.serves() && from.node != to.node).then_some((from.node, from.disk))
+        let says = to.does != Does::Nothing && from.serves() && from.node != to.node;
+        says.then_some((from.node, from.disk))
     }
 
-    /// The machine `at` opens a question, and says its `Take`s if it is in S3.
-    fn opens(&mut self, scene: &Scene, at: usize) {
-        let answers = (0..self.machines.len()).filter_map(|from| self.answer(scene, from, at));
-        let open = answers.collect();
-        let machine = &mut self.machines[at];
-        machine.open = open;
-        if machine.does == Does::Takes {
-            let others = (1..=3).filter(|node| *node != machine.node);
-            self.takes.extend(others.map(|node| machine.take(node)));
-        }
+    /// The machine `at` opens a question.
+    fn opens(&mut self, at: usize) {
+        let answers = (0..self.machines.len()).filter_map(|from| self.answer(from, at));
+        self.machines[at].open = answers.collect();
+    }
+
+    /// The machine `at` says a `Take` to each of `nodes`.
+    fn says(&mut self, at: usize, actions: &[Action]) -> bool {
+        let to = actions.iter().filter_map(|action| match action {
+            Action::Send(To::Node(node), Packet::Take(_)) => Some(small(*node)),
+            _ => None,
+        });
+        let takes: Vec<Taking> = to.map(|node| self.machines[at].take(node)).collect();
+        self.takes.extend(&takes);
+        !takes.is_empty()
+    }
+
+    /// Two stores of one list have nothing, so a range whose fence needs two settled ones stands still.
+    fn stands_still(&self) -> bool {
+        let unsettled = |(_, store): &&(u8, u8)| {
+            let mut all = self.machines.iter();
+            all.any(|it| it.disk.store == *store && !it.disk.settled)
+        };
+        let two = |it: &Machine| it.disk.list.iter().filter(unsettled).count() > 1;
+        self.machines.iter().filter(|it| it.serves()).any(two)
     }
 
     /// The machine `at` has written `disk`, so it answers otherwise from now on.
-    fn writes(&mut self, scene: &Scene, at: usize, disk: Disk) {
+    fn writes(&mut self, at: usize, disk: Disk) {
         self.machines[at].disk = disk;
         let node = self.machines[at].node;
         for (other, (count, store)) in (1..=3).zip(disk.list) {
@@ -340,7 +366,7 @@ impl World {
             }
         }
         for to in 0..self.machines.len() {
-            let answer = self.answer(scene, at, to);
+            let answer = self.answer(at, to);
             self.machines[to].open.extend(answer);
         }
     }
@@ -369,8 +395,8 @@ impl World {
                         settled: false,
                         list,
                     };
-                    next.writes(scene, at, disk);
-                    next.opens(scene, at);
+                    next.writes(at, disk);
+                    next.opens(at);
                 }
                 // What `Disk::mark_lost` makes by these rules.
                 Action::MarkLost(_) if scene.rules == Variant::ReplacedOpensFresh => {
@@ -378,10 +404,13 @@ impl World {
                 }
                 Action::MarkLost(_) => next.machines[at].engine = Engine::Lost,
                 Action::MakeEngine(_) => next.machines[at].engine = Engine::Whole,
-                Action::Run(_) => continue,
+                Action::Run(_) | Action::Send(..) => continue,
                 _ => panic!("{action:?}"),
             }
             worlds.push((Happens::EndsBehindAWrite(at), next.clone()));
+        }
+        if next.says(at, actions) {
+            next.opens(at);
         }
         worlds.push((Happens::Hears(at), next));
         worlds
@@ -436,6 +465,9 @@ impl World {
                 };
                 worlds.push((Happens::Loses(at), lost));
             }
+            if self.refills > 0 && machine.serves() && machine.disk.settled && machine.node < 3 {
+                worlds.push((Happens::IsFilledAgain(at), self.filled_again(at)));
+            }
             let new = machine.does == Does::Nothing && machine.disk.store == 0;
             let again = machine.does != Does::Nothing && scene.word && !machine.gone;
             for gone in [false, true] {
@@ -451,11 +483,29 @@ impl World {
                     if new {
                         machine.does = Does::Asks;
                     }
-                    world.opens(scene, at);
+                    world.opens(at);
                     worlds.push((Happens::Order(at, gone), world));
                 }
             }
         }
+    }
+
+    /// The replicas of the member `at` begin with nothing, and its disk has its list as before.
+    fn filled_again(&self, at: usize) -> World {
+        let (mut world, disk) = (self.clone(), self.machines[at].disk);
+        world.refills -= 1;
+        let before = |take: &Taking| Taking {
+            before: true,
+            ..*take
+        };
+        world.takes = self.takes.iter().map(before).collect();
+        for machine in &mut world.machines {
+            machine.open.retain(|(_, by)| by.store != disk.store);
+        }
+        let settled = false;
+        world.writes(at, Disk { settled, ..disk });
+        world.by_mishap |= world.stands_still();
+        world
     }
 
     /// A machine with an order hears answers. It does something only behind the last one that it needs, so
@@ -464,8 +514,12 @@ impl World {
         let machine = &self.machines[at];
         let mut asks = self.clone();
         asks.machines[at].does = Does::Asks;
-        asks.opens(scene, at);
-        let one = matches!(scene.rules, Variant::RunsAfterOneAnswer | Variant::AsksOne);
+        asks.opens(at);
+        let mut again = self.clone();
+        if again.says(at, &machine.steps(scene.rules).second(1)) {
+            worlds.push((Happens::AsksAgain(at), again));
+        }
+        let one = scene.rules == Variant::AsksOne;
         let alone = machine.open.iter().filter(|_| one).map(|it| vec![*it]);
         let pairs = machine.open.iter().flat_map(|it| {
             let others = machine.open.iter().filter(|other| other.0 > it.0);
@@ -531,7 +585,8 @@ impl World {
                 if (0..3).any(|other| other != place && disk.list[other] != take.list[other]) {
                     world.fault = Some("a Take lands that was decided on an older list");
                 }
-                world.writes(scene, at, Disk { list, ..disk });
+                world.writes(at, Disk { list, ..disk });
+                world.by_mishap |= take.before && world.stands_still();
                 worlds.push((Happens::Lands(*take, at), world));
             }
         }
@@ -559,7 +614,7 @@ impl World {
                         (small(*count), small(*store));
                 }
                 let mut world = self.clone();
-                world.writes(scene, at, Disk { list, ..disk });
+                world.writes(at, Disk { list, ..disk });
                 worlds.push((Happens::JoinsTheListOf(at, by), world));
             }
         }
@@ -572,14 +627,8 @@ impl World {
         };
         if !disk.settled && disk.list.iter().enumerate().all(beside) {
             let mut world = self.clone();
-            world.writes(
-                scene,
-                at,
-                Disk {
-                    settled: true,
-                    ..disk
-                },
-            );
+            let settled = true;
+            world.writes(at, Disk { settled, ..disk });
             worlds.push((Happens::Settles(at), world));
         }
     }
@@ -611,16 +660,20 @@ impl World {
                 }
             }
         }
-        // A range whose fence needs two settled stores has only one then. With the person's word that is what
-        // the command says before.
-        let unsettled = |(_, store): &&(u8, u8)| {
-            let mut all = self.machines.iter();
-            all.any(|it| it.disk.store == *store && !it.disk.settled)
+        // With the person's word that is what the command says before.
+        let ours = !scene.word && !self.by_mishap;
+        (ours && self.stands_still()).then_some("two stores of one list are not settled")
+    }
+
+    /// Whether both others have the store of `machine` by its own list.
+    fn landed(&self, machine: &Machine) -> bool {
+        let place = machine.disk.list[at(machine.node)];
+        let has = |node: u8| {
+            let to = machine.take(node).to;
+            let mut all = self.machines.iter().filter(|it| it.serves());
+            all.any(|it| it.disk.store == to && it.disk.list[at(machine.node)] == place)
         };
-        let two = |it: &Machine| it.disk.list.iter().filter(unsettled).count() > 1;
-        let mut members = self.machines.iter().filter(|it| it.serves());
-        let stands_still = !scene.word && members.any(two);
-        stands_still.then_some("two stores of one list are not settled")
+        machine.disk.store != 0 && (1..=3).filter(|it| *it != machine.node).all(has)
     }
 
     /// Where nothing more happens, each order that waits says for what, and it is so.
@@ -632,16 +685,22 @@ impl World {
             }
             waiting += 1;
             let mut steps = machine.steps(scene.rules);
-            for (from, other) in self.machines.iter().enumerate() {
-                let answers = match machine.does {
-                    Does::Takes => self.answer(scene, from, at).is_some(),
-                    _ => !other.ended && other.node != machine.node,
-                };
+            for other in &self.machines {
+                if other.ended || other.node == machine.node {
+                    continue;
+                }
                 let (head, here) = (head(other.node, &other.disk), here(&other.disk));
+                let actions = steps.hears(&head, &here, 1);
                 // A step beyond the highest count of the scene is one all the same.
-                if answers && !steps.hears(&head, &here, 9).is_empty() {
+                if actions.iter().any(|it| matches!(it, Action::Write(_))) {
                     return Ok(0);
                 }
+                if !actions.is_empty() {
+                    return Err("an order says `Take` for ever, and nobody takes it");
+                }
+            }
+            if self.landed(machine) {
+                return Err("both others have the new store, and it does not get its place");
             }
             for (by, no) in self.refusals(scene, at) {
                 let from = &self.machines[by];
@@ -654,6 +713,15 @@ impl World {
         Ok(waiting)
     }
 
+    /// Whether an order that has a count takes a higher one from here to `next`.
+    fn rises(&self, next: &World) -> bool {
+        let mut both = self.machines.iter().zip(&next.machines);
+        both.any(|(now, next)| {
+            let count = |it: &Machine| it.disk.list[at(it.node)].0;
+            now.does != Does::Nothing && now.disk.store != 0 && count(next) > count(now)
+        })
+    }
+
     fn is_so(&self, machine: &Machine, why: Waits) -> bool {
         let of = |node: u64| {
             let all = self.machines.iter().filter(|it| !it.ended);
@@ -664,10 +732,6 @@ impl World {
             lists.map(move |it| it.disk.list[at(small(node))]).max()
         };
         match why {
-            Waits::Answer(node) if machine.does == Does::Takes => {
-                let to = machine.take(small(node)).to;
-                !of(node).any(|it| it.disk.store == to)
-            }
             Waits::Answer(node) => of(node).next().is_none(),
             // The order ends: both others have blank disks.
             Waits::NoCluster => {
@@ -688,11 +752,50 @@ impl World {
 /// The most worlds that a scene may have. One that has more is not tried whole, and its test says so.
 const MOST: usize = 400_000;
 
+/// Whether orders go round for ever by their own steps, `steps` being all of them from each world, each with
+/// whether the count of an order that has one rises there. No world comes back, and on no way does a count rise
+/// twice: something else has to happen before that.
+fn goes_round(steps: &BTreeMap<u64, Vec<(u64, bool)>>) -> Option<&'static str> {
+    let mut left: BTreeMap<u64, usize> = steps.iter().map(|(at, to)| (*at, to.len())).collect();
+    let mut before: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for (at, to) in steps
+        .iter()
+        .flat_map(|(at, all)| all.iter().map(move |to| (at, to)))
+    {
+        before.entry(to.0).or_default().push(*at);
+    }
+    let mut ends: Vec<u64> = left
+        .iter()
+        .filter(|it| *it.1 == 0)
+        .map(|it| *it.0)
+        .collect();
+    let mut rises: BTreeMap<u64, u8> = BTreeMap::new();
+    while let Some(at) = ends.pop() {
+        let most = steps[&at]
+            .iter()
+            .map(|(to, rise)| rises[to] + u8::from(*rise));
+        let most = most.max().unwrap_or(0);
+        if most > 1 {
+            return Some("a count rises again and again");
+        }
+        rises.insert(at, most);
+        for at in before.remove(&at).unwrap_or_default() {
+            let left = left.get_mut(&at).expect("a world");
+            *left -= 1;
+            if *left == 0 {
+                ends.push(at);
+            }
+        }
+    }
+    (rises.len() < steps.len()).then_some("an order goes round for ever")
+}
+
 /// Every world of `scene`, up to the first fault.
 fn explore(scene: &Scene) -> Seen {
     let start = World::new(scene);
     let mut from: BTreeMap<u64, Option<(u64, Happens)>> = BTreeMap::from([(start.key(), None)]);
     let (mut seen, mut layer) = (Seen::default(), vec![start]);
+    let mut steps: BTreeMap<u64, Vec<(u64, bool)>> = BTreeMap::new();
     while !layer.is_empty() && from.len() < MOST {
         let mut behind = Vec::new();
         for world in &layer {
@@ -705,6 +808,14 @@ fn explore(scene: &Scene) -> Seen {
                     Err(why) => fault = Some((key, why)),
                 }
             }
+            let own =
+                |(happens, _): &&(Happens, World)| !matches!(happens, Happens::EndsBehindAWrite(_));
+            let own = more.iter().filter(own).filter(|(_, next)| next != world);
+            steps.insert(
+                key,
+                own.map(|(_, next)| (next.key(), world.rises(next)))
+                    .collect(),
+            );
             world.mishaps(scene, &mut more);
             for (happens, next) in more {
                 let to = next.key();
@@ -728,6 +839,9 @@ fn explore(scene: &Scene) -> Seen {
         layer = behind;
     }
     seen.whole = layer.is_empty();
+    if seen.whole {
+        seen.round = goes_round(&steps);
+    }
     seen
 }
 
@@ -741,6 +855,7 @@ fn scene(nodes: &'static [u8], orders: u8, wipes: u8, counts: u8) -> Scene {
         nodes,
         orders,
         wipes,
+        refills: 0,
         counts,
         word: false,
         rules: Variant::Correct,
@@ -754,6 +869,10 @@ fn scene(nodes: &'static [u8], orders: u8, wipes: u8, counts: u8) -> Scene {
 fn no_order_of_events_gives_one_place_to_two_stores() {
     let word = |scene| Scene {
         word: true,
+        ..scene
+    };
+    let filled = |scene| Scene {
+        refills: 1,
         ..scene
     };
     let mut wrong = Vec::new();
@@ -785,14 +904,39 @@ fn no_order_of_events_gives_one_place_to_two_stores() {
             scene(BOTH, 1, 0, 3),
             112_000,
         ),
+        ("one order, filled again", filled(scene(ONE, 1, 0, 2)), 30),
+        (
+            "a lost disk, filled again",
+            filled(scene(ONE, 1, 1, 3)),
+            1_000,
+        ),
+        (
+            "two orders, filled again",
+            filled(scene(TWO_ORDERS, 1, 0, 3)),
+            1_000,
+        ),
     ] {
         let seen = explore(&scene);
         println!("{name}: {seen:?}");
-        if seen.fault.is_some() || !seen.whole || seen.worlds < least {
+        // Two machines that run as one node do go on for ever, as the next test shows.
+        let alone =
+            scene.nodes.iter().skip(3).collect::<BTreeSet<_>>().len() == scene.nodes.len() - 3;
+        let round = alone && seen.round.is_some();
+        if seen.fault.is_some() || round || !seen.whole || seen.worlds < least {
             wrong.push(format!("{name}, {least} worlds at least: {seen:?}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Two machines that both run as node 3 each take a higher count than the other has given, for ever. That is by
+/// the design, where a person stops one of them, and it shows what the check for rounds sees.
+#[test]
+fn two_machines_with_one_order_raise_the_count_for_ever() {
+    let seen = explore(&scene(TWO_MACHINES, 1, 0, 4));
+    println!("two machines, up to count 4: {seen:?}");
+    let round = Some("a count rises again and again");
+    assert_eq!((seen.fault, seen.whole, seen.round), (None, true, round));
 }
 
 /// Each rule left out makes a fault of its own.
@@ -804,6 +948,11 @@ fn each_rule_of_a_replace_is_needed() {
     let older = "a Take lands that was decided on an older list";
     let written = "a store has its place, and one of the others has not written it";
     let gone = "a member has no engine";
+    let waits = "both others have the new store, and it does not get its place";
+    let filled = |scene| Scene {
+        refills: 1,
+        ..scene
+    };
     let mut wrong = Vec::new();
     for (rules, scene, why) in [
         (
@@ -823,6 +972,8 @@ fn each_rule_of_a_replace_is_needed() {
         (Variant::AsksOne, scene(ONE, 1, 1, 2), two),
         (Variant::OldStoreAnswers, scene(TWO_ORDERS, 1, 0, 3), two),
         (Variant::ListFromAnyStore, scene(TWO_ORDERS, 1, 0, 3), two),
+        (Variant::TakesUnasked, filled(scene(ONE, 1, 0, 2)), two),
+        (Variant::UnsettledSaysNo, filled(scene(ONE, 1, 0, 2)), waits),
     ] {
         let seen = explore(&Scene { rules, ..scene });
         println!("{rules:?}: {seen:?}");

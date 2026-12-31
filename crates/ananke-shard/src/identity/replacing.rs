@@ -9,7 +9,7 @@
 //! |---|---|---|---|
 //! | S1 | 3 | asks 1 and 2. Both have to be members of one cluster with its `[cluster]`, each has to speak for the store that stands on their joined list, both have to be settled, and for ten seconds neither may have heard Y | |
 //! | S2 | 3 | draws Z, takes a count that no other store has had, and writes the joined list with it | 3: `joining replace` |
-//! | S3 | 3 | says `Take` to both, each second. The counts in the head are those of S2 | |
+//! | S3 | 3 | asks both on. As long as both answers say that they are settled, it says `Take` to whoever does not have Z yet. The counts in the head are those of S2 | |
 //! | S4 | 1, 2 | compare the counts, write Z into their lists, and only then say `Here` | 1 and 2: Z |
 //! | S5 | 3 | has heard from both, by this very list, that they have Z: its engine gets the mark of a loss | 3: an empty engine, lost |
 //! | S6 | 3 | has its place, and its server fills it as after any loss | 3: `member` |
@@ -19,6 +19,11 @@
 //!
 //! *Both are asked before the first write.* Once 1 has Z on its list, 2 takes that list from it, whatever 2
 //! would have said to Z itself.
+//!
+//! *A node that is not settled takes no new store, and one that has it already says so all the same.* Once both
+//! have Z the old store is out, and a no would bring nothing back. It would only keep Z from being filled at all.
+//! But a node can lose what it has between S2 and S4 and keep its list. So no `Take` goes out by what a node has
+//! said before the last one.
 //!
 //! *Why the counts of the two others are compared* (S4). Node 1 is away. Node 2 takes Z, and then its disk
 //! is lost. Y was not lost, and comes back. Node 2 gets a new store, by 1 and Y, and is not settled yet. Now a
@@ -87,8 +92,10 @@ pub fn asked(
     if !has && !mine.iter().all(same) {
         return Answer::Refuses(No::AnotherList);
     }
-    // Also where it has this store already, by another one's list: beside a second store that is not settled
-    // the new one could not be filled.
+    if has && rules != Variant::UnsettledSaysNo {
+        return Answer::Has;
+    }
+    // Beside a second store that is not settled the new one could not be filled.
     if unsettled != Some(0) && !take.gone && rules != Variant::UnsettledTakes {
         return Answer::Refuses(No::Unsettled(unsettled));
     }
@@ -155,6 +162,15 @@ fn is_member(heard: &&Heard) -> bool {
     heard.1.is == Is::Stands(Standing::Member)
 }
 
+/// What the answers of both others come to.
+struct Both {
+    /// Their lists, joined.
+    list: Places,
+    cluster: u64,
+    /// Who of them does not have the store of this node under its count.
+    lack: Vec<u64>,
+}
+
 /// The node that gets the place, from the order to where its server runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Replacing {
@@ -167,9 +183,10 @@ pub struct Replacing {
     next: Option<NodeFile>,
     /// A person's word that the lost disk cannot be read any more.
     gone: bool,
-    /// Whether it says `Take` (S3). Else it asks (S1).
+    /// Whether `NODE` has the newest list that it knows of, so that it may say `Take` (S3). Else this is S1.
     takes: bool,
-    /// The question that is open. It ends with the next write, with a newer list, and with the ten seconds.
+    /// The question that is open. It ends with the next write, with a newer list, with the ten seconds, and with
+    /// each `Take`.
     question: Option<u64>,
     /// The answers to it that count for something, by the nodes and the stores that gave them. All blank disks
     /// have the store 0.
@@ -274,7 +291,7 @@ impl Replacing {
         }
         let question = *self.question.get_or_insert(fresh);
         let cluster = self.node.as_ref().map_or(0, |node| node.cluster);
-        let says = if self.takes {
+        let says = if self.takes && self.rules == Variant::TakesUnasked {
             let gone = self.gone;
             Packet::Take(Take { question, gone })
         } else {
@@ -284,14 +301,16 @@ impl Replacing {
         self.others().into_iter().map(to).collect()
     }
 
-    /// An answer to a question. `fresh` is a new random number, never 0: Z gets it, if this is S2.
+    /// An answer to a question. `fresh` is a new random number, never 0: Z gets it if this is S2, and the next
+    /// question if this is S3.
     pub fn hears(&mut self, head: &Head, here: &Here, fresh: u64) -> Vec<Action> {
         let open = !self.rests() && self.question == Some(here.question);
         if !open || !self.others().contains(&head.node) {
             return Vec::new();
         }
-        if self.takes {
-            return self.taken(head, here);
+        if self.takes && self.is_behind(here) {
+            self.back(None);
+            return Vec::new();
         }
         let mine = self.node.as_ref().map_or(0, |node| node.store);
         let old = here.list.iter().find(|one| one.node == self.is.node);
@@ -302,15 +321,26 @@ impl Replacing {
             (self.quiet, self.last) = (Some(ago / 1000), false);
             self.old_runs = Some(head.node);
         }
+        self.refused.remove(&head.node);
         self.heard.insert((head.node, head.store), (*head, *here));
         match self.fits() {
-            Ok((list, cluster)) => self.draws(list, cluster, fresh),
+            Ok(both) if self.takes => self.takes_on(&both, fresh),
+            Ok(both) => self.draws(both.list, both.cluster, fresh),
             Err(_) => Vec::new(),
         }
     }
 
-    /// S1: the joined list and the cluster that the order goes on with, or what stands against it.
-    fn fits(&self) -> Result<(Places, u64), Waits> {
+    /// Whether `here` has a store that `NODE` does not have, under a higher count or under the same one.
+    fn is_behind(&self, here: &Here) -> bool {
+        let mine = self.node.as_ref().map(places).unwrap_or_default();
+        told(here).iter().any(|(id, (count, store))| {
+            let known = mine.get(id);
+            known.is_none_or(|(have, of)| count > have || (count == have && store != of))
+        })
+    }
+
+    /// S1 and S3: what the order goes on with, or what stands against it.
+    fn fits(&self) -> Result<Both, Waits> {
         let others = self.others();
         let &[one, other] = others.as_slice() else {
             return Err(Waits::Beyond);
@@ -347,33 +377,48 @@ impl Replacing {
         }
         // More than one store can answer as one node, so any two that fit are enough.
         let mut why = Waits::Answer(one);
+        let mine = self.node.as_ref().map(places).unwrap_or_default();
+        let place = mine.get(&self.is.node).copied();
         for (one, other) in both {
-            if one.0.cluster != other.0.cluster {
+            let ours = self.node.as_ref().map_or(one.0.cluster, |it| it.cluster);
+            if one.0.cluster != other.0.cluster || one.0.cluster != ours {
                 why = Waits::TwoClusters;
                 continue;
             }
-            let list = joined(&told(&one.1), &told(&other.1));
-            let stands = |(head, _): &&Heard| {
-                list.get(&head.node).map(|(_, store)| *store) == Some(head.store)
-            };
+            let list = joined(&joined(&told(&one.1), &told(&other.1)), &mine);
             // Who is not on the joined list has lost its place, and neither its list nor its word counts.
-            let out = [one, other].into_iter().find(|it| !stands(it));
+            let out = [one, other].into_iter().find(|it| !stands(&list, &it.0));
             if let Some((head, _)) = out.filter(|_| self.rules != Variant::OldStoreAnswers) {
                 why = Waits::OldStore(head.node);
                 continue;
             }
+            let has = |(head, here): &&Heard, node| {
+                head.node == node
+                    && place.is_some()
+                    && told(here).get(&self.is.node) == place.as_ref()
+            };
+            let lacks = |node: &u64| ![one, other].iter().any(|it| has(it, *node));
+            let lack: Vec<u64> = others.iter().copied().filter(lacks).collect();
+            // Once both have the store, the old one is out, and waiting brings nothing back.
+            let landed = lack.is_empty() && self.rules != Variant::UnsettledSaysNo;
             let settled = |here: &Here| {
                 here.unsettled == Some(0) || self.gone || self.rules == Variant::UnsettledTakes
             };
-            if let Some((head, here)) = [one, other].into_iter().find(|it| !settled(&it.1)) {
+            let not = [one, other].into_iter().find(|it| !settled(&it.1));
+            if let Some((head, here)) = not.filter(|_| !landed) {
                 return Err(Waits::Unsettled(head.node, here.unsettled));
             }
-            if !self.last {
+            if !self.last && !self.takes {
                 let another = self.another.map(Waits::AnotherStore);
                 let waits = another.or(self.old_runs.map(Waits::OldRuns));
                 return Err(waits.unwrap_or(Waits::Quiet));
             }
-            return Ok((list, one.0.cluster));
+            let cluster = one.0.cluster;
+            return Ok(Both {
+                list,
+                cluster,
+                lack,
+            });
         }
         Err(why)
     }
@@ -422,28 +467,19 @@ impl Replacing {
         vec![Action::Write(next)]
     }
 
-    /// One of the two others says in S3 which list it has. Behind the second of them come S5 and S6.
-    fn taken(&mut self, head: &Head, here: &Here) -> Vec<Action> {
+    /// S3, and behind it S5 and S6. Both have just said which list they have, by the one in `NODE`.
+    fn takes_on(&mut self, both: &Both, fresh: u64) -> Vec<Action> {
         let Some(mut node) = self.node.clone() else {
             return Vec::new();
         };
-        let (mine, theirs) = (places(&node), told(here));
-        let newer = |(id, (count, store)): (&u64, &(u64, u64))| {
-            let known = mine.get(id);
-            known.is_none_or(|(have, of)| count > have || (count == have && store != of))
-        };
-        if theirs.iter().any(newer) {
-            self.back(None);
-            return Vec::new();
-        }
-        let on_file = mine.get(&head.node).map(|(_, store)| *store) == Some(head.store);
-        if theirs != mine || !on_file || here.is != Is::Stands(Standing::Member) {
-            return Vec::new();
-        }
-        self.refused.remove(&head.node);
-        self.heard.insert((head.node, head.store), (*head, *here));
-        if self.heard.len() < 2 && self.rules != Variant::RunsAfterOneAnswer {
-            return Vec::new();
+        let one = self.rules == Variant::RunsAfterOneAnswer && both.lack.len() < 2;
+        if !both.lack.is_empty() && !one {
+            // The next one goes out by what both say after this one.
+            self.question = Some(fresh);
+            self.heard.clear();
+            let (question, gone) = (fresh, self.gone);
+            let to = |node| Action::Send(To::Node(node), Packet::Take(Take { question, gone }));
+            return both.lack.iter().copied().map(to).collect();
         }
         let store = node.store;
         (node.standing, node.rebuilt) = (Standing::Member, true);
@@ -504,13 +540,13 @@ impl Replacing {
         if self.rests() {
             return None;
         }
-        if !self.takes {
-            return self.fits().err();
-        }
-        let heard = |node: &u64| self.heard.values().any(|(head, _)| head.node == *node);
-        let node = self.others().into_iter().find(|node| !heard(node))?;
+        let why = self.fits().err()?;
+        // Whoever has said no to a `Take` has not answered the next question yet.
+        let Waits::Answer(node) = why else {
+            return Some(why);
+        };
         Some(match self.refused.get(&node) {
-            None => Waits::Answer(node),
+            None => why,
             Some(No::NoMember) => Waits::NoMember(node),
             Some(No::AnotherStore) => Waits::AnotherStore(node),
             Some(No::AnotherList) => Waits::Behind(node),

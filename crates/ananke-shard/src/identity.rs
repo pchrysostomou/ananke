@@ -312,6 +312,12 @@ pub enum Variant {
     /// Known-buggy: a new store is asked for and taken also where a node is not settled.
     // D-319
     UnsettledTakes,
+    /// Known-buggy: a node that has the new store already counts for a no while it is not settled.
+    // D-319
+    UnsettledSaysNo,
+    /// Known-buggy: a new store asks for its place on without asking whether both are still settled.
+    // D-319
+    TakesUnasked,
 }
 
 impl Variant {
