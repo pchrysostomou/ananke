@@ -806,8 +806,11 @@ pub fn replaced(seed: u64, rules: Variant) -> Replaced {
     let took = took.filter(|event| {
         matches!(
             event,
-            TraceEvent::RaftTerm { server: 1, .. }
-                | TraceEvent::RaftVote { server: 1, .. }
+            TraceEvent::RaftTerm {
+                server: 1,
+                received: Some(_),
+                ..
+            } | TraceEvent::RaftVote { server: 1, .. }
                 | TraceEvent::RaftAppend { server: 1, .. }
                 | TraceEvent::RaftCommit { server: 1, .. }
         )
