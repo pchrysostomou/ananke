@@ -15,8 +15,8 @@
 //! | 3 | neither `NODE` nor an engine | waits for an order |
 //! | 4 | no `NODE`, but an engine | ends |
 //! | 6 | `NODE` is damaged | ends |
-//! | 8 | `joining restore` | ends: no version can do it yet |
-//! | 7 | any other order | ends on an engine that is not its own; else goes on, or only waits where the file names another node or founding |
+//! | 8 | `joining restore`, `replace` or `add` | ends: this version cannot finish it |
+//! | 7 | `joining init` | ends on an engine that is not its own; else goes on, or only waits where the file names another node or founding |
 //! | 9, 10 | a member, but not the file's node, or of another founding | ends |
 //! | 11 | a member, and no engine was ever marked there | ends: the engine is gone |
 //! | 12 | the newest engine is whole, with another number or none | ends |
@@ -25,8 +25,8 @@
 //!
 //! Row 6a stands before 4 and 6, which tell a person how to give a disk up: nobody is told that of
 //! a disk that only needs the newer program. Row 15, another disk that has taken this one's place,
-//! comes with the packets.
-// D-306
+//! comes with the packets, and ends a server that runs ([`mod@super::named`]).
+// D-306, D-318
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -234,12 +234,18 @@ pub enum End {
     AnotherEngine,
     /// Row 8.
     CannotRestore,
+    /// Row 8, with another order that a later version has begun here.
+    // D-318
+    CannotFinish(Order),
     /// Row 9, with the number of the node whose directory it is.
     AnotherNode(u64),
     /// Row 10.
     AnotherFounding,
     /// Row 11.
     EngineGone,
+    /// Row 15: this node's number has another store, which is the last of so many.
+    // D-318
+    Replaced(u64),
 }
 
 impl std::error::Error for End {}
@@ -271,9 +277,18 @@ impl fmt::Display for End {
             ),
             End::AnotherEngine => write!(f, "the engine there is not the one of this NODE"),
             End::CannotRestore => write!(f, "this version cannot restore a store"),
+            End::CannotFinish(order) => {
+                write!(f, "this version cannot finish a `{}`", order.as_str())
+            }
             End::AnotherNode(node) => write!(f, "this is the data directory of node {node}"),
             End::AnotherFounding => write!(f, "the store belongs to another [cluster]"),
             End::EngineGone => write!(f, "the engine is gone: is its disk mounted?"),
+            End::Replaced(count) => {
+                write!(
+                    f,
+                    "another disk has taken the place of this one (count {count})"
+                )
+            }
         }
     }
 }
@@ -405,6 +420,11 @@ impl State {
     fn joining(&mut self, order: Order, node: NodeFile, engine: &EngineSays) -> Vec<Action> {
         if order == Order::Restore {
             return self.end(End::CannotRestore);
+        }
+        // D-318: only a founding begins with an engine that has nothing. A node that joins a cluster of members
+        // would forget with it what its number has said, and vote.
+        if order != Order::Init && self.variant != Variant::ReplaceFounds {
+            return self.end(End::CannotFinish(order));
         }
         let own = engine.own(node.store, self.variant);
         if own == Own::Foreign {

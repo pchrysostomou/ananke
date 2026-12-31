@@ -271,6 +271,12 @@ pub enum Variant {
     /// Known-buggy: a node answers who asks from a new address before that address is on its disk.
     // D-314
     AnswersBeforeKept,
+    /// Known-buggy: every order that has begun on a disk is taken for a founding, as before D-318.
+    // D-318
+    ReplaceFounds,
+    /// Known-buggy: a node runs on whose number has another store by now, as before D-318.
+    // D-318
+    OldStoreStays,
 }
 
 impl Variant {

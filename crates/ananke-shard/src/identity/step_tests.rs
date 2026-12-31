@@ -249,10 +249,11 @@ fn row_7_goes_on_with_its_own_engine_and_ends_on_any_other() {
 
 #[test]
 fn row_7_only_waits_where_the_file_is_of_another_node_or_founding() {
-    for order in [Order::Init, Order::Replace, Order::Add] {
-        let mut other = node(Standing::Joining(order));
+    // Any other order ends the start there too: row 8.
+    {
+        let mut other = node(Standing::Joining(Order::Init));
         other.node = 2;
-        let mut corrected = node(Standing::Joining(order));
+        let mut corrected = node(Standing::Joining(Order::Init));
         corrected.founding = 5;
         for began in [other, corrected] {
             let found = || there(Some(began.clone()), engine(None, true));
@@ -274,6 +275,46 @@ fn row_8_ends_and_removes_no_engine() {
         engine(Some(joining_mark(STORE)), false),
     );
     assert_eq!(does(found), ends(End::CannotRestore));
+}
+
+/// A later version has begun a `replace` or an `add` here. Whatever is there and whatever the file says, this
+/// version makes nothing of it. Before D-318 such a start went on as a founding: with the list it made an engine
+/// that had nothing, and a member's word made it a member.
+// D-318
+#[test]
+fn row_8_ends_on_every_order_but_a_founding() {
+    for order in [Order::Replace, Order::Add] {
+        for (listed, engine) in [(true, EngineSays::default()), (false, whole(STORE))] {
+            for (node, founding) in [(3, IS.founding), (2, IS.founding), (3, 5)] {
+                let mut began = joined(3, listed);
+                began.standing = Standing::Joining(order);
+                (began.node, began.founding) = (node, founding);
+                let says = does(there(Some(began), engine.clone()));
+                let ended = says == ends(End::CannotFinish(order));
+                assert!(
+                    ended,
+                    "`joining {}` goes on as a founding: {says:?}",
+                    order.as_str()
+                );
+            }
+        }
+    }
+    let mut began = joined(3, true);
+    began.standing = Standing::Joining(Order::Replace);
+    let found = there(Some(began), EngineSays::default());
+    let (mut state, broken) = start(found, Variant::ReplaceFounds);
+    let makes = matches!(broken[..], [Action::Write(_), Action::MakeEngine(STORE)]);
+    assert!(makes, "the start of before: {broken:?}");
+    state.step(Event::Done);
+    state.step(Event::Second(8));
+    let member = Here {
+        member: true,
+        ..says(1, true)
+    };
+    let runs = state.step(answer(member));
+    let runs = matches!(&runs[..], [Action::Write(node), Action::Run(Some(STORE))]
+        if node.standing == Standing::Member);
+    assert!(runs, "a member that has forgotten everything");
 }
 
 #[test]

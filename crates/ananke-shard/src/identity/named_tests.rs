@@ -1056,6 +1056,83 @@ fn a_list_with_another_store_for_this_node_is_not_taken() {
     assert_eq!(told.collect::<Vec<_>>(), [(1, (2, 201))]);
 }
 
+/// Another disk has this node's place where one of the two others answers a question, by its store on file, with a
+/// list that has another store for this node under a higher count. Nothing else ends it.
+// D-318
+#[test]
+fn a_node_ends_by_a_higher_count_in_an_answer_of_a_store_on_file_alone() {
+    let hears = |rules, (count, store), sender, asked: bool| {
+        let mut book = Book::new(is(Standing::Member, rules), 5);
+        let mut two = is(Standing::Member, Variant::Correct);
+        let peer = two.node.peers.get_mut(&1).expect("on the list");
+        (peer.count, peer.store) = (count, store);
+        let question = book.asks_at(place(2), Instant::ZERO).expect("asked");
+        let question = if asked { question } else { question + 1 };
+        let list = answers(&Book::new(two, 5), question);
+        let head = Head {
+            store: sender,
+            ..from(2, Kind::Here, 101)
+        };
+        book.judge(place(2), &head, &list, Instant::ZERO);
+        assert_eq!(book.replaced.is_some(), book.woken, "it wakes who ends it");
+        book.replaced
+    };
+    for (rules, told, sender, asked, ends, what) in [
+        (
+            Variant::Correct,
+            (2, 201),
+            102,
+            true,
+            Some(2),
+            "a second store",
+        ),
+        (
+            Variant::Correct,
+            (1, 201),
+            102,
+            true,
+            None,
+            "an equal count",
+        ),
+        (
+            Variant::Correct,
+            (2, 101),
+            102,
+            true,
+            None,
+            "the same store",
+        ),
+        (
+            Variant::Correct,
+            (2, 201),
+            777,
+            true,
+            None,
+            "a stranger's word",
+        ),
+        (Variant::Correct, (2, 201), 102, false, None, "nobody asked"),
+        (
+            Variant::OldStoreStays,
+            (2, 201),
+            102,
+            true,
+            None,
+            "before D-318",
+        ),
+        (
+            Variant::ListFromAnyHere,
+            (2, 201),
+            102,
+            false,
+            Some(2),
+            "any answer",
+        ),
+    ] {
+        let ended = hears(rules, told, sender, asked);
+        assert_eq!(ended, ends, "{rules:?}, {what}: whether the node ends");
+    }
+}
+
 /// The new store of node 3 gets neither the place nor the start of the old one. So its first start is not one
 /// of an older copy, and its place moves with it.
 // D-314

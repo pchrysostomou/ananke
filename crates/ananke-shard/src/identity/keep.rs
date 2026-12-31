@@ -1,5 +1,5 @@
 //! What a node that knows who it is does beside its server ([`keep`]).
-// D-311
+// D-311, D-318
 
 use std::pin::pin;
 use std::time::Duration;
@@ -16,22 +16,27 @@ const BEAT: Duration = Duration::from_secs(1);
 /// then the node goes by it ([`Named::wrote`]). While nothing is new it writes nothing. And it asks where the
 /// others are, at once and then each second, until each has answered by the same list.
 ///
-/// It ends only with a write that fails.
+/// It ends with a write that fails, and where another disk has this node's place. Of that nothing is written, so
+/// each start asks anew.
 pub(super) async fn keep<E: Environment>(env: &E, named: &Named<E>, disk: &Disk<E>) -> End {
     loop {
         named.asks().await;
         // D-314: a new list does not wait for the second. Until two nodes have it they do not hear each other.
         let beat = pin!(env.clock().sleep(BEAT));
         race(env, beat, pin!(named.new_list())).await;
-        let Some((last, next)) = named.unwritten() else {
+        let (server, why) = if let Some((node, count)) = named.replaced() {
+            (node, End::Replaced(count))
+        } else if let Some((last, next)) = named.unwritten() {
+            let Err(why) = disk.write(Some(&last), &next).await else {
+                named.wrote(next);
+                continue;
+            };
+            (next.node, End::from(why))
+        } else {
             continue;
         };
-        if let Err(why) = disk.write(Some(&last), &next).await {
-            let (server, why) = (next.node, End::from(why));
-            let reason = why.to_string();
-            env.trace(TraceEvent::RaftServerFailed { server, reason });
-            return why;
-        }
-        named.wrote(next);
+        let reason = why.to_string();
+        env.trace(TraceEvent::RaftServerFailed { server, reason });
+        return why;
     }
 }

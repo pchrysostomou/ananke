@@ -9,7 +9,6 @@ use ananke_env::{Network, Socket};
 use ananke_raft::apply::{Command, Outcome, SplitRefusal};
 use ananke_raft::client::{Reply, Request};
 
-use super::super::Variant;
 use super::super::head::{Head, Read};
 use super::*;
 use crate::client::{RangedRequest, RangedResponse};
@@ -156,4 +155,21 @@ fn a_client_at_a_node_that_waits_is_told_that_nothing_was_done() {
     let answer = RangedResponse::decode(body.clone()).expect("an answer");
     let refused = Reply::Outcome(Outcome::Refused(SplitRefusal::NoMemberYet));
     assert_eq!(answer.response.reply, refused);
+}
+
+/// Who joins by any other order than `init` has its cluster from members. Taken for one that founds, it would draw
+/// a blank node into a founding that is none.
+// D-318
+#[test]
+fn only_who_joins_by_init_counts_as_founding() {
+    let joining = |order| Is::Stands(Standing::Joining(order));
+    let of = |rules| {
+        let states = [Is::Blank, Is::Stands(Standing::Member)];
+        let states = states.into_iter().chain(ORDERS.map(joining));
+        states.map(|is| of_members(is, rules)).collect::<Vec<_>>()
+    };
+    let right = [false, true, false, true, true, true];
+    assert_eq!(of(Variant::Correct), right, "blank, member, and the orders");
+    let before = [false, true, false, false, false, false];
+    assert_eq!(of(Variant::ReplaceFounds), before, "before D-318");
 }

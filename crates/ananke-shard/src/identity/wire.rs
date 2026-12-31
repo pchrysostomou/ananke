@@ -22,12 +22,23 @@ use super::founding::{Asked, Here, List, Packet, To, Told};
 use super::head::{self, Is, Kind, Listed, ask, asked};
 use super::named::Taken;
 use super::step::Event;
-use super::{Identity, Named, NodeFile, Order, Standing};
+use super::{Identity, Named, NodeFile, Order, Standing, Variant};
 
 /// How often a node that has something to found asks the others.
 const SECOND: Duration = Duration::from_secs(1);
 
 const ORDERS: [Order; 4] = [Order::Init, Order::Replace, Order::Restore, Order::Add];
+
+/// Whether a node that says this of itself is of a cluster that has members. Whoever joins by another order
+/// than `init` has its cluster from them, so no founding takes it in, and it begins none.
+// D-318
+fn of_members(is: Is, rules: Variant) -> bool {
+    match is {
+        Is::Blank | Is::Stands(Standing::Joining(Order::Init)) => false,
+        Is::Stands(Standing::Joining(_)) => rules != Variant::ReplaceFounds,
+        Is::Stands(Standing::Member) => true,
+    }
+}
 
 fn two(what: u8, one: u64, other: u64) -> Bytes {
     let mut out = BytesMut::with_capacity(17);
@@ -214,7 +225,7 @@ impl<'a, E: Environment> Wire<'a, E> {
                     node: head.node,
                     store: head.store,
                     cluster: head.cluster,
-                    member: here.is == Is::Stands(Standing::Member),
+                    member: of_members(here.is, self.is.rules),
                     founding: here.founding,
                     has: whole,
                     list,
