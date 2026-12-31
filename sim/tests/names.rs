@@ -310,9 +310,10 @@ fn the_two_that_stay_go_on_by_the_new_list_and_never_hear_the_old_store() {
         if answers != [&value(b"while"), &done, &value(b"after")] {
             return fails(format!("a client hears {answers:?}"));
         }
-        if ran.heard != BTreeSet::from([1, 2]) || ran.late == 0 {
+        // Node 1 has heard it before, when it had the list from it.
+        if ran.heard != BTreeSet::from([(2, 3), (3, 1), (3, 2)]) || ran.late == 0 {
             let (heard, late) = (&ran.heard, ran.late);
-            return fails(format!("{heard:?} hear the second store, {late} came late"));
+            return fails(format!("the second store: {heard:?}, and {late} came late"));
         }
         *starts.lock().unwrap().entry(ran.found).or_insert(0_u64) += 1;
         let mut longest = longest.lock().unwrap();

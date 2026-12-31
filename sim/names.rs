@@ -699,8 +699,8 @@ pub struct Replaced {
     pub wrote: Option<Reply>,
     /// How many packets of before the change came a second time after it.
     pub late: usize,
-    /// Who heard the second store once it was back.
-    pub heard: BTreeSet<u64>,
+    /// Who heard whom for the first time once the second store was back: it the others, or another one it.
+    pub heard: BTreeSet<(u64, u64)>,
     /// What the key has at the end.
     pub last: Option<Reply>,
     /// What goes against the list that a node has on its disk, in words.
@@ -865,7 +865,12 @@ pub fn replaced(seed: u64, rules: Variant) -> Replaced {
     comes(sim, new, file(3, |id| id));
     sim.run_for(FOUNDED);
     let second = |record: &TraceRecord| match record.event {
-        TraceEvent::NodeHears { node, store, .. } if store == SECOND && node != 3 => Some(node),
+        TraceEvent::NodeHears { node, store, .. } if store == SECOND && node != 3 => {
+            Some((node, 3))
+        }
+        TraceEvent::NodeHears { from, .. } if record.node == Some(new) && from != 3 => {
+            Some((3, from))
+        }
         _ => None,
     };
     let heard = sim.trace_from(mark).iter().filter_map(second).collect();

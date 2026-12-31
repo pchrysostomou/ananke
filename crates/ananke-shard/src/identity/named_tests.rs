@@ -261,8 +261,16 @@ fn a_name_goes_where_the_node_was_last_heard() {
         (place(5), None),
         "nobody is known there"
     );
+    // D-314: a node beyond the three is asked who it is, and its answer puts it on file.
     let beyond = from(4, Kind::Carried, 101);
-    book.judge(place(5), &beyond, &Bytes::new(), Instant::ZERO);
+    let verdict = book.judge(place(5), &beyond, &Bytes::new(), Instant::ZERO);
+    let asked = matches!(verdict, Verdict::Lists(Why::NotOnFile, _));
+    assert!(asked, "{verdict:?}");
+    assert_eq!(book.whither(place(5)), (place(5), None), "not on file yet");
+    let question = book.asked[&place(5)].number;
+    let list = answers(&with_three(Variant::Correct, 1, 103), question);
+    let answer = from(4, Kind::Here, 101);
+    book.judge(place(5), &answer, &list, Instant::ZERO);
     assert_eq!(book.whither(place(5)), (place(5), Some(104)));
 }
 
