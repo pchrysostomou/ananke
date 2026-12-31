@@ -54637,6 +54637,8 @@ founding makes it where nothing may be written. The end says what could not be m
 10). Nothing is encrypted, and whoever reaches the port can give an order (`insecure_network`). A disk that is really
 full has its code in a unit test, and no test by processes.
 
+---
+
 ## D-312 — A vote, its answer and the word that a loss is settled name the store that they are for
 
 **Decided 2026-12-31** as the first part of step 10 of the program that runs real nodes (D-292). It prepares #457.
