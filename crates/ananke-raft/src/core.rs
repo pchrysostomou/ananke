@@ -4452,6 +4452,7 @@ impl Raft {
             self.floor
         };
         let at_once = has(Variant::ReseededToldAtOnce);
+        let votes_again = self.config.votes_again();
         let last = self.last_index();
         let commit = self.commit;
         let term = self.term;
@@ -4463,7 +4464,7 @@ impl Raft {
         // D-315: and the store that it answers from holds the fence itself.
         let holds = |fence| {
             let early = has(Variant::WordBeforeTheStoreHoldsItsFence);
-            !self.config.votes_again() || early || progress.matched >= fence
+            !votes_again || early || progress.matched >= fence
         };
         let settled = self
             .fence_of(progress)
@@ -4474,7 +4475,7 @@ impl Raft {
             .filter(|_| settled && self.config.names_stores)
             .map(Incarnation);
         let named = |message: Message| match store {
-            Some(store) => message.for_store(store, self.config.votes_again()),
+            Some(store) => message.for_store(store, votes_again),
             None => message,
         };
         if progress.installing || self.waits_for_a_copy(progress) {
