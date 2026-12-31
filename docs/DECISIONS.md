@@ -54887,4 +54887,48 @@ directory cannot be read. The test `a_node_warns_each_time_that_it_founds_a_stor
 
 ---
 
-_Next entry: D-315. Add one before implementing anything not covered above._
+## D-318 — A store that was replaced ends, and a start ends on an order that this version cannot finish
+
+**Decided 2026-12-31** as the first piece of `replace`, in the program that runs real nodes (D-292).
+
+**Question.** `NODE` can say that a `replace` has begun on a disk. No version writes that yet, but a later one will, and
+somebody can start this one there. And once node 3 has a second store, its first one is told so (D-314) and ran on. What
+do the two do?
+
+**Decided.**
+- *A start that finds `joining replace` or `joining add` ends, with the code 18.* It makes no engine and sends nothing.
+  Before, it went on as a founding: with the list it made an engine that had nothing, and a member's word made it a
+  member. Such a node has forgotten what its number has said, and votes.
+- *Only who joins by `init` counts as one that founds.* A blank node could have taken any other for a founding that has
+  begun.
+- *A node ends, with the code 16, where a member answers its open question with a list that has another store for its
+  own number under a higher count.* That member speaks by the store that this node has on file for it. An equal count, a
+  packet that nobody asked for and the word of a store that is not on file end nothing. Nor does a node on an older copy
+  of its disk end another: its counts are lower.
+- *Nothing of it is written.* Each start asks anew and ends anew, so a supervisor moves nothing at the others. With the
+  new count on its own disk the old store would hear an equal one the next time, and that ends nothing.
+- *`RUNNING.md` names the codes after which no new start helps,* 11 and 14 to 18, with the line for systemd.
+
+**Not so.** *A packet that tells the old store,* the kind `Gone`: the answer to its own question has the list already.
+
+**Shown.**
+- *The steps, the wire and the codes* by unit tests, with a plant for each rule (runs 53020574146 and 53020573382). With
+  the refusal taken out, as before this entry, a start on `joining replace` writes `NODE` and makes an engine.
+- *The course `names::replaced`* on 1,000 seeds (run 53022029183): the old store ends at most 0.8 s after the links are
+  whole, and each of three starts after it at most 2.1 ms after it began. No term and no vote of the two others moves
+  meanwhile, and no list but its own is written. After its first end a program of before runs on its disk, so an old
+  store that nobody may hear is there as before.
+- *By processes* (run 53021712039): the lists of nodes 1 and 2 get a second store for node 3 by the test's hand. The old
+  one, at another place, ends with 16 and its words at both of its starts. The two others keep what they had and go on.
+- *Six plants for the course are red at their words, and one was not caught* (runs 53021269059 and 53022029183). It let
+  a start pass over its first look at the answer. The log shows a second look at the same instant, so it delayed
+  nothing. One that looks away for a second is red at the same words.
+- *The digests of 185 families* are the same as before (run 53021871438).
+
+**Open.** Where both others have got a new store since, none on file is left to tell the old one. It runs on, alone and
+without a majority, and nobody with the new list hears it. That follows from the rule; no run shows it. No command
+replaces a store yet.
+
+---
+
+_Next entry: D-319. Add one before implementing anything not covered above._
