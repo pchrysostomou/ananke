@@ -1525,16 +1525,17 @@ fn a_word_comes_to_the_next_store(seed: u64, variants: Variants) -> Result<(), S
         group.beat(leader, &[1, 2]);
     }
     if draw(2) == 1 {
-        // The second store answers, and the leader's fence behind this loss is under way.
+        // The leader hears the second store's number, and says the word for that one from then on.
         group.tick(leader, HEARTBEAT);
         group.settle_where(|from, to, _| (from, to) == (leader, 3));
+        group.settle_where(|from, to, _| (from, to) == (3, leader));
     }
     for (from, to, message) in held {
         group.deliver(from, to, message);
     }
     if group.words() > 0 || group.core(3).settled() {
         return Err(format!(
-            "the store took the word that was for the store before it, and its own loss is not settled \
+            "the store took the word that was for the store before it, and nobody has settled its own loss \
              (fences {})",
             group.fences()
         ));
@@ -1542,7 +1543,7 @@ fn a_word_comes_to_the_next_store(seed: u64, variants: Variants) -> Result<(), S
     for _ in 0..4 {
         group.beat(leader, &all);
     }
-    if !group.core(3).settled() || (group.fences(), group.words()) != (2, 1) {
+    if !group.core(3).settled() || (group.fences(), group.words()) != (1, 1) {
         let (fences, words) = (group.fences(), group.words());
         return Err(format!(
             "the second store is not told of its own loss: fences {fences}, words {words}"
@@ -1552,7 +1553,8 @@ fn a_word_comes_to_the_next_store(seed: u64, variants: Variants) -> Result<(), S
 }
 
 /// The word that a loss is settled is for one store (D-312): on no seed does the next store of the same server take
-/// it, and that one is told once its own loss is settled. The store of `WordForAnotherStoreTaken` takes it on every
+/// it, and that one is told by a word of its own. The leader is the same, so its one fence stands behind both losses:
+/// the store in between has voted for nobody. The store of `WordForAnotherStoreTaken` takes it on every
 /// seed.
 #[test]
 fn a_late_word_for_a_store_that_is_gone_is_not_taken_by_the_next_one() {

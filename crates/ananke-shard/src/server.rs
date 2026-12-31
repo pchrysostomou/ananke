@@ -9947,7 +9947,7 @@ mod tests {
                                     last_index: 11,
                                     last_term: 1,
                                     transfer: false,
-                                    asker: None,
+                                    asker: Some(Incarnation(77)),
                                 },
                                 bytes: 64,
                                 received: env.decision(),
