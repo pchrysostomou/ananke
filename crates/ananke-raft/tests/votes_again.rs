@@ -3,7 +3,7 @@
 // D-315: a store that was built after a loss votes again.
 
 use ananke_env::TraceEvent;
-use ananke_raft::invariants::{no_vote_after_a_loss, votes_again_behind_a_fence};
+use ananke_raft::invariants::{commit_majority, no_vote_after_a_loss, votes_again_behind_a_fence};
 
 /// Server 1 leads term 3, and server 2 is the one whose store is lost.
 fn lost() -> TraceEvent {
@@ -167,4 +167,39 @@ fn a_store_is_silent_from_the_loss_to_the_word() {
             assert!(why.contains(words), "{why}: {early:?}");
         }
     }
+}
+
+/// Server 2's first store held a joint entry that nobody committed, and was lost. The next one never held it, votes again
+/// and leads. Its commits are asked by the voters that its own log names, and not by those of the store before.
+#[test]
+fn a_leader_on_a_rebuilt_store_is_not_asked_by_the_voters_that_the_lost_one_held() {
+    let joint = TraceEvent::RaftConfig {
+        server: 2,
+        range: 7,
+        index: 1,
+        old: vec![1, 2, 3],
+        new: vec![2, 3, 5],
+        joint: true,
+        learners: Vec::new(),
+    };
+    let on = |server| TraceEvent::RaftAppend {
+        server,
+        range: 7,
+        index: 1,
+        entry_term: 4,
+        hash: 0,
+    };
+    let commit = TraceEvent::RaftCommit {
+        server: 2,
+        range: 7,
+        term: 4,
+        index: 1,
+    };
+    let both = [joint.clone(), lost(), leads(), on(1), on(3), commit.clone()];
+    assert_eq!(commit_majority(&both, 3), Ok(()), "two of three hold it");
+    let one = [joint.clone(), lost(), leads(), on(3), commit.clone()];
+    assert!(commit_majority(&one, 3).is_err(), "one of three holds it");
+    let kept = [joint, leads(), on(1), on(3), commit];
+    let why = commit_majority(&kept, 3).expect_err("the store that holds the joint entry leads");
+    assert!(why.contains("joint with [2, 3, 5]"), "{why}");
 }

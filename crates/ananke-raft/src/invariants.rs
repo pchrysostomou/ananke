@@ -1855,6 +1855,9 @@ impl Checker {
                     .map(|&(group, _)| group)
                     .collect();
                 let first = self.refused.insert(*server);
+                // D-315: a store that was built after a loss can lead, and it does not hold the configuration that the
+                // lost one did. It starts from the group's first one, as its core does.
+                self.configs.retain(|(_, on), _| on != server);
                 for group in there {
                     let could_vote = first || self.voted.contains(&(group, *server));
                     let store = Held {
