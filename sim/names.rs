@@ -899,6 +899,54 @@ pub fn replaced(seed: u64, rules: Variant) -> Replaced {
     }
 }
 
+/// The second store of node 3 comes at an address that only its own file has. The two others run on by the old
+/// list, and the first store is off. One of the two crashes soon after it has heard the second store, and
+/// comes back. Each of the two can lead a range, so each has to hear that store, in the life that it has at
+/// the end. Gives which one has not within ten seconds, or how long it took at most.
+///
+/// # Errors
+///
+/// The number of the node that never hears the second store.
+///
+/// # Panics
+///
+/// The cluster takes no first write.
+// D-314
+pub fn newcomer(seed: u64, rules: Variant) -> Result<Duration, u64> {
+    let mut cluster = cluster(seed, rules);
+    let [one, two, old] = [1, 2, 3].map(|id| cluster.node(id).0);
+    let new = cluster.sim.add_node();
+    cluster.write_first_range(&Bytes::from_static(b"k0"), 1);
+    let sim = &mut cluster.sim;
+    sim.run_for(Duration::from_secs(1));
+    sim.crash(old);
+    let own = || file(3, |id| if id == 3 { 23 } else { id });
+    second_store(sim, new, &own(), rules);
+    sim.run_for(FOUNDED);
+    sim.crash(new);
+    sim.restart(new);
+    let (mark, begins) = (sim.trace_len(), sim.now());
+    starts(sim, new, own(), rules);
+    let hears = |sim: &mut Sim, id: u64, mark: usize| {
+        let heard = |record: &TraceRecord| match record.event {
+            TraceEvent::NodeHears { node, store, .. } => node == id && store == SECOND,
+            _ => false,
+        };
+        since(sim, mark, Duration::from_millis(1), heard).ok_or(id)
+    };
+    let (id, at) = [(1, one), (2, two)][usize::from(seed % 2 == 1)];
+    let mut longest = hears(sim, id, mark)?.duration_since(begins);
+    // Its next write of `NODE` comes within a second, and has the address of the second store.
+    sim.run_for(Duration::from_millis(seed / 2 % 64));
+    sim.crash(at);
+    sim.restart(at);
+    let (again, begins) = (sim.trace_len(), sim.now());
+    starts(sim, at, file(id, |id| id), rules);
+    longest = longest.max(hears(sim, id, again)?.duration_since(begins));
+    hears(sim, 3 - id, mark)?;
+    Ok(longest)
+}
+
 /// What goes against the list that a node has on its disk: a packet that names other counts, a store that is
 /// heard and is not on the list, and a list with a lower count than the one before.
 fn against_the_list(records: &[TraceRecord]) -> Vec<String> {

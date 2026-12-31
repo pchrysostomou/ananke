@@ -264,6 +264,13 @@ pub enum Variant {
     /// Known-buggy: a node takes the list out of an answer that no open question asked for.
     // D-314
     ListFromAnyHere,
+    /// Known-buggy: any answer ends the asking, also one by another list. Who gave it may not have the
+    /// asker's store on file.
+    // D-314
+    AnyAnswerEnds,
+    /// Known-buggy: a node answers who asks from a new address before that address is on its disk.
+    // D-314
+    AnswersBeforeKept,
 }
 
 impl Variant {

@@ -347,3 +347,33 @@ fn the_two_that_stay_go_on_by_the_new_list_and_never_hear_the_old_store() {
         assert_eq!(caught, all, "{rules:?} is caught in {caught} of {all}");
     }
 }
+
+/// The second store of a node comes at an address that no other file has, while the others go by the old list.
+/// Both hear it there, also the one that crashes about when it writes that address.
+// D-314
+#[test]
+fn both_others_hear_a_second_store_at_an_address_that_only_its_own_file_has() {
+    let longest = Mutex::new(Duration::ZERO);
+    let course = |rules, seeds| {
+        failing(seeds, |seed| {
+            let took = names::newcomer(seed, rules)
+                .map_err(|node| format!("seed {seed}: node {node} never hears the second store"))?;
+            if rules == Variant::Correct {
+                let mut longest = longest.lock().unwrap();
+                *longest = took.max(*longest);
+            }
+            Ok(())
+        })
+    };
+    let (failed, all, first) = course(Variant::Correct, seeds());
+    println!(
+        "the second store is heard after {:?} at most",
+        longest.lock().unwrap()
+    );
+    assert_eq!(failed, 0, "{failed} of {all} seeds: {first}");
+    for rules in [Variant::AnyAnswerEnds, Variant::AnswersBeforeKept] {
+        let (caught, all, first) = course(rules, seeds().min(BROKEN));
+        println!("{rules:?}: caught in {caught} of {all}: {first}");
+        assert!(caught > 0, "{rules:?} is caught in {caught} of {all}");
+    }
+}

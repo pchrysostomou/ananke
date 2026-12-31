@@ -33,6 +33,8 @@
 //! 4. Any other is dropped. Where a count of this node is higher, the sender hears this node's list, and
 //!    where one of the sender's is, or its store is not on file, it is asked: once a second at most. The
 //!    list of a member that answers is joined by the higher count, and it is in use once it is on the disk.
+//!    An answer by the asker's own list ends the asking, and who asks from a new address gets it once that
+//!    address is on the disk.
 //!
 //! `Take`, `Refused` and `Gone` are dropped yet. The node names what it drops in its log, once a minute for
 //! each address and reason ([`TraceEvent::NodeDrops`]).
@@ -612,15 +614,37 @@ impl Book {
         }
     }
 
-    /// Node `id` has answered from `at`, so nobody else is there. Whoever was thought to be is where the
-    /// configuration has it. Where that is this very place it is sent nothing until it is heard, and this
-    /// node goes on asking there.
+    /// Whether `NODE` does not have yet that node `id` is at `at`, as was heard.
+    // D-314
+    fn unkept(&self, at: SocketAddr, id: u64) -> bool {
+        let peer = self.is.node.peers.get(&id);
+        let kept = peer.is_some_and(|peer| peer.at == at.to_string());
+        self.news.get(&id).is_some_and(|(there, _)| *there == at) && !kept
+    }
+
+    /// Whether `here` was said by the list that this node goes by.
+    // D-314
+    fn same_list(&self, here: &Here) -> bool {
+        let same = |other: &Listed| {
+            let mine = self
+                .listed(other.node)
+                .map(|(count, store)| (short(count), store));
+            mine == Some((other.count, other.store))
+        };
+        here.list.iter().all(same)
+    }
+
+    /// Node `id` has answered from `at`, so nobody else is there, and it is asked no more if that `ends` it.
+    /// Whoever was thought to be is where the configuration has it. Where that is this very place it is sent
+    /// nothing until it is heard, and this node goes on asking there.
     // D-311
-    fn answered(&mut self, at: SocketAddr, head: &Head) {
+    fn answered(&mut self, at: SocketAddr, head: &Head, ends: bool) {
         // D-314: an old store of a node says that the new one is not there, so this is a wrong place of it too.
         let (id, own) = (head.node, self.is.node.node);
         let is_it = self.listed(id).is_none_or(|(_, store)| store == head.store);
-        self.asks.remove(&id);
+        if ends {
+            self.asks.remove(&id);
+        }
         let wrong = |(other, place): (&u64, &SocketAddr)| {
             (*place == at && (*other != id || !is_it) && *other != own).then_some(*other)
         };
@@ -759,6 +783,11 @@ impl Book {
             // D-311: who asks is where the question comes from, as with every other packet.
             if head.cluster == cluster && self.is.rules != Variant::AskMovesNothing {
                 self.hears(at, head, now);
+                // D-314: the answer ends the asking, and a crash takes back a place that is not on the disk.
+                // Who asks does so again in a second.
+                if self.is.rules != Variant::AnswersBeforeKept && self.unkept(at, head.node) {
+                    return Verdict::Done;
+                }
             }
             return Verdict::Answer(Kind::Here, head.store, here.encode());
         }
@@ -817,7 +846,9 @@ impl Book {
             }
             let three = self.is.three.contains(&head.node);
             if answers && (!three || self.places.get(&head.node) == Some(&at)) {
-                self.answered(at, head);
+                // D-314: by another list this node's store may not be on file there. It is asked on.
+                let ends = here.is_some_and(|here| self.same_list(&here));
+                self.answered(at, head, ends || self.is.rules == Variant::AnyAnswerEnds);
             }
         }
         let from = if self.is.three.contains(&head.node) {

@@ -977,6 +977,61 @@ fn a_store_zero_is_never_joined() {
     );
 }
 
+/// Who answers by another list may not have this node's store on file, so it is asked on until it answers by
+/// the same one.
+// D-314
+#[test]
+fn an_answer_by_another_list_ends_no_asking() {
+    for (rules, on) in [(Variant::Correct, true), (Variant::AnyAnswerEnds, false)] {
+        let mut book = with_three(rules, 2, 203);
+        let told = [(1, 103), (1, 103), (2, 203), (2, 203)];
+        let mut asked = Vec::new();
+        for (second, (count, store)) in (1..).zip(told) {
+            let now = Instant::ZERO + Duration::from_secs(second);
+            let two = |(at, _): &(SocketAddr, u64)| *at == place(2);
+            let question = book.questions(now).into_iter().find(two);
+            asked.push(question.is_some());
+            if let Some((_, question)) = question {
+                let list = answers(&with_three(Variant::Correct, count, store), question);
+                let mut head = from(2, Kind::Here, 101);
+                head.counts[2] = short(count);
+                book.judge(place(2), &head, &list, now);
+            }
+        }
+        assert_eq!(
+            asked,
+            [true, on, on, false],
+            "{rules:?}: asked until both have one list"
+        );
+    }
+}
+
+/// Node 2 asks from a new address. An answer would end its asking, and a crash would take back an address that
+/// is not on the disk.
+// D-314
+#[test]
+fn who_asks_from_a_new_address_is_answered_once_it_is_on_the_disk() {
+    for (rules, early) in [
+        (Variant::Correct, false),
+        (Variant::AnswersBeforeKept, true),
+    ] {
+        let mut book = Book::new(is(Standing::Member, rules), 5);
+        let answers = |book: &mut Book| {
+            let verdict = book.judge(place(9), &from(2, Kind::Ask, 0), &ask(7), Instant::ZERO);
+            matches!(verdict, Verdict::Answer(Kind::Here, ..))
+        };
+        let before = answers(&mut book);
+        let node = book.unwritten().expect("the new address");
+        book.wrote(node);
+        let told = (before, answers(&mut book));
+        assert_eq!(
+            told,
+            (early, true),
+            "{rules:?}: an answer before the address is kept"
+        );
+    }
+}
+
 /// Another store has this node's own number under a higher count. That is told once, and nothing is taken.
 // D-314
 #[test]
