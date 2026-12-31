@@ -54,6 +54,8 @@ struct Store {
     quarantined: bool,
     /// Whether a leader has told it that its loss is settled.
     settled: bool,
+    /// Whether that word gave it its vote back (D-315).
+    votes_again: bool,
     /// Its incarnation (D-042). A store that was made fresh has the first.
     incarnation: u64,
     /// The voters that a server starts with where its log names none.
@@ -68,6 +70,7 @@ impl Store {
             log: Vec::new(),
             quarantined: false,
             settled: false,
+            votes_again: false,
             incarnation: 1,
             initial: initial.to_vec(),
         }
@@ -77,6 +80,7 @@ impl Store {
         self.term = persist.term;
         self.vote = persist.vote;
         self.settled |= persist.settled;
+        self.votes_again |= persist.votes_again;
         assert!(persist.compact_to.is_none(), "no log here is compacted");
         if let Some(from) = persist.truncate_from {
             self.log.retain(|entry| entry.index < from);
@@ -118,6 +122,8 @@ struct Group {
     shares: bool,
     /// Whether the messages name the store that they are for (D-312). A core reads it at its start.
     names: bool,
+    /// Whether a store that a re-seed built votes again (D-315), which takes `names` too. Read at a start as well.
+    again: bool,
     /// How many voters the group starts with: servers 1 to this.
     voters: usize,
     cores: BTreeMap<u64, Raft>,
@@ -158,6 +164,13 @@ struct Group {
     /// The latest reading with which each server's process has stamped an append.
     // D-297
     stamped: BTreeMap<u64, u64>,
+    /// The first message by which a store stood, promised or confirmed a read though it was built after a loss and has no
+    /// vote. The trace has no event for these.
+    // D-315
+    early: Option<String>,
+    /// How many answers without the mark a leader took from a store after it had heard the mark of the next one.
+    // D-315
+    overheard: u64,
     /// Counts the starts and the rebuilt stores, which gives each a number of its own.
     numbers: u64,
     /// A server that crashes before its next batch is durable.
@@ -178,6 +191,7 @@ impl Group {
             variants,
             shares,
             names: false,
+            again: false,
             voters: voters.len(),
             cores: BTreeMap::new(),
             stores: BTreeMap::new(),
@@ -194,6 +208,8 @@ impl Group {
             kept_waiting: None,
             marked: BTreeMap::new(),
             hasty: None,
+            early: None,
+            overheard: 0,
             clock: 1_000_000_000,
             stands: false,
             stamped: BTreeMap::new(),
@@ -229,6 +245,7 @@ impl Group {
                 variants: self.variants,
                 reads_share_rounds: self.shares,
                 names_stores: self.names,
+                rebuilt_stores_vote: self.again,
                 ..RaftConfig::default()
             },
             id * 7919 + self.numbers,
@@ -240,7 +257,9 @@ impl Group {
             store.log,
             store.quarantined,
         );
-        if store.settled {
+        if store.votes_again {
+            core.vote_again();
+        } else if store.settled {
             core.settle();
         }
         let recovered = TraceEvent::RaftRecovered {
@@ -317,6 +336,13 @@ impl Group {
         &self.cores[&id]
     }
 
+    /// Whether the store of `id` was built after a loss and does not vote.
+    // D-315
+    fn silent(&self, id: u64) -> bool {
+        let store = &self.stores[&id];
+        store.quarantined && !store.votes_again
+    }
+
     fn leads(&self, id: u64) -> bool {
         self.core(id).role() == Role::Leader
     }
@@ -382,6 +408,18 @@ impl Group {
 
     /// Puts a message on the wire with the stamps that a server gives it.
     fn send(&mut self, from: u64, to: u64, mut message: Message) {
+        let does = match &message {
+            Message::RequestVote { .. } | Message::PreVote { .. } => "stands",
+            Message::AppendEntriesResponse { echo, .. } if *echo != 0 => {
+                "makes a promise to its leader"
+            }
+            _ => "",
+        };
+        if !does.is_empty() && self.silent(from) {
+            self.early.get_or_insert(format!(
+                "a lost store: server {from} {does}, and its store has no vote yet"
+            ));
+        }
         match &mut message {
             Message::AppendEntries { sent, .. } | Message::SettledAppend { sent, .. } => {
                 *sent = self.clock.max(*sent);
@@ -519,6 +557,20 @@ impl Group {
             let last = self.marked.entry((to, term, from)).or_default();
             *last = (*last).max(incarnation);
         }
+        // D-315
+        if let Message::AppendEntriesResponse {
+            term,
+            incarnation,
+            reseeded: false,
+            ..
+        } = &message
+            && !message.answers_an_earlier_term()
+            && self.leads(to)
+            && self.core(to).term() == *term
+            && self.marked.get(&(to, *term, from)) > Some(incarnation)
+        {
+            self.overheard += 1;
+        }
         let echo = match &message {
             Message::AppendEntriesResponse { term, echo, .. }
                 if !message.answers_an_earlier_term()
@@ -633,7 +685,9 @@ impl Group {
         invariants::commit_majority(&self.events, self.voters)?;
         invariants::settled_once(&self.events)?;
         invariants::no_vote_after_a_loss(&self.events)?;
-        if let Some(wrong) = self.kept_waiting.as_ref().or(self.hasty.as_ref()) {
+        invariants::votes_again_behind_a_fence(&self.events)?;
+        let wrong = [&self.early, &self.kept_waiting, &self.hasty];
+        if let Some(wrong) = wrong.into_iter().flatten().next() {
             return Err(wrong.clone());
         }
         self.check_13()

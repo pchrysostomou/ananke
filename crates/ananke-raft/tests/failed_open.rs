@@ -119,6 +119,7 @@ async fn build(env: &SimEnv) -> Held {
             config: None,
             compact_to: None,
             settled: false,
+            votes_again: false,
         };
         store.persist(&persist).await.unwrap();
         if index <= APPLIED {

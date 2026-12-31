@@ -49,6 +49,7 @@ pub(super) fn level(event: &TraceEvent) -> Level {
         | TraceEvent::PeerReached { .. }
         | TraceEvent::RaftLeader { .. }
         | TraceEvent::RaftReseedSettled { .. }
+        | TraceEvent::RaftVotesAgain { .. }
         | TraceEvent::RangesRestated { .. }
         | TraceEvent::RangeCreated { .. }
         | TraceEvent::RangeSplit { .. }

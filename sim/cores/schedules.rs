@@ -11,14 +11,16 @@
 //! world the answers to a leader's round also stay under way until the others have gone on
 //! without it ([`LATE`]). Where no lease answers reads the clock moves with some messages and
 //! some reads and not with others, and in a third of the steps it stands still (D-297).
+//! In the worlds of [`AGAIN`] a store that was built after a loss votes again (D-315).
 //!
 //! What these schedules leave out: snapshots, splits and placeholders, which the scenarios
 //! with servers have, and a re-seed that a crash cuts short, which no core can tell from a
 //! new server ([`mod@crate::reseed_cut_short`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
+use ananke_env::TraceEvent;
 use ananke_raft::core::{Input, Variants};
 use ananke_raft::types::{Payload, ServerId};
 
@@ -50,6 +52,10 @@ pub struct World {
     /// Whether the answers to a leader's round may come late (`Group::answers_come_late`).
     // D-297
     late: bool,
+    /// Whether a store that was built after a loss votes again (D-315). A store is lost then only where no more than a
+    /// minority is without a vote after it, so that the group can always go on.
+    // D-315
+    again: bool,
 }
 
 const THREE: World = World {
@@ -62,6 +68,7 @@ const THREE: World = World {
     reads: false,
     shares: false,
     late: false,
+    again: false,
 };
 const FIVE: World = World {
     name: "five voters",
@@ -140,6 +147,47 @@ pub const LATE: World = World {
     ..THREE
 };
 
+/// The worlds in which a store that was built after a loss votes again (D-315). More stores are lost here than in the
+/// others, since a store that has its vote back can be lost like the first one. The one with reads has the lease, and
+/// restarts beside it: a store that votes again has to keep over a restart what it promised.
+// D-315: a store that was built after a loss votes again.
+pub const AGAIN: [World; 5] = [
+    World {
+        name: "three voters that vote again",
+        losses: 8,
+        again: true,
+        ..THREE
+    },
+    World {
+        name: "three voters that vote again and change",
+        spares: &[4, 5],
+        losses: 8,
+        again: true,
+        ..THREE
+    },
+    World {
+        name: "five voters that vote again",
+        losses: 8,
+        again: true,
+        ..FIVE
+    },
+    World {
+        name: "five voters that vote again and change",
+        spares: &[6],
+        losses: 8,
+        again: true,
+        ..FIVE
+    },
+    World {
+        name: "three voters that vote again, with reads",
+        losses: 8,
+        transfers: false,
+        reads: true,
+        again: true,
+        ..THREE
+    },
+];
+
 /// What schedules did, so that a sweep which did nothing shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Tally {
@@ -165,6 +213,18 @@ pub struct Tally {
     /// it had read when that left.
     // D-297
     pub at_its_reading: u64,
+    /// The stores that got their vote back.
+    // D-315
+    pub votes_again: u64,
+    /// The leaders that needed the yes of a store built after a loss: without those, too few had voted for them.
+    // D-315
+    pub elected_by_told: u64,
+    /// The leaders that ran on such a store themselves.
+    // D-315
+    pub told_leaders: u64,
+    /// The answers without the mark that a leader took from a lost store after it had heard the next one's mark.
+    // D-315
+    pub overheard: u64,
 }
 
 impl Tally {
@@ -179,6 +239,10 @@ impl Tally {
         self.reads += other.reads;
         self.overtaken += other.overtaken;
         self.at_its_reading += other.at_its_reading;
+        self.votes_again += other.votes_again;
+        self.elected_by_told += other.elected_by_told;
+        self.told_leaders += other.told_leaders;
+        self.overheard += other.overheard;
     }
 }
 
@@ -371,6 +435,53 @@ impl Group {
         leaders.max_by_key(|&id| self.core(id).term())
     }
 
+    /// Whether `id` may lose its store: no more than a minority of `voters` is without a vote after it. Where such a
+    /// store never votes again nothing is asked.
+    // D-315
+    fn can_lose(&self, id: u64, voters: usize) -> bool {
+        let silent = |&other: &u64| other != id && self.silent(other);
+        !self.again || self.stores.keys().copied().filter(silent).count() < (voters - 1) / 2
+    }
+
+    /// How many leaders had too few votes without those of stores that vote again, and how many ran on such a store.
+    /// `voters` is how many each configuration has.
+    // D-315
+    fn elections(&self, voters: usize) -> (u64, u64) {
+        let mut told: BTreeSet<u64> = BTreeSet::new();
+        let mut votes: BTreeMap<(u64, u64), BTreeSet<u64>> = BTreeMap::new();
+        let (mut by_told, mut on_told) = (0, 0);
+        for event in &self.events {
+            match event {
+                TraceEvent::RaftRefused { server, .. } => {
+                    told.remove(server);
+                }
+                TraceEvent::RaftVotesAgain { server, .. } => {
+                    told.insert(*server);
+                }
+                TraceEvent::RaftVote {
+                    server,
+                    term,
+                    candidate,
+                    granted: true,
+                    pre: false,
+                    ..
+                } if server != candidate && !told.contains(server) => {
+                    votes
+                        .entry((*term, *candidate))
+                        .or_default()
+                        .insert(*server);
+                }
+                TraceEvent::RaftLeader { server, term, .. } => {
+                    let others = votes.get(&(*term, *server)).map_or(0, BTreeSet::len);
+                    by_told += u64::from(others < voters / 2);
+                    on_told += u64::from(told.contains(server));
+                }
+                _ => {}
+            }
+        }
+        (by_told, on_told)
+    }
+
     /// What becomes of the group once these servers hear each other again.
     fn end(&mut self, among: &[u64]) -> End {
         self.wire.clear();
@@ -416,6 +527,11 @@ fn schedule(
     let all: Vec<u64> = world.voters.iter().chain(world.spares).copied().collect();
     let numbers = dice.below(1 << 40);
     let mut group = Group::numbered(world.voters, world.spares, variants, world.shares, numbers);
+    if world.again {
+        // D-315: a core reads both switches at its start.
+        (group.names, group.again) = (true, true);
+        all.iter().for_each(|&id| group.restart(id));
+    }
     group.pass_at_random(&all, CALM, &mut dice);
     let mut losses = 0;
     let mut before = None;
@@ -441,7 +557,7 @@ fn schedule(
                 group.propose(leader, &format!("w{writes}"));
                 format!("server {leader} appends w{writes}")
             }
-            (13..=14, _) if losses < world.losses => {
+            (13..=14, _) if losses < world.losses && group.can_lose(any, world.voters.len()) => {
                 before = before.or(Some(group.committed.len()));
                 group.keeping_the_wire(|group| group.lose(any));
                 losses += 1;
@@ -496,6 +612,9 @@ fn schedule(
         |entry: &Payload| matches!(entry, Payload::Config(config) if config.new_voters.is_none());
     let committed = group.committed.values();
     group.stands = false;
+    let again = |event: &&TraceEvent| matches!(event, TraceEvent::RaftVotesAgain { .. });
+    let votes_again = group.events.iter().filter(again).count() as u64;
+    let (elected_by_told, told_leaders) = group.elections(world.voters.len());
     let tally = Tally {
         schedules: 1,
         losses,
@@ -508,6 +627,10 @@ fn schedule(
         reads: group.served.len() as u64,
         overtaken,
         at_its_reading,
+        votes_again,
+        elected_by_told,
+        told_leaders,
+        overheard: group.overheard,
     };
     let verdict = group.verdict();
     (group, tally, verdict)
@@ -600,10 +723,7 @@ pub fn ends(world: World, variants: Variants, numbers: Range<u64>) -> Ends {
     let mut ends = Ends::default();
     for number in numbers {
         let (mut group, _, _) = schedule(world, variants, number, |_, _| ());
-        let lost = all
-            .iter()
-            .filter(|&&id| group.core(id).quarantined())
-            .count();
+        let lost = all.iter().filter(|&&id| group.silent(id)).count();
         match group.end(&all) {
             End::Endless => ends.wrong.push((number, "answers without end".to_owned())),
             _ if lost > minority => ends.beyond += 1,
