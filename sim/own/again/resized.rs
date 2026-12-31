@@ -468,7 +468,7 @@ pub struct Report {
 /// If the settings do not fit, or a disk does not take what a start needs.
 #[must_use]
 pub fn run(seed: u64, course: Course, bug: Option<NodeVariant>) -> Report {
-    let mut stage = staged(seed, course, bug, RULES, CLIENTS);
+    let mut stage = staged(seed, course, bug, RULES, CLIENTS, None);
     let late = stage.goes(course).err();
     let Stage {
         sim, seen, alone, ..
@@ -503,13 +503,15 @@ pub fn run(seed: u64, course: Course, bug: Option<NodeVariant>) -> Report {
     }
 }
 
-/// The nodes, the clients and the operator of the run of `seed`, as they begin.
+/// The nodes, the clients and the operator of the run of `seed`, as they begin. `entries` is how many a log keeps for a
+/// silent follower, where the file of the seed does not say it.
 fn staged(
     seed: u64,
     course: Course,
     bug: Option<NodeVariant>,
     rules: Variant,
     clients: usize,
+    entries: Option<u64>,
 ) -> Stage {
     let file = file(seed);
     let timeout = Duration::from_millis(file.election_timeout_ms);
@@ -538,6 +540,9 @@ fn staged(
         }
         if let Some(bug) = bug {
             own.node = NodeVariants::of(&[bug]);
+        }
+        if let Some(entries) = entries {
+            own.raft.snapshot_threshold = entries;
         }
         own
     });

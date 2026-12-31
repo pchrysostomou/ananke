@@ -23,6 +23,10 @@ use crate::own::pick;
 
 /// Longer than an answer of another node counts.
 const LONG: Duration = Duration::from_secs(15);
+/// How long after its question an answer of another node counts.
+const COUNTS_FOR: Duration = Duration::from_secs(5);
+/// So few entries keep the logs of [`behind`], so that a node which was away for a moment comes back by an install.
+const FEW: u64 = 8;
 
 /// What happens while node 3 is not settled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -271,7 +275,7 @@ pub fn run(seed: u64, rules: Variant) -> Report {
         Course::Resized => super::Course::Merge,
         _ => super::Course::Split,
     };
-    let mut stage = staged(seed, sizes, None, rules, clients);
+    let mut stage = staged(seed, sizes, None, rules, clients, None);
     let late = stage.settles(course).err();
     let records = stage.sim.trace();
     let checked = settled_where_it_says_so(&records, &stage.nodes);
@@ -312,13 +316,112 @@ fn took(records: &[TraceRecord]) -> Duration {
     }
 }
 
-/// Runs a cluster with `ranges` user ranges and no client, and gives how long node 3 took to be settled after its loss.
+impl Stage {
+    /// Has node 3 lose its engine, and cuts it off from both others some time after it is settled again.
+    fn is_cut_off(&mut self) -> Result<Instant, Late> {
+        let start = |seen: &Seen| seen.leaders.contains_key(&FIRST_USER_RANGE) && seen.all_vote();
+        self.until("the start", start)?;
+        self.loses_its_engine(FIRST, "the loss")?;
+        self.until_settled("node 3 settles")?;
+        let pause = self.drawn.below(2_000);
+        self.sim.run_for(Duration::from_millis(pause));
+        self.until("another leader of the user range", |seen| {
+            seen.leaders[&FIRST_USER_RANGE].1 != FIRST
+        })?;
+        self.until_settled("node 3 is still settled")?;
+        let (own, others) = (self.nodes[pick(FIRST - 1)], &self.nodes[..2]);
+        self.sim.partition(&[own], others);
+        Ok(self.sim.now())
+    }
+}
+
+/// Cuts node 3 off from both others once it is settled, for longer than an answer counts, and gives for how long it went
+/// on to say that it is settled.
+///
+/// # Errors
+///
+/// What was not done in time, or that it went on for longer than an answer counts.
+pub fn silent(seed: u64) -> Result<Duration, String> {
+    let mut stage = staged(seed, super::Course::Split, None, Variant::Correct, 0, None);
+    let mut goes = || -> Result<Instant, Late> {
+        let from = stage.is_cut_off()?;
+        stage.sim.run_for(LONG);
+        stage.sim.heal();
+        stage.until_settled("node 3 is settled again")?;
+        Ok(from)
+    };
+    let from = goes().map_err(|late| format!("seed {seed}: not in time: {late}"))?;
+    let records = stage.sim.trace();
+    settled_where_it_says_so(&records, &stage.nodes)
+        .map_err(|why| format!("seed {seed}: {why}"))?;
+    let unknown = records.iter().find(|record| {
+        record.at >= from && matches!(record.event, TraceEvent::NodeUnsettled { ranges: None, .. })
+    });
+    let said_for = unknown.map_or(LONG, |record| record.at.duration_since(from).min(LONG));
+    if said_for > COUNTS_FOR {
+        return Err(format!(
+            "seed {seed}: node 3 is cut off from both others and says for {said_for:?} that it is settled"
+        ));
+    }
+    Ok(said_for)
+}
+
+/// Cuts node 3 off once it is settled. The others split the user range and write on until their logs have thrown the
+/// split away, and node 3 hears them again while their last answer still counts. Gives whether an install then took back
+/// that it is settled.
+///
+/// # Errors
+///
+/// What was not done in time, or that node 3 said that it is settled and was not.
+pub fn behind(seed: u64) -> Result<bool, String> {
+    let rules = Variant::Correct;
+    let mut stage = staged(seed, super::Course::Split, None, rules, CLIENTS, Some(FEW));
+    let mut goes = || -> Result<Instant, Late> {
+        let from = stage.is_cut_off()?;
+        stage.asks(super::split());
+        stage.until_done("the split", Seen::is_split)?;
+        let away = Duration::from_millis(2_000 + stage.drawn.below(2_500));
+        let gone = stage.sim.now().duration_since(from);
+        stage.sim.run_for(away.saturating_sub(gone));
+        stage.sim.heal();
+        let healed = stage.sim.now();
+        stage.sim.run_for(LONG);
+        stage.seen.read(&stage.sim, &stage.nodes);
+        stage.until_settled("node 3 is settled again")?;
+        Ok(healed)
+    };
+    let healed = goes();
+    let records = stage.sim.trace();
+    settled_where_it_says_so(&records, &stage.nodes)
+        .map_err(|why| format!("seed {seed}: {why}"))?;
+    let healed = healed.map_err(|late| format!("seed {seed}: not in time: {late}"))?;
+    // What node 3 says as the first install of the user range after the heal is in place, and what it said before that.
+    let mut says = [None, None];
+    for record in &records {
+        match record.event {
+            TraceEvent::NodeUnsettled { ranges, .. } => says = [says[1], ranges],
+            TraceEvent::RaftSnapshot {
+                server: FIRST,
+                range,
+                taken: false,
+                ..
+            } if range == FIRST_USER_RANGE && record.at >= healed => {
+                return Ok(says == [Some(0), None]);
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
+/// Runs a cluster with `ranges` user ranges and no client, on nodes that go by `rules`, and gives how long node 3 took to
+/// be settled after its loss.
 ///
 /// # Errors
 ///
 /// What was not done in time, or does not hold.
-pub fn idle(seed: u64, ranges: u64) -> Result<Duration, String> {
-    let mut stage = staged(seed, super::Course::Split, None, Variant::Correct, 0);
+pub fn idle(seed: u64, ranges: u64, rules: Variant) -> Result<Duration, String> {
+    let mut stage = staged(seed, super::Course::Split, None, rules, 0, None);
     let mut goes = || {
         let start = |seen: &Seen| seen.leaders.contains_key(&FIRST_USER_RANGE) && seen.all_vote();
         stage.until("the start", start)?;
