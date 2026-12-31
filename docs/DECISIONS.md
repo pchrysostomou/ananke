@@ -54669,7 +54669,7 @@ it, so the program that runs real nodes has it.
 draws the number once the whole stream is staged and sends it first with the answer that the snapshot is installed,
 after the new store is in place and before a core runs on it. On a node with many ranges the number is drawn at the
 install, and every message takes the number of the store that stands in the node's table: 0 until the new one is
-there, the new one from then on. A number that is drawn and not in use is never sent. No word names 0 to anybody's
+there, the new one from then on. So no number is sent before its store is in place. No word names 0 to anybody's
 effect, since no store has that number: a leader that settled the loss of a placeholder says the word again with the
 number that the store then answers with.
 
@@ -54678,7 +54678,22 @@ with a named word is a message of its own in memory (`SettledAppend`), and the s
 before the core sees it. *A check in the core* would need the number there, which every restore and install would have
 to hand over.
 
-**Shown.** RUNS
+**Shown.**
+- *The digests* of the 185 families are what they were, with the switch off (run 52954154478).
+- *The frames* (`tests/names_stores.rs` of `ananke-raft`): with the switch off the bytes of the three are pinned as
+  they were, with it on they are the same body and the number, and a frame that is cut anywhere or a byte longer is
+  refused.
+- *The rules* stand there beside the variants that break them. Planted in the code itself, each is red at its words
+  beside a green control (run 52954134864): a late yes for the store before, an answer without a number, the word for
+  the store before, and a word whose number is not written.
+- *Two losses of one node* (`sim/cores/tests.rs`), with the word for the first rebuilt store held back until the
+  second one runs, on 1,000 seeds: the second store does not take it and is told by a word of its own, and the store
+  of `WordForAnotherStoreTaken` takes it on each seed (run 52956048689). The leader stays, so one fence stands behind
+  both losses: the store in between has voted for nobody.
+- *The host's half* has a test in `server.rs`: which number a request leaves with, and what the core hears once
+  another store stands in the table. Three plants in the server are red there (run 52955153653).
+- *The sweeps with an identity,* where the switch is on: `names.rs` and `disks.rs` are green on 300 seeds each, and so
+  are the tests of `ananke-raft`, `ananke-shard` and the program (run 52954171601).
 
 *No check got weaker,* and no rule of voting changes: a store that a re-seed rebuilt still votes for nobody (#457).
 
