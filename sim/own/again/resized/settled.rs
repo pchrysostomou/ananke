@@ -5,6 +5,9 @@
 //! of those ranges is on node 3 as well, or lies in the span of a range there that has yet to apply its split, and no
 //! replica of node 3 waits for its word. In the end node 3 has to say none by itself. On half of the seeds no client
 //! writes at all.
+//!
+//! Three more courses stand for one thing each: a settled node that hears nobody ([`silent`]), one from which an install
+//! takes a right half ([`behind`]), and one to which some ranges do not come for a while ([`kept_away`]).
 // D-320
 
 use std::collections::{BTreeMap, BTreeSet};
