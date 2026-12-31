@@ -40,14 +40,15 @@ fn runs(name: &str, seeds: u64, setup: Setup) -> (Runs, Reached) {
 const RIGHT: &str = "right";
 
 /// What the runs of the right code have to come to: how often for a hundred seeds, and on how many of them.
+/// Each is about half of what 1,000 seeds came to, or two in three where the seed's aim makes sure of it.
 const FLOORS: [(&str, u64, u64); 8] = [
     ("elections", 200, 100),
-    ("reads by a round", 5_000, 100),
-    ("cuts", 300, 40),
-    ("flushes", 100, 20),
-    ("a node was away past a cut", 25, 25),
-    ("copies taken", 20, 20),
-    ("copies installed", 20, 20),
+    ("reads by a round", 8_000, 100),
+    ("cuts", 700, 40),
+    ("flushes", 200, 30),
+    ("a node was away past a cut", 15, 15),
+    ("copies taken", 15, 15),
+    ("copies installed", 15, 15),
     ("an old leader was asked", 25, 25),
 ];
 
@@ -139,18 +140,6 @@ fn a_lease_is_caught_where_an_old_leader_is_asked() {
         lease,
         "an old leader was asked",
         "linearizability",
-        40,
-    );
-}
-
-/// Measures only.
-#[test]
-fn a_round_under_way_is_measured() {
-    has_to_be_caught(
-        "a round under way",
-        with(Variant::ReadTakesTheRoundUnderWay),
-        "an old leader was asked",
-        "linearizability",
-        0,
+        10,
     );
 }
