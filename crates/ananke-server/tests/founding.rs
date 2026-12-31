@@ -444,7 +444,9 @@ fn stays(three: &Three, lost: usize, code: i32, cluster: u64, says: &str) {
     wait("the members have written down whom they heard", || {
         RealEnv::run(|env| async move { env.clock().sleep(Duration::from_millis(1500)).await });
         let last = std::mem::replace(&mut before, stand());
-        let unheard = |node: &String| node.matches(" run 0 ").count();
+        // The file has its text twice, so one copy of it is counted.
+        let copy = |node: &String| node.split("\ncrc ").next().map(str::to_owned);
+        let unheard = |node| copy(node).map_or(0, |it| it.matches(" run 0 ").count());
         last == before && before.iter().all(|node| unheard(node) <= 1)
     });
     let number = cluster.to_string();
