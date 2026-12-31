@@ -234,9 +234,9 @@ pub enum End {
     AnotherEngine,
     /// Row 8.
     CannotRestore,
-    /// Row 8, with another order that a later version has begun here.
+    /// Row 8, with another order that a later version has begun here, and the number of the node that it is of.
     // D-318
-    CannotFinish(Order),
+    CannotFinish(Order, u64),
     /// Row 9, with the number of the node whose directory it is.
     AnotherNode(u64),
     /// Row 10.
@@ -277,7 +277,7 @@ impl fmt::Display for End {
             ),
             End::AnotherEngine => write!(f, "the engine there is not the one of this NODE"),
             End::CannotRestore => write!(f, "this version cannot restore a store"),
-            End::CannotFinish(order) => {
+            End::CannotFinish(order, _) => {
                 write!(f, "this version cannot finish a `{}`", order.as_str())
             }
             End::AnotherNode(node) => write!(f, "this is the data directory of node {node}"),
@@ -424,7 +424,7 @@ impl State {
         // D-318: only a founding begins with an engine that has nothing. A node that joins a cluster of members
         // would forget with it what its number has said, and vote.
         if order != Order::Init && self.variant != Variant::ReplaceFounds {
-            return self.end(End::CannotFinish(order));
+            return self.end(End::CannotFinish(order, node.node));
         }
         let own = engine.own(node.store, self.variant);
         if own == Own::Foreign {

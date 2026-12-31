@@ -389,10 +389,10 @@ fn ended(why: &End, file: &NodeFile, node: Option<&identity::NodeFile>) -> Ended
                  restore a store. {kept}. Start the version that has begun it"
             ),
         ),
-        End::CannotFinish(order) => (
+        End::CannotFinish(order, of) => (
             Exit::Unfinished,
             format!(
-                "{at}/{FILE} says that a `{}` of node {id} has begun here, and this version cannot finish one. \
+                "{at}/{FILE} says that a `{}` of node {of} has begun here, and this version cannot finish one. \
                  {kept}. Which version can is not known to this one: start the one that has begun it",
                 order.as_str(),
             ),
@@ -714,7 +714,7 @@ mod tests {
             (End::EngineGone, 15),
             (End::Replaced(2), 16),
             (End::Later(2), 17),
-            (End::CannotFinish(identity::Order::Replace), 18),
+            (End::CannotFinish(identity::Order::Replace, 3), 18),
             (End::Disk(error()), 21),
         ] {
             let (exit, says) = ended(&why, &file, None);
@@ -727,7 +727,9 @@ mod tests {
         let words = "another disk has taken the place of this one as node 3 (count 2). This disk holds nothing \
                      the cluster needs. Do not start it again";
         assert!(says.starts_with(words), "{says}");
-        let (_, says) = ended(&End::CannotFinish(identity::Order::Replace), &file, None);
+        // The disk of node 2 with the file of node 3.
+        let (_, says) = ended(&End::CannotFinish(identity::Order::Replace, 2), &file, None);
+        assert!(says.contains("a `replace` of node 2 has begun"), "{says}");
         assert!(says.contains("not known to this one"), "{says}");
     }
 }

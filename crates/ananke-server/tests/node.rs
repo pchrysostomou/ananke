@@ -438,6 +438,9 @@ fn a_store_that_is_not_the_nodes_own_is_told_and_not_touched() {
     replaces.ends_untouched(18, &says);
     let adds = with(|node| node.standing = Standing::Joining(Order::Add));
     adds.ends_untouched(18, &["a `add` of node 1 has begun", "cannot finish"]);
+    // The disk of node 2 with the file of node 1.
+    let others = with(|node| (node.node, node.standing) = (2, Standing::Joining(Order::Replace)));
+    others.ends_untouched(18, &["a `replace` of node 2 has begun"]);
     let second = with(|node| node.node = 2);
     second.ends_untouched(
         15,

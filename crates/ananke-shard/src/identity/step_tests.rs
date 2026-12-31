@@ -290,7 +290,7 @@ fn row_8_ends_on_every_order_but_a_founding() {
                 began.standing = Standing::Joining(order);
                 (began.node, began.founding) = (node, founding);
                 let says = does(there(Some(began), engine.clone()));
-                let ended = says == ends(End::CannotFinish(order));
+                let ended = says == ends(End::CannotFinish(order, node));
                 assert!(
                     ended,
                     "`joining {}` goes on as a founding: {says:?}",
