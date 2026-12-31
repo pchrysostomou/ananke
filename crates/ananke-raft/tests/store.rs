@@ -911,7 +911,6 @@ fn told(term: u64) -> Persist {
         compact_to: None,
         settled: true,
         votes_again: false,
-        votes_again: false,
     }
 }
 

@@ -8145,7 +8145,6 @@ pub(crate) mod tests {
             incarnation: 7,
             settled: false,
             votes_again: false,
-            votes_again: false,
         }
     }
 

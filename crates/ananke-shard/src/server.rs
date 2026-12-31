@@ -1931,7 +1931,6 @@ impl<E: Environment> ServerHost<E> {
             // the word never stands without the term it came in (D-212).
             settled: core.settled(),
             votes_again: core.votes_again(),
-            votes_again: core.votes_again(),
             // An install into a live store keeps its incarnation: the kept tail is
             // everything acknowledged past the snapshot, so nothing a leader matched
             // is lost (D-042).
