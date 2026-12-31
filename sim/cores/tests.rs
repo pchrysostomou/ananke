@@ -12,6 +12,8 @@ use super::{Group, Store, TICK, WINDOW, ids};
 /// A leader's heartbeat is due every this many ticks.
 const HEARTBEAT: u64 = 2;
 
+mod votes_again;
+
 /// The leader before D-212.
 fn before() -> Variants {
     Variants::of(&[Variant::ReseededCountsAtOnce])

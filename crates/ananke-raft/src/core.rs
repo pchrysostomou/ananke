@@ -3560,12 +3560,17 @@ impl Raft {
         progress.fences.get(&store).copied()
     }
 
-    /// Whether a change has to wait for this follower (D-231): its fence is open. So it does for one that is there and
-    /// of which the leader does not know yet whether a loss stands open, for its next answer says it (D-315). One that
-    /// has fallen silent holds nothing up, as one that this leader has never heard: it may be the server that goes.
+    /// Whether a change has to wait for this follower (D-231): a fence behind it is open, whichever of its stores that one
+    /// stands for (D-315), since a late answer of a lost store says nothing of the next one's loss. So it does for a
+    /// follower of which the leader does not know yet whether a loss stands open: its next answer says it. One that has
+    /// been silent for two election timeouts holds nothing up any longer, for it may be the server that goes.
     fn holds_a_change_up(&self, progress: &Progress) -> bool {
-        let known = !self.fences_each_store() || self.fence_of(progress).is_some();
-        !self.counts(progress) && (known || self.is_there(progress))
+        if !self.fences_each_store() {
+            return !self.counts(progress);
+        }
+        let open = progress.fences.values().any(|&fence| self.commit < fence);
+        let silent = progress.quiet_ticks >= 2 * self.config.election_ticks.0;
+        open || (!self.counts(progress) && !silent)
     }
 
     /// The first rise of `matched` for `from` under the store incarnation the
