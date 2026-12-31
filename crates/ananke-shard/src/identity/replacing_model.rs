@@ -137,6 +137,8 @@ struct Scene {
     counts: u8,
     /// Whether an order can have the word that the lost disk is gone. In this model it never is.
     word: bool,
+    /// Whether the check for rounds counts a rise also where two machines have an order for one node.
+    any_rise: bool,
     rules: Variant,
 }
 
@@ -733,12 +735,19 @@ impl World {
         Ok(waiting)
     }
 
-    /// Whether an order that has a count takes a higher one from here to `next`.
-    fn rises(&self, next: &World) -> bool {
+    /// Whether an order that has a count takes a higher one from here to `next`. Where a second machine has an
+    /// order for the same node that is by the design, and it counts only if the scene asks for it.
+    fn rises(&self, scene: &Scene, next: &World) -> bool {
+        let orders = |node: u8| {
+            let all = self.machines.iter().filter(|it| it.does != Does::Nothing);
+            all.filter(|it| it.node == node).count()
+        };
         let mut both = self.machines.iter().zip(&next.machines);
         both.any(|(now, next)| {
             let count = |it: &Machine| it.disk.list[at(it.node)].0;
-            now.does != Does::Nothing && now.disk.store != 0 && count(next) > count(now)
+            let counts = scene.any_rise || orders(now.node) == 1;
+            let has = now.does != Does::Nothing && now.disk.store != 0;
+            has && counts && count(next) > count(now)
         })
     }
 
@@ -834,7 +843,7 @@ fn explore(scene: &Scene) -> Seen {
             let own = more.iter().filter(own).filter(|(_, next)| next != world);
             steps.insert(
                 key,
-                own.map(|(_, next)| (next.key(), world.rises(next)))
+                own.map(|(_, next)| (next.key(), world.rises(scene, next)))
                     .collect(),
             );
             world.mishaps(scene, &mut more);
@@ -880,6 +889,7 @@ fn scene(nodes: &'static [u8], orders: u8, wipes: u8, counts: u8) -> Scene {
         refills: 0,
         counts,
         word: false,
+        any_rise: false,
         rules: Variant::Correct,
     }
 }
@@ -940,11 +950,8 @@ fn no_order_of_events_gives_one_place_to_two_stores() {
     ] {
         let seen = explore(&scene);
         println!("{name}: {seen:?}");
-        // Two machines that run as one node do go on for ever, as the next test shows.
-        let alone =
-            scene.nodes.iter().skip(3).collect::<BTreeSet<_>>().len() == scene.nodes.len() - 3;
-        let round = alone && seen.round.is_some();
-        if seen.fault.is_some() || round || !seen.whole || seen.worlds < least {
+        let fault = seen.fault.or(seen.round);
+        if fault.is_some() || !seen.whole || seen.worlds < least {
             wrong.push(format!("{name}, {least} worlds at least: {seen:?}"));
         }
     }
@@ -955,7 +962,10 @@ fn no_order_of_events_gives_one_place_to_two_stores() {
 /// the design, where a person stops one of them, and it shows what the check for rounds sees.
 #[test]
 fn two_machines_with_one_order_raise_the_count_for_ever() {
-    let seen = explore(&scene(TWO_MACHINES, 1, 0, 4));
+    let seen = explore(&Scene {
+        any_rise: true,
+        ..scene(TWO_MACHINES, 1, 0, 4)
+    });
     println!("two machines, up to count 4: {seen:?}");
     let round = Some("a count rises again and again");
     assert_eq!((seen.fault, seen.whole, seen.round), (None, true, round));

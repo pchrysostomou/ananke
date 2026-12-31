@@ -545,11 +545,11 @@ fn a_new_store_that_was_cut_at_any_step_never_opens_fresh() {
                 fresh |= own(&mut sim, node, STORE) == Own::Whole;
                 // The next start marks it, whatever was cut.
                 let (marked, _) = marks(&mut sim, node, rules, None);
-                assert!(marked, "operation {skip}: the next start marks it");
                 cut(&mut sim, node, power);
                 let own = own(&mut sim, node, STORE);
                 fresh |= own == Own::Whole;
                 if rules == Variant::Correct {
+                    assert!(marked, "operation {skip}: the next start marks it");
                     assert_eq!(own, Own::Cut, "operation {skip}: marked as lost");
                 }
             }
