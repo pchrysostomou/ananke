@@ -371,9 +371,17 @@ fn both_others_hear_a_second_store_at_an_address_that_only_its_own_file_has() {
         longest.lock().unwrap()
     );
     assert_eq!(failed, 0, "{failed} of {all} seeds: {first}");
-    for rules in [Variant::AnyAnswerEnds, Variant::AnswersBeforeKept] {
+    // A crash falls between an early answer and the write on six of the first 100 seeds, and on none of the first
+    // 20. The unit test asks for that rule at any number of seeds.
+    for (rules, from) in [
+        (Variant::AnyAnswerEnds, 1),
+        (Variant::AnswersBeforeKept, 100),
+    ] {
         let (caught, all, first) = course(rules, seeds().min(BROKEN));
         println!("{rules:?}: caught in {caught} of {all}: {first}");
-        assert!(caught > 0, "{rules:?} is caught in {caught} of {all}");
+        assert!(
+            caught > 0 || all < from,
+            "{rules:?} is caught in {caught} of {all}"
+        );
     }
 }
