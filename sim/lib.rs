@@ -53,6 +53,7 @@ pub mod membership;
 pub mod merge;
 pub mod r#move;
 pub mod names;
+pub mod own;
 pub mod parallel;
 pub mod plain;
 #[cfg(test)]

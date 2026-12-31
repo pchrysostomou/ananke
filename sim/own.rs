@@ -1,0 +1,839 @@
+//! Three nodes that run what `ananke-server node` runs, under clients and faults, with the settings that its
+//! file allows.
+//!
+//! The other sweeps run settings of the simulator's own. Here the seed draws what a file may say ([`file()`]),
+//! [`Settings::server_config`] makes the configuration of it, and a node starts by who it is, as the
+//! program's does ([`founder`]). The clients are the program's client.
+//!
+//! Every time of a run is counted in election timeouts of its file, since one file has 100 ms there and
+//! another a second. [`Report::check`] says what has to hold, and [`Report::reached`] what the run came to: a
+//! run that never cuts a log shows nothing about the cut.
+// D-313
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ananke_client::{Client, ClientConfig, Failed};
+use ananke_env::sim::{NetFaults, Sim, SimConfig, SimEnv, TraceRecord};
+use ananke_env::{
+    ApplyEffect, ClientOp, Clock, Environment, FileSystem, Instant, NodeId, Rng, TraceEvent,
+};
+use ananke_raft::ServerId;
+use ananke_raft::core::{ENTRY_COST, STREAM_ROOM, Variants};
+use ananke_server::settings::{self, Cluster, Knob, Settings};
+use ananke_shard::client::MAX_VALUE_LEN;
+use ananke_shard::identity::Variant as Rules;
+use ananke_shard::server::ServerConfig;
+use ananke_shard::system::FIRST_USER_RANGE;
+use bytes::Bytes;
+use moirae_sched::Pcg32;
+
+use crate::identity::{FOUNDING, found_by, founder};
+use crate::{lin, tally};
+
+/// How many nodes there are.
+const NODES: u64 = 3;
+/// How many clients.
+const CLIENTS: usize = 4;
+/// The keys that they share.
+const KEYS: [&str; 4] = ["a", "b", "c", "d"];
+/// How long a client that asked before the last fault ended may wait for the answer to an operation that it
+/// began after it, in election timeouts.
+pub const ANSWERS: u32 = 40;
+/// How long the three replicas may need after that until they are level, in election timeouts.
+pub const LEVELS: u32 = 40;
+
+/// What a run has that no file offers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Setup {
+    /// The cores' mistakes.
+    pub variants: Variants,
+    /// Whether a leader answers reads by a lease. The program's does not.
+    pub lease_reads: bool,
+}
+
+/// What the file of each node says in the run of `seed`: every number at its default, at its least, or
+/// between the two.
+#[must_use]
+pub fn file(seed: u64) -> Settings {
+    let mut rng = moirae_sched::stream(seed, "own-file");
+    let mut drawn = |knob: Knob| match rng.below(3) {
+        0 => knob.default,
+        1 => knob.least,
+        _ => knob.least + rng.below(knob.default - knob.least + 1),
+    };
+    let nodes: Vec<_> = (1..=NODES).map(|id| (ServerId(id), addr(id))).collect();
+    let cluster = Cluster {
+        bootstrap: nodes.iter().map(|(id, _)| *id).collect(),
+        nodes,
+    };
+    Settings {
+        election_timeout_ms: drawn(settings::ELECTION_TIMEOUT_MS),
+        snapshot_threshold: drawn(settings::SNAPSHOT_THRESHOLD),
+        log_mib: drawn(settings::LOG_MIB),
+        memtable_mib: drawn(settings::MEMTABLE_MIB),
+        inbox_mib: drawn(settings::INBOX_MIB),
+        snapshot_cap: drawn(settings::SNAPSHOT_CAP),
+        ..Settings::new(ServerId(1), addr(1), PathBuf::from("data"), cluster)
+    }
+}
+
+fn addr(id: u64) -> SocketAddr {
+    SocketAddr::from(([10, 0, 4, u8::try_from(id).expect("small")], 7_000))
+}
+
+/// The network where nothing is wrong with it: a packet in a hundred is lost, and one comes twice.
+fn usual() -> NetFaults {
+    NetFaults {
+        p_drop: 0.01,
+        p_duplicate: 0.01,
+        delay_min: Duration::from_millis(1),
+        delay_max: Duration::from_millis(10),
+        ..SimConfig::new(0).net
+    }
+}
+
+/// What the clients and the run tell each other.
+#[derive(Debug, Default)]
+struct Shared {
+    stop: bool,
+    ended: usize,
+    /// The operations that a client called not done: its node, and how many it had begun before.
+    not_done: Vec<(NodeId, usize)>,
+}
+
+/// One client: it puts, gets and deletes until it is told to stop, and thinks for `think` at most in
+/// between. Of a hundred values `large` are 32 KiB to 128 KiB long.
+async fn client(
+    env: SimEnv,
+    config: ClientConfig,
+    large: u64,
+    think: Duration,
+    shared: Arc<Mutex<Shared>>,
+) {
+    let new = || Client::new(env.clone(), config.clone());
+    let mut client = new().await.expect("a socket");
+    let mut n = 0;
+    while !tally(&shared).stop {
+        // The program makes a client for each command, and that one knows no leader yet.
+        if env.rng().below(4) == 0 {
+            drop(client);
+            client = new().await.expect("a socket");
+        }
+        let key = Bytes::from_static(KEYS[pick(env.rng().below(KEYS.len() as u64))].as_bytes());
+        let ended = match env.rng().below(20) {
+            0..=8 => client.get(key).await.map(drop),
+            9..=17 => {
+                let len = match env.rng().below(100) < large {
+                    true => (32 << 10) + pick(env.rng().below(96 << 10)),
+                    false => pick(env.rng().below(200)),
+                };
+                let mut value = format!("{:?}-{n}", env.node()).into_bytes();
+                value.resize(len.clamp(value.len(), MAX_VALUE_LEN), b'.');
+                client.put(key, value.into()).await
+            }
+            _ => client.delete(key).await,
+        };
+        if let Err(Failed::NotDone(_)) = ended {
+            tally(&shared).not_done.push((env.node(), n));
+        }
+        n += 1;
+        let share = u32::try_from(env.rng().below(100)).expect("small");
+        env.clock().sleep(think * share / 100).await;
+    }
+    tally(&shared).ended += 1;
+}
+
+fn pick(below: u64) -> usize {
+    usize::try_from(below).expect("small")
+}
+
+/// The nodes and the clients while a run goes on.
+struct Stage {
+    sim: Sim,
+    nodes: Vec<NodeId>,
+    configs: Vec<ServerConfig>,
+    /// The election timeout of the seed's file.
+    timeout: Duration,
+    rng: Pcg32,
+    seen: usize,
+    /// The node that led the users' range last.
+    leader: u64,
+    /// By client: when its last operation began, and whether it is a get.
+    begun: BTreeMap<u64, (Instant, bool)>,
+    /// By client's node: when the last operation began that has an answer.
+    answered: BTreeMap<NodeId, Instant>,
+    /// Whether a get went to that leader since this was set back.
+    asked: bool,
+    committed: BTreeMap<u64, u64>,
+    applied: BTreeMap<(u64, u64), u64>,
+    reached: BTreeMap<&'static str, u64>,
+}
+
+impl Stage {
+    fn at(&self, id: u64) -> NodeId {
+        self.nodes[pick(id - 1)]
+    }
+
+    fn start(&self, id: u64, founds: bool) {
+        let (env, config) = (
+            self.sim.env(self.at(id)),
+            self.configs[pick(id - 1)].clone(),
+        );
+        env.clone().spawn("node", async move {
+            if founds {
+                let made = env.fs().create_dir_all(&config.engine.dir).await;
+                made.expect("a directory");
+                let written = found_by(env.clone(), &config, Rules::Correct).await;
+                written.expect("the disk takes it");
+            }
+            founder(env, config, FOUNDING, Rules::Correct).await;
+        });
+    }
+
+    /// Goes on for `time`, and reads what was traced.
+    fn wait(&mut self, time: Duration) {
+        self.sim.run_for(time);
+        let fresh = self.sim.trace_from(self.seen);
+        self.seen += fresh.len();
+        for record in &fresh {
+            match &record.event {
+                TraceEvent::RaftLeader { server, range, .. } if *range == FIRST_USER_RANGE => {
+                    self.leader = *server;
+                }
+                TraceEvent::ClientInvoke { client, op, .. } => {
+                    let get = matches!(op, ClientOp::Get { .. });
+                    self.begun.insert(*client, (record.at, get));
+                }
+                TraceEvent::ClientSend { client, to, .. } if *to == self.leader => {
+                    self.asked |= self.begun.get(client).is_some_and(|&(_, get)| get);
+                }
+                TraceEvent::ClientReturn { client, .. } => {
+                    if let (Some(node), Some(&(at, _))) = (record.node, self.begun.get(client)) {
+                        self.answered.insert(node, at);
+                    }
+                }
+                TraceEvent::RaftCommit { range, index, .. } => {
+                    let most = self.committed.entry(*range).or_default();
+                    *most = (*most).max(*index);
+                }
+                TraceEvent::RaftApply {
+                    server,
+                    range,
+                    index,
+                    ..
+                }
+                | TraceEvent::RaftSnapshot {
+                    server,
+                    range,
+                    last_index: index,
+                    taken: false,
+                    ..
+                } => {
+                    let most = self.applied.entry((*server, *range)).or_default();
+                    *most = (*most).max(*index);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Waits until `done`, for `most` election timeouts at most, and says how long that took.
+    fn until(&mut self, most: u32, done: impl Fn(&Self) -> bool) -> Option<Duration> {
+        let from = self.sim.now();
+        while self.sim.now() < from + self.timeout * most {
+            if done(self) {
+                return Some(self.sim.now() - from);
+            }
+            self.wait(self.timeout / 10);
+        }
+        None
+    }
+
+    /// A time between `least` and `most` hundredths of an election timeout.
+    fn drawn(&mut self, least: u32, most: u32) -> Duration {
+        let more = self.rng.below(u64::from(most - least) + 1);
+        self.timeout * (least + u32::try_from(more).expect("small")) / 100
+    }
+
+    /// How long a node is away: in one of three times long enough that the others cut their logs past it.
+    fn away(&mut self) -> Duration {
+        match self.rng.below(3) {
+            0 => self.drawn(600, 1_200),
+            _ => self.drawn(20, 400),
+        }
+    }
+
+    /// One fault, from its beginning to its end. Two of three meet the node that leads.
+    fn fault(&mut self) {
+        let id = match self.rng.below(3) {
+            0 => 1 + self.rng.below(NODES),
+            _ => self.leader,
+        };
+        let node = self.at(id);
+        let what = match self.rng.below(9) {
+            0 | 1 => {
+                let away = self.away();
+                self.sim.crash(node);
+                self.wait(away);
+                self.sim.restart(node);
+                self.start(id, false);
+                "a node is killed"
+            }
+            2 => {
+                let away = self.away();
+                let rest = self.all_but(node);
+                self.sim.partition(&[node], &rest);
+                self.wait(away);
+                self.sim.heal();
+                "a node is cut off"
+            }
+            3 => {
+                let next = self.rng.below(NODES - 1);
+                let other = self.at(1 + (id + next) % NODES);
+                let (from, to) = match self.rng.below(2) {
+                    0 => (node, other),
+                    _ => (other, node),
+                };
+                self.sim.block(from, to);
+                let away = self.drawn(100, 400);
+                self.wait(away);
+                self.sim.heal();
+                "a link is cut one way"
+            }
+            4 => {
+                let mut late = usual();
+                (late.p_drop, late.p_duplicate) = (0.2, 0.2);
+                late.delay_max += self.drawn(10, 100);
+                self.sim.set_net(late);
+                let away = self.drawn(100, 400);
+                self.wait(away);
+                self.sim.set_net(usual());
+                "packets are late"
+            }
+            _ => {
+                let (clock, deaf) = (self.rng.below(3) > 0, self.rng.below(3) > 0);
+                self.stands_still(node, clock, deaf);
+                match clock {
+                    true => "a machine stands still",
+                    false => "a process stands still",
+                }
+            }
+        };
+        *self.reached.entry(what).or_default() += 1;
+    }
+
+    /// The other nodes, and the clients.
+    fn all_but(&self, node: NodeId) -> Vec<NodeId> {
+        let clients = self.answered.keys().copied();
+        let all = self.nodes.iter().copied().chain(clients);
+        all.filter(|at| *at != node).collect()
+    }
+
+    /// `node` stands still for longer than an election, its clock too if `clock`. If it is `deaf`, that
+    /// begins while a get is on its way through it: the words of the two others that are under way to it are
+    /// late, and what they send from then on is lost, also for a while after it goes on. Clients reach it.
+    fn stands_still(&mut self, node: NodeId, clock: bool, deaf: bool) {
+        let others: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .copied()
+            .filter(|at| *at != node)
+            .collect();
+        if deaf {
+            self.asked = false;
+            let end = self.sim.now() + self.timeout * 2;
+            while !self.asked && self.sim.now() < end {
+                self.wait(Duration::from_millis(1));
+            }
+            let under_way = 2 + self.rng.below(16);
+            self.wait(Duration::from_millis(under_way));
+            for other in &others {
+                self.sim.hold_frames(*other, node);
+                self.sim.block(*other, node);
+            }
+        }
+        if clock {
+            self.sim.suspend(node);
+        } else {
+            self.sim.pause(node);
+        }
+        let still = self.drawn(200, 500);
+        self.wait(still);
+        self.sim.resume(node);
+        if deaf {
+            let longer = self.drawn(10, 90);
+            self.wait(longer);
+            self.sim.heal();
+            for other in &others {
+                self.sim.release_frames(*other, node);
+            }
+        }
+    }
+}
+
+/// What a run has shown.
+#[derive(Clone, Debug)]
+pub struct Report {
+    /// The run's seed.
+    pub seed: u64,
+    /// What the file of each node said.
+    pub file: Settings,
+    /// What the run had that no file offers.
+    pub setup: Setup,
+    /// How often the run came to each thing that it is about, the faults among them.
+    pub reached: BTreeMap<&'static str, u64>,
+    /// How long after the last fault every client had an answer to an operation that it began after it.
+    pub answered: Option<Duration>,
+    /// How long after that the three replicas of every range were level, with no client asking.
+    pub level: Option<Duration>,
+    /// The longest that a log stayed above four times its bounds with something to cut, on a node that ran.
+    pub over: Duration,
+    /// The most reads that waited for their round in one range of a node.
+    pub waiting: u64,
+    /// The writes that a client called not done and that took effect.
+    pub done_after_all: Vec<(u64, u64)>,
+    /// What was traced.
+    pub records: Vec<TraceRecord>,
+}
+
+/// Runs `seed`.
+///
+/// # Panics
+///
+/// If the settings do not fit, which [`file()`] makes impossible.
+#[must_use]
+pub fn run(seed: u64, setup: Setup) -> Report {
+    let file = file(seed);
+    let timeout = Duration::from_millis(file.election_timeout_ms);
+    let mut rng = moirae_sched::stream(seed, "own-faults");
+    let mut config = SimConfig::new(seed);
+    config.lean = crate::lean::chosen();
+    config.net = usual();
+    config.fs.latency_min = Duration::from_micros(100);
+    config.fs.latency_max = Duration::from_millis(2);
+    config.run_length_hint = SimConfig::run_length_hint_for(7, timeout * 40);
+    let mut sim = Sim::with_panic_decoder(config, &ananke_shard::frame::studio);
+    let nodes: Vec<NodeId> = (0..NODES).map(|_| sim.add_node()).collect();
+    let configs = (1..=NODES).map(|id| {
+        let own = Settings {
+            id: ServerId(id),
+            listen: addr(id),
+            ..file.clone()
+        };
+        let mut config = own.server_config().expect("the settings fit");
+        config.raft.variants = setup.variants;
+        config.lease_reads = setup.lease_reads;
+        config
+    });
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    let large = [2, 10, 30][pick(rng.below(3))];
+    let mut answered = BTreeMap::new();
+    for i in 0..CLIENTS {
+        let node = sim.add_node();
+        answered.insert(node, Instant::ZERO);
+        let config = ClientConfig {
+            patience: timeout * 10,
+            named: true,
+            ..ClientConfig::new(addr(10 + i as u64), file.cluster.nodes.clone())
+        };
+        let env = sim.env(node);
+        let work = client(env.clone(), config, large, timeout / 5, shared.clone());
+        env.spawn("client", work);
+    }
+    let mut stage = Stage {
+        nodes,
+        configs: configs.collect(),
+        timeout,
+        seen: 0,
+        leader: 1,
+        begun: BTreeMap::new(),
+        answered,
+        asked: false,
+        committed: BTreeMap::new(),
+        applied: BTreeMap::new(),
+        reached: BTreeMap::new(),
+        rng,
+        sim,
+    };
+    (1..=NODES).for_each(|id| stage.start(id, true));
+    stage.wait(timeout * 4);
+    for _ in 0..4 + stage.rng.below(3) {
+        let quiet = stage.drawn(10, 250);
+        stage.wait(quiet);
+        stage.fault();
+    }
+    let healed = stage.sim.now();
+    let answered = stage.until(ANSWERS, |stage| {
+        stage.answered.values().all(|began| *began >= healed)
+    });
+    tally(&shared).stop = true;
+    let level = stage.until(LEVELS, |stage| {
+        let has = |id, range, index| stage.applied.get(&(id, range)) == Some(index);
+        let mut ranges = stage.committed.iter();
+        tally(&shared).ended == CLIENTS
+            && ranges.all(|(range, index)| (1..=NODES).all(|id| has(id, *range, index)))
+    });
+    let records = stage.sim.trace();
+    let logs = Logs::of(&records, &stage.nodes, &file);
+    let mut reached = stage.reached;
+    count(&records, &mut reached);
+    *reached.entry("copies installed").or_default() += logs.installs;
+    let waiting = records.iter().filter_map(|record| match record.event {
+        TraceEvent::RaftReadsOutstanding { outstanding, .. } => Some(outstanding),
+        _ => None,
+    });
+    let not_done = std::mem::take(&mut tally(&shared).not_done);
+    Report {
+        seed,
+        file,
+        setup,
+        reached,
+        answered,
+        level,
+        over: logs.over,
+        waiting: waiting.max().unwrap_or(0),
+        done_after_all: done_after_all(&records, &not_done),
+        records,
+    }
+}
+
+/// How often the trace has each thing that the program's settings change.
+fn count(records: &[TraceRecord], reached: &mut BTreeMap<&'static str, u64>) {
+    for record in records {
+        let what = match record.event {
+            TraceEvent::RaftLeader { range, .. } if range == FIRST_USER_RANGE => "elections",
+            TraceEvent::RaftRead { lease: false, .. } => "reads by a round",
+            TraceEvent::RaftRead { lease: true, .. } => "reads by a lease",
+            TraceEvent::RaftCompacted { range, .. } if range == FIRST_USER_RANGE => "cuts",
+            TraceEvent::RaftSnapshot { taken: true, .. } => "copies taken",
+            TraceEvent::MemtableFlushed { .. } => "flushes",
+            _ => continue,
+        };
+        *reached.entry(what).or_default() += 1;
+    }
+}
+
+/// The writes among `not_done` of which an entry took effect: the client's number and the write's.
+fn done_after_all(records: &[TraceRecord], not_done: &[(NodeId, usize)]) -> Vec<(u64, u64)> {
+    let mut begun: BTreeMap<NodeId, Vec<(u64, u64)>> = BTreeMap::new();
+    let mut sent = BTreeMap::new();
+    let mut entries = BTreeMap::new();
+    let mut effects = Vec::new();
+    for record in records {
+        match (&record.event, record.node) {
+            (TraceEvent::ClientInvoke { client, seq, .. }, Some(node)) => {
+                begun.entry(node).or_default().push((*client, *seq));
+            }
+            (
+                TraceEvent::ClientSend {
+                    client,
+                    seq,
+                    invoked,
+                    ..
+                },
+                _,
+            ) => {
+                sent.insert((*client, *seq), (*client, *invoked));
+            }
+            (
+                TraceEvent::RaftProposed {
+                    range,
+                    client,
+                    seq,
+                    index,
+                    term,
+                    ..
+                },
+                _,
+            ) => {
+                if let Some(op) = sent.get(&(*client, *seq)) {
+                    entries.insert((*range, *index, *term), *op);
+                }
+            }
+            (
+                TraceEvent::RaftApply {
+                    range,
+                    index,
+                    entry_term,
+                    effect: ApplyEffect::Applied,
+                    ..
+                },
+                _,
+            ) => effects.push((*range, *index, *entry_term)),
+            _ => {}
+        }
+    }
+    let called = not_done.iter().map(|(node, n)| begun[node][*n]);
+    let took: Vec<_> = effects.iter().filter_map(|at| entries.get(at)).collect();
+    called.filter(|op| took.contains(&op)).collect()
+}
+
+/// One log, as the trace shows it.
+#[derive(Debug, Default)]
+struct Log {
+    cut: u64,
+    applied: u64,
+    /// By index: what the entry counts at least. Its command is a little longer than the key and the value.
+    held: BTreeMap<u64, u64>,
+    bytes: u64,
+    /// Since when it has been above four times its bounds with something to cut.
+    over: Option<Instant>,
+}
+
+/// What a trace says of the logs of the three nodes.
+#[derive(Debug, Default)]
+struct Logs {
+    over: Duration,
+    /// How many copies replaced a log that ended before them.
+    installs: u64,
+}
+
+impl Logs {
+    fn of(records: &[TraceRecord], nodes: &[NodeId], file: &Settings) -> Self {
+        let most = (
+            STREAM_ROOM * file.snapshot_threshold,
+            STREAM_ROOM * (file.log_mib << 20),
+        );
+        let mut sizes = Sizes::of(records);
+        let mut all = Self::default();
+        let mut logs: BTreeMap<(u64, u64), Log> = BTreeMap::new();
+        for record in records {
+            let node = match record.event {
+                TraceEvent::NodeCrashed { node }
+                | TraceEvent::NodePaused { node }
+                | TraceEvent::NodeResumed { node } => node,
+                _ => {
+                    all.step(record, &mut logs, &mut sizes, most);
+                    continue;
+                }
+            };
+            // A node that stands still or is down cuts nothing, and what it had not synced is gone.
+            let Some(id) = nodes.iter().position(|at| *at == node) else {
+                continue;
+            };
+            for ((_, _), log) in logs.iter_mut().filter(|((of, _), _)| *of == id as u64 + 1) {
+                if let Some(since) = log.over.take() {
+                    all.over = all.over.max(record.at - since);
+                }
+                match record.event {
+                    TraceEvent::NodeCrashed { .. } => {
+                        log.held.clear();
+                        log.bytes = 0;
+                    }
+                    TraceEvent::NodeResumed { .. } => log.look(record.at, most),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(end) = records.last().map(|record| record.at) {
+            for since in logs.values().filter_map(|log| log.over) {
+                all.over = all.over.max(end - since);
+            }
+        }
+        all
+    }
+
+    fn step(
+        &mut self,
+        record: &TraceRecord,
+        logs: &mut BTreeMap<(u64, u64), Log>,
+        sizes: &mut Sizes,
+        most: (u64, u64),
+    ) {
+        let (key, cut) = match record.event {
+            TraceEvent::RaftAppend {
+                server,
+                range,
+                index,
+                entry_term,
+                ..
+            } => {
+                let log = logs.entry((server, range)).or_default();
+                let size = sizes.entries.get(&(range, index, entry_term));
+                let size = ENTRY_COST + size.copied().unwrap_or(0);
+                log.bytes = log.bytes + size - log.held.insert(index, size).unwrap_or(0);
+                ((server, range), None)
+            }
+            TraceEvent::RaftTruncate {
+                server,
+                range,
+                from_index,
+                ..
+            } => {
+                let log = logs.entry((server, range)).or_default();
+                let gone = log.held.split_off(&from_index);
+                log.bytes -= gone.values().sum::<u64>();
+                ((server, range), None)
+            }
+            TraceEvent::RaftApply {
+                server,
+                range,
+                index,
+                ..
+            } => {
+                logs.entry((server, range)).or_default().applied = index;
+                ((server, range), None)
+            }
+            TraceEvent::RaftCompacted {
+                server,
+                range,
+                through,
+            } => ((server, range), Some(through)),
+            TraceEvent::RaftSnapshot {
+                server,
+                range,
+                last_index,
+                taken: false,
+                ..
+            } => {
+                let log = logs.entry((server, range)).or_default();
+                let last = log.held.keys().last().copied().unwrap_or(log.cut);
+                // A start states its last record again, and what it states ends where the log did.
+                self.installs += u64::from(last_index > last.max(log.applied));
+                ((server, range), Some(last_index))
+            }
+            _ => return,
+        };
+        let log = logs.entry(key).or_default();
+        if let Some(through) = cut {
+            let kept = log.held.split_off(&(through + 1));
+            log.bytes = kept.values().sum();
+            log.held = kept;
+            log.cut = log.cut.max(through);
+            // What is above the bound behind a cut needs a cut of its own.
+            if let Some(since) = log.over.take() {
+                self.over = self.over.max(record.at - since);
+            }
+        }
+        log.look(record.at, most);
+    }
+}
+
+impl Log {
+    /// Looks whether the log is above `most`, entries and bytes, and has something to cut.
+    fn look(&mut self, now: Instant, most: (u64, u64)) {
+        let full = self.held.len() as u64 > most.0 || self.bytes > most.1;
+        if full && self.applied > self.cut {
+            self.over.get_or_insert(now);
+        } else {
+            self.over = None;
+        }
+    }
+}
+
+/// How many bytes of a key and a value each entry of a client has, by range, index and term.
+#[derive(Debug, Default)]
+struct Sizes {
+    entries: BTreeMap<(u64, u64, u64), u64>,
+}
+
+impl Sizes {
+    fn of(records: &[TraceRecord]) -> Self {
+        let mut ops = BTreeMap::new();
+        let mut sent = BTreeMap::new();
+        let mut sizes = Self::default();
+        for record in records {
+            match &record.event {
+                TraceEvent::ClientInvoke { client, seq, op } => {
+                    let size = match op {
+                        ClientOp::Put { key, value } => key.len() + value.len(),
+                        _ => 0,
+                    };
+                    ops.insert((*client, *seq), size as u64);
+                }
+                TraceEvent::ClientSend {
+                    client,
+                    seq,
+                    invoked,
+                    ..
+                } => {
+                    let size = ops.get(&(*client, *invoked)).copied();
+                    sent.insert((*client, *seq), size.unwrap_or(0));
+                }
+                TraceEvent::RaftProposed {
+                    range,
+                    client,
+                    seq,
+                    index,
+                    term,
+                    ..
+                } => {
+                    let size = sent.get(&(*client, *seq)).copied();
+                    sizes
+                        .entries
+                        .insert((*range, *index, *term), size.unwrap_or(0));
+                }
+                _ => {}
+            }
+        }
+        sizes
+    }
+}
+
+impl Report {
+    /// The figures of the run, in one line.
+    #[must_use]
+    pub fn figures(&self) -> String {
+        let Settings {
+            election_timeout_ms: timeout,
+            snapshot_threshold: entries,
+            log_mib: log,
+            memtable_mib: memtable,
+            ..
+        } = &self.file;
+        let in_timeouts =
+            |time: Option<Duration>| time.map(|time| time.as_millis() * 10 / u128::from(*timeout));
+        format!(
+            "seed {}: {timeout} ms, {entries} entries, log {log} MiB, memtable {memtable} MiB; answers after \
+             {:?} and level after {:?} tenths of a timeout; over for {:?}; {} reads waited; {:?}",
+            self.seed,
+            in_timeouts(self.answered),
+            in_timeouts(self.level),
+            self.over,
+            self.waiting,
+            self.reached
+        )
+    }
+
+    /// What has to hold on every run.
+    ///
+    /// # Errors
+    ///
+    /// The first violation, with the figures of the run.
+    pub fn check(&self) -> Result<(), String> {
+        let fail = |what: String| Err(format!("{what}: {}", self.figures()));
+        crate::raft_checks(&self.records, NODES, self.setup.variants).or_else(fail)?;
+        ananke_shard::invariants::all(&self.records).or_else(fail)?;
+        let history = lin::History::from_trace(&self.records);
+        lin::check(&history).or_else(|violation| fail(violation.to_string()))?;
+        if let Some((client, seq)) = self.done_after_all.first() {
+            return fail(format!(
+                "client {client} was told that its write {seq} is not done, and it took effect"
+            ));
+        }
+        let timeout = Duration::from_millis(self.file.election_timeout_ms);
+        if self.over > timeout {
+            return fail("a log stayed above four times its bounds".to_owned());
+        }
+        if self.waiting > self.most_reads() {
+            return fail("more reads waited than the setting allows".to_owned());
+        }
+        if self.answered.is_none() {
+            return fail("a client has no answer after the last fault".to_owned());
+        }
+        if self.level.is_none() {
+            return fail("the three replicas did not end level".to_owned());
+        }
+        Ok(())
+    }
+
+    /// How many reads may wait in one range of a node of this run.
+    fn most_reads(&self) -> u64 {
+        let config = self.file.server_config().expect("the settings fit");
+        config.reads_outstanding as u64
+    }
+}
