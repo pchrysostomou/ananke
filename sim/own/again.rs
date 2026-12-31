@@ -32,6 +32,8 @@ use super::{KEYS, NODES, addr, client_addr, file, pick, usual};
 use crate::identity::{FOUNDING, found_by, founder};
 use crate::{lin, tally};
 
+pub mod resized;
+
 /// The node that loses its engine.
 const REBUILT: u64 = 3;
 /// The clients of a run.
@@ -104,6 +106,39 @@ impl Seen {
             }
         }
     }
+}
+
+/// `node` goes down for three times `timeout`, its engine is damaged, and it starts again.
+fn loses_its_engine(
+    sim: &mut Sim,
+    node: NodeId,
+    config: &ServerConfig,
+    timeout: Duration,
+    rules: Variant,
+) {
+    sim.crash(node);
+    sim.run_for(timeout * 3);
+    sim.restart(node);
+    let (env, config) = (sim.env(node), config.clone());
+    env.clone().spawn("node", async move {
+        let current = config.engine.dir.join("CURRENT");
+        let current = env.fs().open(&current, OpenOptions::new().write(true));
+        let current = current.await.expect("the engine has one");
+        let garbled = Bytes::from_static(b"nothing that an engine wrote");
+        current.write_at(0, garbled).await.expect("written");
+        current.sync().await.expect("synced");
+        founder(env, config, FOUNDING, rules).await;
+    });
+}
+
+/// What has to hold of any trace of such a run.
+fn holds(records: &[TraceRecord]) -> Result<(), String> {
+    crate::raft_checks(records, NODES, Variants::default())?;
+    ananke_shard::invariants::all(records)?;
+    no_vote_after_a_loss(crate::traced(records))?;
+    votes_again_behind_a_fence(crate::traced(records))?;
+    let history = lin::History::from_trace(records);
+    lin::check(&history).map_err(|violation| violation.to_string())
 }
 
 /// What came of a run.
@@ -189,20 +224,8 @@ pub fn run(seed: u64, rules: Variant) -> Report {
     });
     sim.run_for(timeout * 10);
 
-    let at = nodes[pick(REBUILT - 1)];
-    sim.crash(at);
-    sim.run_for(timeout * 3);
-    sim.restart(at);
-    let (env, config) = (sim.env(at), configs[pick(REBUILT - 1)].clone());
-    env.clone().spawn("node", async move {
-        let current = config.engine.dir.join("CURRENT");
-        let current = env.fs().open(&current, OpenOptions::new().write(true));
-        let current = current.await.expect("the engine has one");
-        let garbled = Bytes::from_static(b"nothing that an engine wrote");
-        current.write_at(0, garbled).await.expect("written");
-        current.sync().await.expect("synced");
-        founder(env, config, FOUNDING, rules).await;
-    });
+    let lost = &configs[pick(REBUILT - 1)];
+    loses_its_engine(&mut sim, nodes[pick(REBUILT - 1)], lost, timeout, rules);
     let settled = until(&mut sim, &mut seen, &|seen| {
         seen.leaders
             .keys()
@@ -286,12 +309,7 @@ impl Report {
     pub fn check(&self) -> Result<(), String> {
         let fail = |what: String| Err(format!("{what}: {}", self.figures()));
         let records = &self.records;
-        crate::raft_checks(records, NODES, Variants::default()).or_else(fail)?;
-        ananke_shard::invariants::all(records).or_else(fail)?;
-        no_vote_after_a_loss(crate::traced(records)).or_else(fail)?;
-        votes_again_behind_a_fence(crate::traced(records)).or_else(fail)?;
-        let history = lin::History::from_trace(records);
-        lin::check(&history).or_else(|violation| fail(violation.to_string()))?;
+        holds(records).or_else(fail)?;
         let lost = |record: &TraceRecord| {
             matches!(
                 &record.event,
