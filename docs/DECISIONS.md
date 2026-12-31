@@ -54873,8 +54873,8 @@ check asked for both sets. Now it forgets the configuration with the store (run 
   word with its own committed fence behind it (run 52986010958). 42,202 leaders needed the votes of such stores, and 311
   late answers of a lost store came after the next one's. The group went on after each (run 52984150512).
 - *They leave out* snapshots, compaction, splits and placeholders: an install on a told store has directed tests alone.
-  They lose a store only while at most a minority is silent. Without that limit 500,000 were as safe, and the 105,596
-  groups that ended without a majority of votes stood still (run 52993933422).
+  They lose a store only while at most a minority is silent. Without that limit 500,000 were as safe; 105,596 of them
+  ended with more than a minority silent, and what became of those was not asked (run 52993933422).
 - *Broken ways.* Of these 500,000 schedules 48,146 catch the word before the commit, 25,461 one fence for a server and
   1,047 the word before the store holds its fence (run 52984150512). None catches a store that forgets its promise at a
   start: beside no lease that held was there a later leader. The directed test shows the stale read (run 52987488509).
