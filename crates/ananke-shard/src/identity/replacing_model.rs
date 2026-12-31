@@ -671,6 +671,11 @@ impl World {
                 !of(node).any(|it| it.disk.store == to)
             }
             Waits::Answer(node) => of(node).next().is_none(),
+            // The order ends: both others have blank disks.
+            Waits::NoCluster => {
+                let mut all = self.machines.iter().filter(|it| !it.ended);
+                !all.any(|it| it.node != machine.node && it.disk.store != 0)
+            }
             Waits::NoMember(node) => !of(node).any(|it| it.disk.member),
             Waits::OldStore(node) => {
                 let listed = newest(node).map(|(_, store)| store);
@@ -761,16 +766,28 @@ fn no_order_of_events_gives_one_place_to_two_stores() {
         ("typed again, a lost disk", scene(ONE, 2, 1, 3), 600),
         ("the word, a lost disk", word(scene(ONE, 2, 1, 3)), 9_000),
         ("two machines", scene(TWO_MACHINES, 1, 0, 3), 1_700),
-        ("two machines, a lost disk", scene(TWO_MACHINES, 1, 1, 3), 1),
+        (
+            "two machines, a lost disk",
+            scene(TWO_MACHINES, 1, 1, 3),
+            72_000,
+        ),
         ("two orders", scene(TWO_ORDERS, 1, 0, 3), 400),
-        ("two orders, a lost disk", scene(TWO_ORDERS, 1, 1, 3), 1),
+        (
+            "two orders, a lost disk",
+            scene(TWO_ORDERS, 1, 1, 3),
+            40_000,
+        ),
         ("two orders, two lost disks", scene(TWO_ORDERS, 1, 2, 3), 1),
         (
             "two orders, the word",
             word(scene(TWO_ORDERS, 1, 0, 3)),
             1_800,
         ),
-        ("two orders, one at two machines", scene(BOTH, 1, 0, 3), 1),
+        (
+            "two orders, one at two machines",
+            scene(BOTH, 1, 0, 3),
+            112_000,
+        ),
     ] {
         let seen = explore(&scene);
         println!("{name}: {seen:?}");
