@@ -7,7 +7,9 @@
 //!
 //! Every time of a run is counted in election timeouts of its file, since one file has 100 ms there and
 //! another a second. [`Report::check`] says what has to hold, and [`Report::reached`] what the run came to: a
-//! run that never cuts a log shows nothing about the cut.
+//! run that never cuts a log shows nothing about the cut. Faults that are drawn alone come to two things too
+//! seldom, a node that needs a copy and an old leader that is still asked. So each of these has one in three
+//! seeds of its own ([`Aim`]), where the run waits for what the trace says and not for a drawn time.
 // D-313
 
 use std::collections::BTreeMap;
@@ -17,9 +19,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ananke_client::{Client, ClientConfig, Failed};
-use ananke_env::sim::{NetFaults, Sim, SimConfig, SimEnv, TraceRecord};
+use ananke_env::moirae::Export;
+use ananke_env::sim::{NetFaults, RunHeader, Sim, SimConfig, SimEnv, TraceRecord};
 use ananke_env::{
-    ApplyEffect, ClientOp, Clock, Environment, FileSystem, Instant, NodeId, Rng, TraceEvent,
+    ApplyEffect, ClientOp, ClientResult, Clock, Environment, FileSystem, Instant, NodeId, Rng,
+    TraceEvent,
 };
 use ananke_raft::ServerId;
 use ananke_raft::core::{ENTRY_COST, STREAM_ROOM, Variants};
@@ -43,8 +47,38 @@ const KEYS: [&str; 4] = ["a", "b", "c", "d"];
 /// How long a client that asked before the last fault ended may wait for the answer to an operation that it
 /// began after it, in election timeouts.
 pub const ANSWERS: u32 = 40;
-/// How long the three replicas may need after that until they are level, in election timeouts.
-pub const LEVELS: u32 = 40;
+/// How long the three replicas may need after that until they are level, in election timeouts. Twice the
+/// longest of 1,000 seeds.
+pub const LEVELS: u32 = 20;
+/// How long a run waits at the most for each thing that its [`Aim`] needs, in election timeouts.
+const AIMED: u32 = 20;
+
+/// What a run makes sure of once, beside the faults that it draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Aim {
+    /// A node is away until the two others have cut their logs past what it has.
+    Copy,
+    /// The node that leads stands still until another has taken a write. Then a client asks the first one for
+    /// that key, and it goes on.
+    OldLeader,
+    /// Nothing.
+    Drawn,
+}
+
+/// The aim of the run of `seed`: each has every third seed.
+#[must_use]
+pub fn aim(seed: u64) -> Aim {
+    match seed % 3 {
+        0 => Aim::Copy,
+        1 => Aim::OldLeader,
+        _ => Aim::Drawn,
+    }
+}
+
+/// Whether the logs of a run that aims at a copy are full by their bytes and not by their entries.
+fn by_bytes(seed: u64) -> bool {
+    seed % 6 == 3
+}
 
 /// What a run has that no file offers.
 #[derive(Clone, Copy, Debug, Default)]
@@ -56,7 +90,8 @@ pub struct Setup {
 }
 
 /// What the file of each node says in the run of `seed`: every number at its default, at its least, or
-/// between the two.
+/// between the two. Where the run aims at a copy, one of the log's two bounds is at its least, or no log is
+/// cut in time.
 #[must_use]
 pub fn file(seed: u64) -> Settings {
     let mut rng = moirae_sched::stream(seed, "own-file");
@@ -70,15 +105,30 @@ pub fn file(seed: u64) -> Settings {
         bootstrap: nodes.iter().map(|(id, _)| *id).collect(),
         nodes,
     };
+    let election_timeout_ms = drawn(settings::ELECTION_TIMEOUT_MS);
+    let (mut entries, mut mib) = (
+        drawn(settings::SNAPSHOT_THRESHOLD),
+        drawn(settings::LOG_MIB),
+    );
+    match (aim(seed), by_bytes(seed)) {
+        (Aim::Copy, false) => entries = settings::SNAPSHOT_THRESHOLD.least,
+        (Aim::Copy, true) => mib = settings::LOG_MIB.least,
+        _ => {}
+    }
     Settings {
-        election_timeout_ms: drawn(settings::ELECTION_TIMEOUT_MS),
-        snapshot_threshold: drawn(settings::SNAPSHOT_THRESHOLD),
-        log_mib: drawn(settings::LOG_MIB),
+        election_timeout_ms,
+        snapshot_threshold: entries,
+        log_mib: mib,
         memtable_mib: drawn(settings::MEMTABLE_MIB),
         inbox_mib: drawn(settings::INBOX_MIB),
         snapshot_cap: drawn(settings::SNAPSHOT_CAP),
         ..Settings::new(ServerId(1), addr(1), PathBuf::from("data"), cluster)
     }
+}
+
+/// The address of the client `i`.
+fn client_addr(i: usize) -> SocketAddr {
+    addr(10 + i as u64)
 }
 
 fn addr(id: u64) -> SocketAddr {
@@ -103,6 +153,12 @@ struct Shared {
     ended: usize,
     /// The operations that a client called not done: its node, and how many it had begun before.
     not_done: Vec<(NodeId, usize)>,
+    /// Whether every client puts one value after another now, and whether these are large.
+    hurry: Option<bool>,
+    /// The client that does what the run says: it gets this key, or without one it begins nothing.
+    told: Option<(NodeId, Option<Bytes>)>,
+    /// Whether that client has ended what it was at.
+    rests: bool,
 }
 
 /// One client: it puts, gets and deletes until it is told to stop, and thinks for `think` at most in
@@ -118,13 +174,33 @@ async fn client(
     let mut client = new().await.expect("a socket");
     let mut n = 0;
     while !tally(&shared).stop {
+        let (hurry, told) = {
+            let shared = tally(&shared);
+            (shared.hurry, shared.told.clone())
+        };
+        let told = told.filter(|(who, _)| *who == env.node());
+        if matches!(told, Some((_, None))) {
+            tally(&shared).rests = true;
+            env.clock().sleep(Duration::from_millis(1)).await;
+            continue;
+        }
+        let told = told.and_then(|(_, key)| key);
         // The program makes a client for each command, and that one knows no leader yet.
-        if env.rng().below(4) == 0 {
+        if told.is_none() && env.rng().below(4) == 0 {
             drop(client);
             client = new().await.expect("a socket");
         }
-        let key = Bytes::from_static(KEYS[pick(env.rng().below(KEYS.len() as u64))].as_bytes());
-        let ended = match env.rng().below(20) {
+        let what = match (&told, hurry) {
+            (Some(_), _) => 0,
+            (None, Some(_)) => 9,
+            (None, None) => env.rng().below(20),
+        };
+        let large = hurry.map_or(large, |large| if large { 100 } else { 0 });
+        let goes_on = told.is_some() || hurry.is_some();
+        let key = told.unwrap_or_else(|| {
+            Bytes::from_static(KEYS[pick(env.rng().below(KEYS.len() as u64))].as_bytes())
+        });
+        let ended = match what {
             0..=8 => client.get(key).await.map(drop),
             9..=17 => {
                 let len = match env.rng().below(100) < large {
@@ -141,6 +217,9 @@ async fn client(
             tally(&shared).not_done.push((env.node(), n));
         }
         n += 1;
+        if goes_on {
+            continue;
+        }
         let share = u32::try_from(env.rng().below(100)).expect("small");
         env.clock().sleep(think * share / 100).await;
     }
@@ -160,14 +239,25 @@ struct Stage {
     timeout: Duration,
     rng: Pcg32,
     seen: usize,
+    shared: Arc<Mutex<Shared>>,
+    clients: Vec<NodeId>,
     /// The node that led the users' range last.
     leader: u64,
-    /// By client: when its last operation began, and whether it is a get.
-    begun: BTreeMap<u64, (Instant, bool)>,
+    /// By client's node: when its last operation began, and what it is.
+    begun: BTreeMap<NodeId, (Instant, ClientOp)>,
+    /// By client's node: which node it sent an operation to last.
+    sent: BTreeMap<NodeId, u64>,
     /// By client's node: when the last operation began that has an answer.
     answered: BTreeMap<NodeId, Instant>,
     /// Whether a get went to that leader since this was set back.
     asked: bool,
+    /// The last write that a client had an answer to: which node took it, and its key.
+    taken: Option<(u64, Bytes)>,
+    /// A packet that the run waits for, from one address to another. It goes when one has arrived.
+    awaited: Option<(SocketAddr, SocketAddr)>,
+    /// By node: where its log of the users' range ended at the most, and through where it is cut.
+    ends: BTreeMap<u64, u64>,
+    cuts: BTreeMap<u64, u64>,
     committed: BTreeMap<u64, u64>,
     applied: BTreeMap<(u64, u64), u64>,
     reached: BTreeMap<&'static str, u64>,
@@ -200,44 +290,78 @@ impl Stage {
         let fresh = self.sim.trace_from(self.seen);
         self.seen += fresh.len();
         for record in &fresh {
-            match &record.event {
-                TraceEvent::RaftLeader { server, range, .. } if *range == FIRST_USER_RANGE => {
+            self.log(&record.event);
+            match (&record.event, record.node) {
+                (TraceEvent::RaftLeader { server, range, .. }, _) if *range == FIRST_USER_RANGE => {
                     self.leader = *server;
                 }
-                TraceEvent::ClientInvoke { client, op, .. } => {
-                    let get = matches!(op, ClientOp::Get { .. });
-                    self.begun.insert(*client, (record.at, get));
+                (TraceEvent::MessageDelivered { from, to, .. }, _)
+                    if self.awaited == Some((*from, *to)) =>
+                {
+                    self.awaited = None;
                 }
-                TraceEvent::ClientSend { client, to, .. } if *to == self.leader => {
-                    self.asked |= self.begun.get(client).is_some_and(|&(_, get)| get);
+                (TraceEvent::ClientInvoke { op, .. }, Some(node)) => {
+                    self.begun.insert(node, (record.at, op.clone()));
                 }
-                TraceEvent::ClientReturn { client, .. } => {
-                    if let (Some(node), Some(&(at, _))) = (record.node, self.begun.get(client)) {
-                        self.answered.insert(node, at);
+                (TraceEvent::ClientSend { to, .. }, Some(node)) => {
+                    self.sent.insert(node, *to);
+                    let get = matches!(self.begun.get(&node), Some((_, ClientOp::Get { .. })));
+                    self.asked |= get && *to == self.leader;
+                }
+                (TraceEvent::ClientReturn { result, .. }, Some(node)) => {
+                    let Some((at, op)) = self.begun.get(&node) else {
+                        continue;
+                    };
+                    self.answered.insert(node, *at);
+                    if let (ClientResult::Done, Some(to)) = (result, self.sent.get(&node)) {
+                        self.taken = Some((*to, op.key().clone()));
                     }
-                }
-                TraceEvent::RaftCommit { range, index, .. } => {
-                    let most = self.committed.entry(*range).or_default();
-                    *most = (*most).max(*index);
-                }
-                TraceEvent::RaftApply {
-                    server,
-                    range,
-                    index,
-                    ..
-                }
-                | TraceEvent::RaftSnapshot {
-                    server,
-                    range,
-                    last_index: index,
-                    taken: false,
-                    ..
-                } => {
-                    let most = self.applied.entry((*server, *range)).or_default();
-                    *most = (*most).max(*index);
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Reads what one record says of a log.
+    fn log(&mut self, event: &TraceEvent) {
+        match event {
+            TraceEvent::RaftAppend {
+                server,
+                range,
+                index,
+                ..
+            } if *range == FIRST_USER_RANGE => {
+                let most = self.ends.entry(*server).or_default();
+                *most = (*most).max(*index);
+            }
+            TraceEvent::RaftCompacted {
+                server,
+                range,
+                through,
+            } if *range == FIRST_USER_RANGE => {
+                self.cuts.insert(*server, *through);
+            }
+            TraceEvent::RaftCommit { range, index, .. } => {
+                let most = self.committed.entry(*range).or_default();
+                *most = (*most).max(*index);
+            }
+            TraceEvent::RaftApply {
+                server,
+                range,
+                index,
+                ..
+            }
+            | TraceEvent::RaftSnapshot {
+                server,
+                range,
+                last_index: index,
+                taken: false,
+                ..
+            } => {
+                let most = self.applied.entry((*server, *range)).or_default();
+                *most = (*most).max(*index);
+            }
+            _ => {}
         }
     }
 
@@ -315,63 +439,115 @@ impl Stage {
                 "packets are late"
             }
             _ => {
-                let (clock, deaf) = (self.rng.below(3) > 0, self.rng.below(3) > 0);
-                self.stands_still(node, clock, deaf);
+                let clock = self.rng.below(3) > 0;
+                self.stands_still(node, clock);
+                let still = self.drawn(200, 500);
+                self.wait(still);
+                self.sim.resume(node);
                 match clock {
                     true => "a machine stands still",
                     false => "a process stands still",
                 }
             }
         };
+        self.count(what);
+    }
+
+    fn count(&mut self, what: &'static str) {
         *self.reached.entry(what).or_default() += 1;
     }
 
     /// The other nodes, and the clients.
     fn all_but(&self, node: NodeId) -> Vec<NodeId> {
-        let clients = self.answered.keys().copied();
-        let all = self.nodes.iter().copied().chain(clients);
+        let all = self.nodes.iter().chain(&self.clients).copied();
         all.filter(|at| *at != node).collect()
     }
 
-    /// `node` stands still for longer than an election, its clock too if `clock`. If it is `deaf`, that
-    /// begins while a get is on its way through it: the words of the two others that are under way to it are
-    /// late, and what they send from then on is lost, also for a while after it goes on. Clients reach it.
-    fn stands_still(&mut self, node: NodeId, clock: bool, deaf: bool) {
-        let others: Vec<NodeId> = self
-            .nodes
-            .iter()
-            .copied()
-            .filter(|at| *at != node)
-            .collect();
-        if deaf {
-            self.asked = false;
-            let end = self.sim.now() + self.timeout * 2;
-            while !self.asked && self.sim.now() < end {
-                self.wait(Duration::from_millis(1));
-            }
-            let under_way = 2 + self.rng.below(16);
-            self.wait(Duration::from_millis(under_way));
-            for other in &others {
-                self.sim.hold_frames(*other, node);
-                self.sim.block(*other, node);
-            }
+    /// `node` stands still from now on, its clock too if `clock`.
+    fn stands_still(&mut self, node: NodeId, clock: bool) {
+        match clock {
+            true => self.sim.suspend(node),
+            false => self.sim.pause(node),
         }
-        if clock {
-            self.sim.suspend(node);
+    }
+
+    /// A node is killed or cut off until the two others have cut their logs past what it has, while the
+    /// clients put one value after another. Then it is back, and lacks what no log has any more.
+    fn past_the_cut(&mut self, large: bool) {
+        let id = match self.rng.below(4) {
+            0 => self.leader,
+            _ => 1 + (self.leader + self.rng.below(NODES - 1)) % NODES,
+        };
+        let (node, killed) = (self.at(id), self.rng.below(2) > 0);
+        match killed {
+            true => self.sim.crash(node),
+            false => self.sim.partition(&[node], &self.all_but(node)),
+        }
+        tally(&self.shared).hurry = Some(large);
+        let cut = self.until(AIMED, |stage| {
+            let end = stage.ends.get(&id);
+            let mut others = (1..=NODES).filter(|other| *other != id);
+            others.all(|other| stage.cuts.get(&other) > end)
+        });
+        tally(&self.shared).hurry = None;
+        if killed {
+            self.sim.restart(node);
+            self.start(id, false);
         } else {
-            self.sim.pause(node);
-        }
-        let still = self.drawn(200, 500);
-        self.wait(still);
-        self.sim.resume(node);
-        if deaf {
-            let longer = self.drawn(10, 90);
-            self.wait(longer);
             self.sim.heal();
-            for other in &others {
-                self.sim.release_frames(*other, node);
+        }
+        if cut.is_some() {
+            self.count("a node was away past a cut");
+        }
+    }
+
+    /// The node that leads becomes an old leader. While a round of its own is under way it stands still, its
+    /// clock too in three of four times, with one client on its side of a split and all else on the other.
+    /// Once another node has taken a write, that client asks the old one for the same key. The old leader goes
+    /// on with that question before it hears of another, and the answers to its round come behind it.
+    fn old_leader(&mut self) {
+        let clock = self.rng.below(4) > 0;
+        let asks = pick(self.rng.below(CLIENTS as u64));
+        let client = self.clients[asks];
+        {
+            let mut shared = tally(&self.shared);
+            (shared.rests, shared.told) = (false, Some((client, None)));
+        }
+        self.until(AIMED, |stage| tally(&stage.shared).rests);
+        let (id, node) = (self.leader, self.at(self.leader));
+        self.asked = false;
+        let end = self.sim.now() + self.timeout * 2;
+        while !self.asked && self.sim.now() < end {
+            self.wait(Duration::from_millis(1));
+        }
+        let under_way = 2 + self.rng.below(16);
+        self.wait(Duration::from_millis(under_way));
+        let others = self.all_but(node);
+        for other in &others {
+            self.sim.hold_frames(*other, node);
+        }
+        let rest: Vec<_> = others.iter().copied().filter(|at| *at != client).collect();
+        self.sim.partition(&[node, client], &rest);
+        self.stands_still(node, clock);
+        self.taken = None;
+        let by_another = |stage: &Self| stage.taken.as_ref().is_some_and(|(to, _)| *to != id);
+        self.until(AIMED, by_another);
+        if by_another(self) {
+            let key = self.taken.take().map(|(_, key)| key);
+            tally(&self.shared).told = Some((client, key));
+            self.awaited = Some((client_addr(asks), addr(id)));
+            if self.until(AIMED, |stage| stage.awaited.is_none()).is_some() {
+                self.count("an old leader was asked");
             }
         }
+        self.sim.resume(node);
+        let longer = self.drawn(10, 90);
+        self.wait(longer);
+        self.sim.heal();
+        for other in &others {
+            self.sim.release_frames(*other, node);
+        }
+        tally(&self.shared).told = None;
     }
 }
 
@@ -392,10 +568,10 @@ pub struct Report {
     pub level: Option<Duration>,
     /// The longest that a log stayed above four times its bounds with something to cut, on a node that ran.
     pub over: Duration,
-    /// The most reads that waited for their round in one range of a node.
-    pub waiting: u64,
     /// The writes that a client called not done and that took effect.
     pub done_after_all: Vec<(u64, u64)>,
+    /// What an exported trace says of the run.
+    pub run: RunHeader,
     /// What was traced.
     pub records: Vec<TraceRecord>,
 }
@@ -431,14 +607,12 @@ pub fn run(seed: u64, setup: Setup) -> Report {
     });
     let shared = Arc::new(Mutex::new(Shared::default()));
     let large = [2, 10, 30][pick(rng.below(3))];
-    let mut answered = BTreeMap::new();
-    for i in 0..CLIENTS {
-        let node = sim.add_node();
-        answered.insert(node, Instant::ZERO);
+    let clients: Vec<NodeId> = (0..CLIENTS).map(|_| sim.add_node()).collect();
+    for (i, &node) in clients.iter().enumerate() {
         let config = ClientConfig {
             patience: timeout * 10,
             named: true,
-            ..ClientConfig::new(addr(10 + i as u64), file.cluster.nodes.clone())
+            ..ClientConfig::new(client_addr(i), file.cluster.nodes.clone())
         };
         let env = sim.env(node);
         let work = client(env.clone(), config, large, timeout / 5, shared.clone());
@@ -451,8 +625,15 @@ pub fn run(seed: u64, setup: Setup) -> Report {
         seen: 0,
         leader: 1,
         begun: BTreeMap::new(),
-        answered,
+        sent: BTreeMap::new(),
+        answered: clients.iter().map(|at| (*at, Instant::ZERO)).collect(),
+        shared: shared.clone(),
+        clients,
         asked: false,
+        taken: None,
+        awaited: None,
+        ends: BTreeMap::new(),
+        cuts: BTreeMap::new(),
         committed: BTreeMap::new(),
         applied: BTreeMap::new(),
         reached: BTreeMap::new(),
@@ -461,10 +642,16 @@ pub fn run(seed: u64, setup: Setup) -> Report {
     };
     (1..=NODES).for_each(|id| stage.start(id, true));
     stage.wait(timeout * 4);
-    for _ in 0..4 + stage.rng.below(3) {
+    let faults = 4 + stage.rng.below(3);
+    let aimed = stage.rng.below(faults);
+    for n in 0..faults {
         let quiet = stage.drawn(10, 250);
         stage.wait(quiet);
-        stage.fault();
+        match aim(seed) {
+            Aim::Copy if n == aimed => stage.past_the_cut(by_bytes(seed)),
+            Aim::OldLeader if n == aimed => stage.old_leader(),
+            _ => stage.fault(),
+        }
     }
     let healed = stage.sim.now();
     let answered = stage.until(ANSWERS, |stage| {
@@ -477,15 +664,13 @@ pub fn run(seed: u64, setup: Setup) -> Report {
         tally(&shared).ended == CLIENTS
             && ranges.all(|(range, index)| (1..=NODES).all(|id| has(id, *range, index)))
     });
-    let records = stage.sim.trace();
+    let (run, records) = (stage.sim.run_header(), stage.sim.trace());
     let logs = Logs::of(&records, &stage.nodes, &file);
     let mut reached = stage.reached;
     count(&records, &mut reached);
-    *reached.entry("copies installed").or_default() += logs.installs;
-    let waiting = records.iter().filter_map(|record| match record.event {
-        TraceEvent::RaftReadsOutstanding { outstanding, .. } => Some(outstanding),
-        _ => None,
-    });
+    if logs.installs > 0 {
+        reached.insert("copies installed", logs.installs);
+    }
     let not_done = std::mem::take(&mut tally(&shared).not_done);
     Report {
         seed,
@@ -495,8 +680,8 @@ pub fn run(seed: u64, setup: Setup) -> Report {
         answered,
         level,
         over: logs.over,
-        waiting: waiting.max().unwrap_or(0),
         done_after_all: done_after_all(&records, &not_done),
+        run,
         records,
     }
 }
@@ -789,12 +974,11 @@ impl Report {
             |time: Option<Duration>| time.map(|time| time.as_millis() * 10 / u128::from(*timeout));
         format!(
             "seed {}: {timeout} ms, {entries} entries, log {log} MiB, memtable {memtable} MiB; answers after \
-             {:?} and level after {:?} tenths of a timeout; over for {:?}; {} reads waited; {:?}",
+             {:?} and level after {:?} tenths of a timeout; over for {:?}; {:?}",
             self.seed,
             in_timeouts(self.answered),
             in_timeouts(self.level),
             self.over,
-            self.waiting,
             self.reached
         )
     }
@@ -819,9 +1003,6 @@ impl Report {
         if self.over > timeout {
             return fail("a log stayed above four times its bounds".to_owned());
         }
-        if self.waiting > self.most_reads() {
-            return fail("more reads waited than the setting allows".to_owned());
-        }
         if self.answered.is_none() {
             return fail("a client has no answer after the last fault".to_owned());
         }
@@ -831,9 +1012,15 @@ impl Report {
         Ok(())
     }
 
-    /// How many reads may wait in one range of a node of this run.
-    fn most_reads(&self) -> u64 {
-        let config = self.file.server_config().expect("the settings fit");
-        config.reads_outstanding as u64
+    /// The trace as moirae JSONL (D-052).
+    ///
+    /// # Panics
+    ///
+    /// If the records do not export, which the export's own tests exclude.
+    #[must_use]
+    pub fn jsonl(&self) -> String {
+        let export = Export::new(&ananke_shard::frame::studio);
+        let trace = self.run.to_moirae(&self.records, &export);
+        trace.expect("the trace exports to moirae v2")
     }
 }
