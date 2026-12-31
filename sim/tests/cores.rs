@@ -482,8 +482,9 @@ fn each_vote_that_comes_back_too_early_is_caught() {
 /// A server that lost its store answers without one for a while, or a voter is silent for long, and a change takes it out or
 /// keeps it (D-317). None of these schedules breaks the group, and after each everybody hears everybody again and the group
 /// goes on, also where such a server still has no store. The leader that asks nobody whom a change keeps stops groups for
-/// good. Beside it is asserted that changes did meet such servers in each of the three ways. Only a change to two of three
-/// voters can need a silent one: with five the others are a majority.
+/// good. Beside it is asserted that changes did meet such servers: joint entries went in that take one out and that keep one,
+/// and changes were given up for one that is silent or has no store. The last is asked of the groups of three voters alone:
+/// a change to two of them needs both, and with five the others are a majority more often.
 // D-317: a change goes in once those that vote have taken an entry newer than it.
 #[test]
 fn a_change_beside_a_server_without_a_store_never_stops_a_group() {
@@ -529,6 +530,7 @@ fn a_change_beside_a_server_without_a_store_never_stops_a_group() {
             assert!(
                 sum.kept_bare > sum.schedules / 100
                     && sum.let_go > sum.schedules / 200
+                    && sum.went_past > sum.schedules / 100
                     && (sum.given_up > sum.schedules / 1_000 || !needs_a_silent_one),
                 "{}: the schedules no longer do what they are for: {sum:?}",
                 world.name

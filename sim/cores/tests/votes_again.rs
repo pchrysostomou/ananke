@@ -311,8 +311,8 @@ fn a_late_answer_of_a_lost_store_lets_no_change_past_its_open_fence() {
 }
 
 /// A new leader has not heard yet that server 2 lost its store and answers without one. A change that keeps server 2 waits
-/// until it has: a store of which it knows nothing is not one that needs no fence. With the joint entry in force that fence
-/// would need both others of the new voters, and then server 4 loses its store as well.
+/// until it has: a store of which it knows nothing is not one that needs no fence. Meanwhile server 4 loses its store as well,
+/// and the old voters settle that. With the joint entry in force the fence of server 4 would need server 2.
 #[test]
 fn a_change_waits_for_a_follower_that_a_new_leader_has_not_heard() {
     let counts = Variants::of(&[Variant::UnknownStoreCounts]);
@@ -334,6 +334,7 @@ fn a_change_waits_for_a_follower_that_a_new_leader_has_not_heard() {
             group.show()
         );
         group.lose(4);
+        group.beat(1, &[1, 3, 4]);
         group.pass(&all, 2 * WINDOW);
         group.gets_a_store(2);
         let on = group.goes_on(1, &all) || group.comes_back(&all);
