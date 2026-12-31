@@ -641,7 +641,8 @@ fn a_node_whose_rebuilt_stores_vote_again_counts_from_the_word_of_the_last() {
         server: 4,
         reason: String::new(),
     };
-    // Node 4 comes back with three replicas, which is outside the band as soon as it counts.
+    // Node 4 comes back with three replicas. As soon as it counts there are 33 on four nodes, and the ten of node 1, the
+    // first that is asked, are outside the band.
     let judged = |events: &[TraceEvent]| {
         let mut script = cluster(&[[10, 10]; 4]);
         script.at(1_010, 4, lost());
@@ -657,7 +658,7 @@ fn a_node_whose_rebuilt_stores_vote_again_counts_from_the_word_of_the_last() {
     let every = [told(1), told(2), told(3)];
     assert_eq!(judged(&every[..2]), Ok(()));
     let why = judged(&every).unwrap_err();
-    assert!(why.contains("node 4 has 3 replicas"), "{why}");
+    assert!(why.contains("33 on 4 nodes"), "{why}");
     // It starts again and says of each what its store says: they have been told all the same.
     let started = [every.to_vec(), vec![says(1), says(2), says(3)]].concat();
     assert!(judged(&started).is_err());

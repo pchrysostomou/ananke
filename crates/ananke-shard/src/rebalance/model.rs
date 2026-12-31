@@ -279,9 +279,12 @@ fn assert_no_replica_left(
                     (!source.reseeded || settings.heals) && !source.draining,
                     "at rest, {id} is still on node {from} and could go to node {to}"
                 );
+                // D-316: a node that waits for the word of a replica gives nothing away for the balance
+                // either. The word is one of the events, so the state behind it is judged as well.
+                let waits = settings.heals && source.reseeded;
                 assert!(
-                    loads[from].0 < loads[to].0 + APART,
-                    "at rest, {id} could go from node {from} to node {to}: {loads:?}"
+                    waits || loads[from].0 < loads[to].0 + APART,
+                    "at rest, {id} could go from node {from} to node {to}: {loads:?}, and node {from} is {source:?}"
                 );
             }
         }

@@ -793,7 +793,8 @@ fn an_office_that_ended_aloud_and_an_operator_are_asked_for_a_word() {
 }
 
 /// Two of three voters stand on rebuilt stores, so nobody leads and the operator's time stands still. Once they are told
-/// that they vote again it goes on, and a start that says once more what their stores say does not stop it.
+/// that they vote again a leader has to come, and the bound counts from there, as after each fault. A start that says once
+/// more what their stores say does not stop it.
 // D-316
 #[test]
 fn the_time_goes_on_once_the_voters_on_rebuilt_stores_are_told_that_they_vote_again() {
@@ -812,7 +813,7 @@ fn the_time_goes_on_once_the_voters_on_rebuilt_stores_are_told_that_they_vote_ag
     ];
     assert_eq!(found_out(&events), None);
     events.extend([(1500, 1, told(1)), (1500, 2, told(2))]);
-    assert_eq!(found_out(&events), Some(3011));
+    assert_eq!(found_out(&events), IN_TIME);
     events.extend([(1600, 1, says(1)), (1600, 2, says(2))]);
-    assert_eq!(found_out(&events), Some(2911));
+    assert_eq!(found_out(&events), Some(3901));
 }
