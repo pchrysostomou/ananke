@@ -128,20 +128,21 @@ that a change of the voters brings back.
 
 *A rebuilt store votes again* where a host sets `rebuilt_stores_vote` beside `names_stores`
 (D-315); without both nothing of this paragraph holds. The leader then says the word only once
-the fence is committed **and** that store holds it (`matched`), in an append of its own kind that
-says so. The store that takes it traces `RaftVotesAgain` and is a store like any other from then
-on: it votes, stands, confirms and promises, and it keeps that over a start and over an install.
-At a start it owes the longest promise, as each voter does (D-215). Both halves are needed. A
-candidate that the lost store voted for lacks the fence, so a majority that holds the fence
-refuses it; and one that lacks what was committed before the loss is refused by the store itself
-only when that store holds the fence. Such a store may have voted before it is lost too, so each
-store of a follower has a fence of its own, by its number. A follower counts for commit and for
-check quorum if its last answer in this term had no mark or if the fence of the store that it
-answers from is committed; one of which the leader knows neither does not count. A change of
-the voters waits for every open fence, whichever store of the follower it is for, and for a
-follower of which the leader does not know whether it needs one, until that follower has been
-silent for two election timeouts. So a leader whose follower has just lost a store that voted
-loses its office if no other majority answers it.
+the fence is committed **and** that store holds it (`matched`), in an append of its own kind
+that says so. The store that takes it traces `RaftVotesAgain` and is a store like any other from
+then on: it votes, stands, confirms and promises, and it keeps that over a start and over an
+install. At a start it owes the longest promise, as each voter does (D-215). Both halves are
+needed. A candidate that the lost store voted for lacks the fence, so a majority that holds the
+fence refuses it; and one that lacks what was committed before the loss is refused by the store
+itself only when that store holds the fence. Such a store may have voted before it is lost too,
+so each store of a follower has a fence of its own, by its number. A follower that answers with
+the number 0 has no store yet and gets no fence. A follower counts for commit and for check
+quorum if its last answer in this term had no mark or if the fence of the store that it answers
+from is committed; one of which the leader knows neither does not count. A change of the voters
+waits for every open fence, whichever store of the follower it is for, and for a follower that
+does not count, unless that one has been silent for twice the minimum election timeout: a server
+that is gone does not hold up the change that takes it out. So a leader whose follower has just
+lost a store that voted loses its office if no other majority answers it.
 
 The rest of this section holds under both rules. Until the fence is committed, and while no majority
 can form without the follower, its leader commits nothing. So a group of three whose third

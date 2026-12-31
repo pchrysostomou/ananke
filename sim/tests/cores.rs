@@ -444,8 +444,13 @@ fn a_group_whose_rebuilt_stores_vote_again_goes_on() {
 }
 
 /// Each way to give the vote back that is short of the rule is caught in the worlds of [`AGAIN`]: the word before the
-/// commit of the fence, the word before the store holds it, one fence for all stores of a server, and a store that forgets
-/// at its start what it promised.
+/// commit of the fence, the word before the store holds it, and one fence for all stores of a server.
+///
+/// The fourth is a store that forgets at its start what it promised ([`Variant::ToldStorePromisesNothing`]). Chance does not
+/// show it, on 1,000 seeds either. A read is stale only where a leader's lease holds beside a later leader. On the 100,000
+/// schedules of the world with reads a lease held after 240,093 steps, and 878 stores that vote again started while another
+/// server had one. After no step was there a later leader beside it. The directed test
+/// `a_store_that_votes_again_keeps_its_promise_over_a_restart` of the library brings that about and shows the stale read.
 // D-315: a store that was built after a loss votes again.
 #[test]
 fn each_vote_that_comes_back_too_early_is_caught() {
@@ -459,7 +464,6 @@ fn each_vote_that_comes_back_too_early_is_caught() {
             Variant::OneFenceForAServer,
             "no fence stands behind its loss",
         ),
-        (Variant::ToldStorePromisesNothing, "a stale read"),
     ];
     let mut quiet = Vec::new();
     for (variant, words) in broken {
