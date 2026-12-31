@@ -1684,7 +1684,8 @@ After that it asks for at most one leader transfer:
 A replica that leads its range is not moved. Its node hands the leadership over first, which
 is the step's one transfer, and a later step moves the replica. A node whose engine a re-seed
 built gets nothing, since every replica installed there is quarantined (D-035). Where rebuilt stores
-vote again it gets nothing only until each replica on it has been told so (D-316). The step
+vote again it gets nothing only until it has a replica of each range that meta has it in, and each
+replica on it has been told so (D-316). The step
 touches no range that is 0 or 1 (Q9), is not `Live`, has something in flight, or has no
 known leader. Ranges 0 and 1 count towards their nodes' loads.
 
