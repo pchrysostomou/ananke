@@ -251,6 +251,26 @@ pub enum Variant {
     /// Known-buggy: a node goes on sending to where another one is than it thinks, as before D-311.
     // D-311
     WrongOneStays,
+    /// Known-buggy: a node takes the packets of whoever goes by another list, and of a store that is not
+    /// on file, as before D-314.
+    // D-314
+    CountsNotCompared,
+    /// Known-buggy: a node goes by a joined list before it is on its disk.
+    // D-314
+    ListUsedBeforeWritten,
+    /// Known-buggy: where two lists are joined, the lower count wins too.
+    // D-314
+    LowerCountWins,
+    /// Known-buggy: a node takes the list out of an answer that no open question asked for.
+    // D-314
+    ListFromAnyHere,
+    /// Known-buggy: any answer ends the asking, also one by another list. Who gave it may not have the
+    /// asker's store on file.
+    // D-314
+    AnyAnswerEnds,
+    /// Known-buggy: a node answers who asks from a new address before that address is on its disk.
+    // D-314
+    AnswersBeforeKept,
 }
 
 impl Variant {

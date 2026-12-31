@@ -94,6 +94,8 @@ fn judged(is: Identity, at: SocketAddr, head: Head, body: &Bytes) -> Verdict {
 #[test]
 fn a_member_goes_by_the_rules() {
     let member = || is(Standing::Member, Variant::Correct);
+    // Neither store is on file, so each is asked.
+    let unknown = Verdict::Lists(Why::NotOnFile, vec![(Kind::Ask, 0, ask(5))]);
     let (nothing, stranger) = (
         Bytes::new(),
         Head {
@@ -110,16 +112,15 @@ fn a_member_goes_by_the_rules() {
         (
             "a node beyond",
             from(4, Kind::Carried, 101),
-            Verdict::Take(place(9)),
+            unknown.clone(),
         ),
-        // Nothing compares the store that sends with the one on file yet.
         (
             "another store of node 2",
             Head {
                 store: 999,
                 ..from(2, Kind::Carried, 101)
             },
-            Verdict::Take(name(ServerId(2))),
+            unknown.clone(),
         ),
         (
             "for another store",
@@ -191,7 +192,9 @@ fn a_member_says_who_it_is() {
             ..from(2, Kind::Ask, 0)
         };
         let member = is(Standing::Member, Variant::Correct);
-        let verdict = judged(member, place(9), question, &ask(77));
+        // D-314: a node of this cluster gets no answer at a new address before that is on the disk.
+        let at = place(if of == CLUSTER { 2 } else { 9 });
+        let verdict = judged(member, at, question, &ask(77));
         let Verdict::Answer(Kind::Here, 102, body) = verdict else {
             panic!("no answer to a question about {of}: {verdict:?}");
         };
@@ -260,8 +263,16 @@ fn a_name_goes_where_the_node_was_last_heard() {
         (place(5), None),
         "nobody is known there"
     );
+    // D-314: a node beyond the three is asked who it is, and its answer puts it on file.
     let beyond = from(4, Kind::Carried, 101);
-    book.judge(place(5), &beyond, &Bytes::new(), Instant::ZERO);
+    let verdict = book.judge(place(5), &beyond, &Bytes::new(), Instant::ZERO);
+    let asked = matches!(verdict, Verdict::Lists(Why::NotOnFile, _));
+    assert!(asked, "{verdict:?}");
+    assert_eq!(book.whither(place(5)), (place(5), None), "not on file yet");
+    let question = book.asked[&place(5)].number;
+    let list = answers(&with_three(Variant::Correct, 1, 103), question);
+    let answer = from(4, Kind::Here, 101);
+    book.judge(place(5), &answer, &list, Instant::ZERO);
     assert_eq!(book.whither(place(5)), (place(5), Some(104)));
 }
 
@@ -272,8 +283,9 @@ fn a_real_address_is_the_last_other_node_that_was_heard_there() {
     let store_at = |rules, at, heard: &[u64]| {
         let mut book = Book::new(is(Standing::Member, rules), 5);
         for id in heard {
-            let packet = from(*id, Kind::Carried, 101);
-            book.judge(place(at), &packet, &Bytes::new(), Instant::ZERO);
+            let question = book.asks_at(place(at), Instant::ZERO).expect("asked");
+            let here = book.here(question, CLUSTER, Instant::ZERO).encode();
+            book.judge(place(at), &from(*id, Kind::Here, 101), &here, Instant::ZERO);
         }
         book.whither(place(at)).1
     };
@@ -843,4 +855,266 @@ fn a_client_that_names_its_cluster_stays_with_it() {
     };
     assert_eq!(named(CLUSTER), [CLUSTER, CLUSTER], "its own");
     assert_eq!(named(0), [0, 51], "without one, that of the first answer");
+}
+
+/// Node 1's list with another count and store of node 3.
+fn with_three(rules: Variant, count: u64, store: u64) -> Book {
+    let mut who = is(Standing::Member, rules);
+    let three = who.node.peers.get_mut(&3).expect("node 3");
+    (three.count, three.store) = (count, store);
+    Book::new(who, 5)
+}
+
+/// What `of` answers to `question`: its own list.
+fn answers(of: &Book, question: u64) -> Bytes {
+    of.here(question, CLUSTER, Instant::ZERO).encode()
+}
+
+/// Rules 3 and 4: only who goes by the same list is heard. Whoever has a lower count hears the list, and
+/// whoever has a higher one is asked, each once a second.
+// D-314
+#[test]
+fn a_packet_counts_only_under_the_same_list() {
+    let second = |second| Instant::ZERO + Duration::from_secs(second);
+    let kinds = |rules, counts| {
+        let mut book = with_three(rules, 2, 203);
+        let packet = Head {
+            counts,
+            ..from(2, Kind::Carried, 101)
+        };
+        let mut judged = |now| match book.judge(place(2), &packet, &Bytes::new(), now) {
+            Verdict::Lists(why, says) => {
+                let kinds = says.into_iter().map(|(kind, ..)| kind);
+                (Some(why), kinds.collect::<Vec<Kind>>())
+            }
+            Verdict::Take(_) => (None, Vec::new()),
+            other => panic!("{other:?}"),
+        };
+        let first = judged(second(0));
+        assert_eq!(judged(second(0)).1, [], "once a second");
+        assert_eq!(judged(second(1)), first, "and again");
+        first
+    };
+    let mut file = with_three(Variant::Correct, 2, 203);
+    file.is.three = [3, 1, 2];
+    let counts = file.head(Kind::Carried, 0).counts;
+    assert_eq!(counts, [1, 1, 2], "by number, whatever the file has first");
+    let other = Some(Why::AnotherList);
+    let right = |counts| kinds(Variant::Correct, counts);
+    assert_eq!(right([1, 1, 2]), (None, vec![]), "the same list");
+    assert_eq!(right([1, 1, 1]), (other, vec![Kind::Here]), "a lower count");
+    assert_eq!(right([1, 1, 3]), (other, vec![Kind::Ask]), "a higher one");
+    let both = (other, vec![Kind::Here, Kind::Ask]);
+    assert_eq!(right([2, 1, 1]), both, "one of each");
+    let broken = kinds(Variant::CountsNotCompared, [1, 1, 1]);
+    assert_eq!(broken, (None, vec![]), "the broken node takes it");
+    // Under the same counts the old store of node 3 is not the one on file. The log says that once.
+    let mut book = with_three(Variant::Correct, 2, 203);
+    let old = Head {
+        counts: [1, 1, 2],
+        ..from(3, Kind::Carried, 101)
+    };
+    for at in 0..3 {
+        let verdict = book.judge(place(9), &old, &Bytes::new(), second(at));
+        assert!(matches!(verdict, Verdict::Lists(Why::NotOnFile, _)));
+    }
+    let two = book.two_stores.iter().map(|it| (it.of, it.told, it.keeps));
+    assert_eq!(two.collect::<Vec<_>>(), [(3, (2, 103), (2, 203))]);
+}
+
+/// The higher count wins with its store. The list is in use once it is written, and it comes from the answer
+/// to an open question alone.
+// D-314
+#[test]
+fn a_joined_list_is_used_once_it_is_on_the_disk() {
+    // Node 2 answers with its list. Gives what goes into `NODE`, and the counts that node 1 says before.
+    let joined = |rules, mine: (u64, u64), told: (u64, u64), asked: bool| {
+        let mut book = with_three(rules, mine.0, mine.1);
+        let question = match asked {
+            true => book.asks_at(place(2), Instant::ZERO).expect("asked"),
+            false => 77,
+        };
+        let list = answers(&with_three(Variant::Correct, told.0, told.1), question);
+        let mut head = from(2, Kind::Here, 101);
+        head.counts[2] = short(told.0);
+        let verdict = book.judge(place(2), &head, &list, Instant::ZERO);
+        let next = book.unwritten().map(|node| node.peers[&3].clone());
+        let next = next.map(|three| (three.count, three.store));
+        (next, book.head(Kind::Carried, 0).counts[2], verdict)
+    };
+    let right = |mine, told| joined(Variant::Correct, mine, told, true);
+    let (old, new) = ((1, 103), (2, 203));
+    assert_eq!(
+        right(old, new),
+        (Some(new), 1, Verdict::Done),
+        "not in use yet"
+    );
+    assert_eq!(right(new, old), (None, 2, Verdict::Done), "a lower count");
+    assert_eq!(right(old, (1, 203)).0, None, "two stores under one count");
+    let asks = Verdict::Lists(Why::AnotherList, vec![(Kind::Ask, 0, ask(5))]);
+    let late = joined(Variant::Correct, old, new, false);
+    assert_eq!(late, (None, 1, asks), "nobody asked, so it is asked for");
+    let broken = joined(Variant::ListFromAnyHere, old, new, false).0;
+    assert_eq!(broken, Some(new), "the broken node takes it");
+    let broken = joined(Variant::ListUsedBeforeWritten, old, new, true).1;
+    assert_eq!(broken, 2, "the broken node says it before it is written");
+    let broken = joined(Variant::LowerCountWins, new, old, true).0;
+    assert_eq!(broken, Some(old), "the broken node goes back");
+}
+
+/// `NODE` cannot say a store 0, and a node that cannot write it ends. So a list never brings one.
+// D-314
+#[test]
+fn a_store_zero_is_never_joined() {
+    let mut book = with_three(Variant::Correct, 1, 103);
+    let question = book.asks_at(place(2), Instant::ZERO).expect("asked");
+    let list = answers(&with_three(Variant::Correct, 2, 0), question);
+    let mut head = from(2, Kind::Here, 101);
+    head.counts[2] = 2;
+    book.judge(place(2), &head, &list, Instant::ZERO);
+    let three = book.unwritten().map(|node| node.peers[&3].store);
+    assert!(
+        three.is_none_or(|store| store == 103),
+        "NODE would get {three:?}"
+    );
+}
+
+/// Who answers by another list may not have this node's store on file, so it is asked on until it answers by
+/// the same one.
+// D-314
+#[test]
+fn an_answer_by_another_list_ends_no_asking() {
+    for (rules, on) in [(Variant::Correct, true), (Variant::AnyAnswerEnds, false)] {
+        let mut book = with_three(rules, 2, 203);
+        let told = [(1, 103), (1, 103), (2, 203), (2, 203)];
+        let mut asked = Vec::new();
+        for (second, (count, store)) in (1..).zip(told) {
+            let now = Instant::ZERO + Duration::from_secs(second);
+            let two = |(at, _): &(SocketAddr, u64)| *at == place(2);
+            let question = book.questions(now).into_iter().find(two);
+            asked.push(question.is_some());
+            if let Some((_, question)) = question {
+                let list = answers(&with_three(Variant::Correct, count, store), question);
+                let mut head = from(2, Kind::Here, 101);
+                head.counts[2] = short(count);
+                book.judge(place(2), &head, &list, now);
+            }
+        }
+        assert_eq!(
+            asked,
+            [true, on, on, false],
+            "{rules:?}: asked until both have one list"
+        );
+    }
+}
+
+/// Node 2 asks from a new address. An answer would end its asking, and a crash would take back an address that
+/// is not on the disk.
+// D-314
+#[test]
+fn who_asks_from_a_new_address_is_answered_once_it_is_on_the_disk() {
+    for (rules, early) in [
+        (Variant::Correct, false),
+        (Variant::AnswersBeforeKept, true),
+    ] {
+        let mut book = Book::new(is(Standing::Member, rules), 5);
+        let answers = |book: &mut Book| {
+            let verdict = book.judge(place(9), &from(2, Kind::Ask, 0), &ask(7), Instant::ZERO);
+            matches!(verdict, Verdict::Answer(Kind::Here, ..))
+        };
+        let before = answers(&mut book);
+        let node = book.unwritten().expect("the new address");
+        book.wrote(node);
+        let told = (before, answers(&mut book));
+        assert_eq!(
+            told,
+            (early, true),
+            "{rules:?}: an answer before the address is kept"
+        );
+    }
+}
+
+/// Another store has this node's own number under a higher count. That is told once, and nothing is taken.
+// D-314
+#[test]
+fn a_list_with_another_store_for_this_node_is_not_taken() {
+    let mut book = with_three(Variant::Correct, 1, 103);
+    let mut two = is(Standing::Member, Variant::Correct);
+    for (id, store) in [(1, 201), (3, 203)] {
+        let peer = two.node.peers.get_mut(&id).expect("on the list");
+        (peer.count, peer.store) = (2, store);
+    }
+    let two = Book::new(two, 5);
+    for second in 0..2 {
+        let now = Instant::ZERO + Duration::from_secs(second);
+        let question = book.asks_at(place(2), now).expect("asked");
+        let list = answers(&two, question);
+        book.judge(place(2), &from(2, Kind::Here, 101), &list, now);
+    }
+    assert_eq!(book.unwritten(), None, "not node 3's either");
+    let told = book.two_stores.iter().map(|it| (it.of, it.told));
+    assert_eq!(told.collect::<Vec<_>>(), [(1, (2, 201))]);
+}
+
+/// The new store of node 3 gets neither the place nor the start of the old one. So its first start is not one
+/// of an older copy, and its place moves with it.
+// D-314
+#[test]
+fn a_new_store_has_nothing_of_the_old_one() {
+    let mut book = with_three(Variant::Correct, 1, 103);
+    let (now, three) = (Instant::ZERO, name(ServerId(3)));
+    let old = started(3, 40, Kind::Carried, 101);
+    book.judge(place(9), &old, &Bytes::new(), now);
+    let question = book.asks_at(place(8), now).expect("asked");
+    book.joined.insert(3, (2, 203));
+    let next = book.unwritten().expect("a new list");
+    let line = &next.peers[&3];
+    let expected = (Run::default(), place(3).to_string());
+    assert_eq!((line.run, line.at.clone()), expected, "its line in NODE");
+    book.wrote(next);
+    let there = (place(3), Some(203));
+    assert_eq!(book.whither(three), there, "where the file has it");
+    // Its first start answers a question from before.
+    let mut first = started(3, 1, Kind::Here, 101);
+    (first.store, first.counts) = (203, [1, 1, 2]);
+    let here = answers(&with_three(Variant::Correct, 2, 203), question);
+    book.judge(place(8), &first, &here, now);
+    assert_eq!(book.older, [], "no older copy");
+    assert_eq!(book.whither(three), (place(8), Some(203)), "it is heard");
+    let line = book.unwritten().expect("its place").peers[&3].clone();
+    assert_eq!(line.run.count, 1, "its own start");
+}
+
+/// The old store of node 3 answers where the file has node 3. So the new one is not there: it is sent nothing
+/// until it is heard, and it is asked for on.
+// D-314
+#[test]
+fn an_old_store_at_the_place_of_the_new_one_is_not_taken_for_it() {
+    let mut book = with_three(Variant::Correct, 2, 203);
+    let (now, three) = (Instant::ZERO, name(ServerId(3)));
+    assert_eq!(book.whither(three), (place(3), Some(203)), "by the file");
+    let question = book.asks_at(place(3), now).expect("asked");
+    let list = answers(&with_three(Variant::Correct, 1, 103), question);
+    let old = from(3, Kind::Here, 101);
+    assert_eq!(book.judge(place(3), &old, &list, now), Verdict::Done);
+    assert_eq!(book.whither(three).0, three, "no place");
+    let asked = |book: &mut Book, second| {
+        let now = Instant::ZERO + Duration::from_secs(second);
+        let asked = book.questions(now).into_iter().map(|(at, _)| at);
+        asked.collect::<Vec<_>>().contains(&place(3))
+    };
+    assert!(asked(&mut book, 1), "asked for on");
+    // A late answer that no question waits for is no word of the old store either.
+    assert_eq!(book.judge(place(3), &old, &list, now), Verdict::Done);
+    assert!(!book.knows(&old), "the old store is not heard");
+    let new = Head {
+        store: 203,
+        counts: [1, 1, 2],
+        ..old
+    };
+    let question = book.asked[&place(3)].number;
+    let list = answers(&with_three(Variant::Correct, 2, 203), question);
+    assert_eq!(book.judge(place(3), &new, &list, now), Verdict::Done);
+    assert_eq!(book.whither(three), (place(3), Some(203)), "it is heard");
+    assert!(!asked(&mut book, 2), "and asked for no more");
 }

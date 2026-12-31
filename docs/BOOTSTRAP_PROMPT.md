@@ -106,6 +106,14 @@ has the notes, with what is known to be open, and the tests of `ananke-storage` 
 that this release wrote. With the tag, the crates and the devlog Phase 3 is done as D-011
 wants it. `ananke-storage` 0.2.0 was withdrawn from crates.io on the same day, for #468.
 
+**2026-12-31, the nodes of the program find each other, and the newer list wins (D-311 to
+D-314).** A node keeps where it heard the others last and asks for them at each start, so one
+may get another address. The log names a node that runs on an older copy of its disk. A vote,
+its answer and the word that a loss is settled name the store that they are for. Two nodes hear
+each other only with the same list of the three stores, and the higher count of a node wins. No
+command gives a node a new store yet: that is next in #459. A random sweep runs three nodes
+with the program's own settings.
+
 **2026-12-30, the nodes of the program know who they are (D-305, D-306, D-308 to D-310).**
 A node on an empty disk waits. Before, it founded anew, and an acknowledged write could be
 lost (#43). A person types `ananke-server init` at the smallest of the three, one list

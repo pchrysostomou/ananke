@@ -46,6 +46,7 @@
 //! | `NodeOrdered` / `NodeTold` | `log` `ananke.node.ordered` / `.told` |
 //! | `NodeHears` / `NodeDrops` | `log` `ananke.node.hears` / `.drops` |
 //! | `NodeElsewhere` / `NodeOlder` | `log` `ananke.node.elsewhere` / `.older` |
+//! | `NodeTwoStores` | `log` `ananke.node.two-stores` |
 //! | `RaftRecovered` / `RaftProposed` / `RaftRefused` / `RaftServerFailed` / `RaftInboxDropped` | `log` `ananke.raft.recovered` / `.proposed` / `.refused` / `.failed` / `.inbox-dropped` |
 //! | `RaftReplicaRefused`                     | `log` `ananke.raft.replica-refused`           |
 //! | `RaftReadsOutstanding` / `RaftReadsFull` | `log` `ananke.raft.reads-outstanding` / `.reads-full` |
@@ -1259,6 +1260,26 @@ fn convert(
                 ("at", Json::str(&at.to_string())),
                 ("start", int(*start)),
                 ("known", int(*known)),
+            ])),
+        ),
+        TraceEvent::NodeTwoStores {
+            node,
+            of,
+            at,
+            count,
+            store,
+            kept_count,
+            kept,
+        } => log(
+            "ananke.node.two-stores",
+            Some(Json::obj(vec![
+                ("node", int(*node)),
+                ("of", int(*of)),
+                ("at", Json::str(&at.to_string())),
+                ("count", int(*count)),
+                ("store", drawn(*store)),
+                ("kept_count", int(*kept_count)),
+                ("kept", drawn(*kept)),
             ])),
         ),
         TraceEvent::NodeElsewhere {

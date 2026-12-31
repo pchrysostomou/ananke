@@ -966,6 +966,24 @@ pub enum TraceEvent {
         /// That of the last one that was known.
         known: u64,
     },
+    /// Another store has a node's number, and this node keeps to the one that it has on file (ananke#43).
+    // D-314
+    NodeTwoStores {
+        /// The node that says so.
+        node: u64,
+        /// The node whose number it is. It can be the one that says so.
+        of: u64,
+        /// The address that told of the other store.
+        at: SocketAddr,
+        /// How many stores that number has had by what was told.
+        count: u64,
+        /// The other store.
+        store: u64,
+        /// How many it has had by what is on file.
+        kept_count: u64,
+        /// The store on file.
+        kept: u64,
+    },
     /// A node drops packets of an address for this reason. It says so once a minute (ananke#43).
     // D-308
     NodeDrops {
