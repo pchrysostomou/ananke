@@ -374,6 +374,10 @@ impl World {
                     next.writes(scene, at, disk);
                     next.opens(scene, at);
                 }
+                // What `Disk::mark_lost` makes by these rules.
+                Action::MarkLost(_) if scene.rules == Variant::ReplacedOpensFresh => {
+                    next.machines[at].engine = Engine::Whole;
+                }
                 Action::MarkLost(_) => next.machines[at].engine = Engine::Lost,
                 Action::MakeEngine(_) => next.machines[at].engine = Engine::Whole,
                 Action::Run(_) => continue,
@@ -727,6 +731,7 @@ fn explore(scene: &Scene) -> Seen {
 const ONE: &[u8] = &[1, 2, 3, 3];
 const TWO_MACHINES: &[u8] = &[1, 2, 3, 3, 3];
 const TWO_ORDERS: &[u8] = &[1, 2, 3, 3, 2];
+const BOTH: &[u8] = &[1, 2, 3, 3, 3, 2];
 
 fn scene(nodes: &'static [u8], orders: u8, wipes: u8, counts: u8) -> Scene {
     Scene {
@@ -748,23 +753,32 @@ fn no_order_of_events_gives_one_place_to_two_stores() {
         word: true,
         ..scene
     };
+    let mut wrong = Vec::new();
     for (name, scene, least) in [
-        ("one order", scene(ONE, 1, 0, 2), 1),
-        ("a lost disk", scene(ONE, 1, 1, 3), 1),
-        ("two lost disks", scene(ONE, 1, 2, 3), 1),
-        ("typed again, a lost disk", scene(ONE, 2, 1, 3), 1),
-        ("the word, a lost disk", word(scene(ONE, 2, 1, 3)), 1),
-        ("two machines", scene(TWO_MACHINES, 1, 0, 3), 1),
-        ("two orders", scene(TWO_ORDERS, 1, 0, 3), 1),
+        ("one order", scene(ONE, 1, 0, 2), 15),
+        ("a lost disk", scene(ONE, 1, 1, 3), 400),
+        ("two lost disks", scene(ONE, 2, 2, 3), 1),
+        ("typed again, a lost disk", scene(ONE, 2, 1, 3), 600),
+        ("the word, a lost disk", word(scene(ONE, 2, 1, 3)), 9_000),
+        ("two machines", scene(TWO_MACHINES, 1, 0, 3), 1_700),
+        ("two machines, a lost disk", scene(TWO_MACHINES, 1, 1, 3), 1),
+        ("two orders", scene(TWO_ORDERS, 1, 0, 3), 400),
         ("two orders, a lost disk", scene(TWO_ORDERS, 1, 1, 3), 1),
-        ("two orders, the word", word(scene(TWO_ORDERS, 1, 0, 3)), 1),
+        ("two orders, two lost disks", scene(TWO_ORDERS, 1, 2, 3), 1),
+        (
+            "two orders, the word",
+            word(scene(TWO_ORDERS, 1, 0, 3)),
+            1_800,
+        ),
+        ("two orders, one at two machines", scene(BOTH, 1, 0, 3), 1),
     ] {
         let seen = explore(&scene);
         println!("{name}: {seen:?}");
-        assert_eq!(seen.fault, None, "{name}: {:?}", seen.trail);
-        assert!(seen.whole, "{name}: more than {MOST} worlds");
-        assert!(seen.worlds >= least, "{name}: {} worlds", seen.worlds);
+        if seen.fault.is_some() || !seen.whole || seen.worlds < least {
+            wrong.push(format!("{name}, {least} worlds at least: {seen:?}"));
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Each rule left out makes a fault of its own.
@@ -776,6 +790,7 @@ fn each_rule_of_a_replace_is_needed() {
     let older = "a Take lands that was decided on an older list";
     let written = "a store has its place, and one of the others has not written it";
     let gone = "a member has no engine";
+    let mut wrong = Vec::new();
     for (rules, scene, why) in [
         (
             Variant::RunsAfterOneAnswer,
@@ -796,8 +811,11 @@ fn each_rule_of_a_replace_is_needed() {
     ] {
         let seen = explore(&Scene { rules, ..scene });
         println!("{rules:?}: {seen:?}");
-        assert_eq!(seen.fault, Some(why), "{rules:?}");
+        if seen.fault != Some(why) {
+            wrong.push(format!("{rules:?}, not {why:?}: {seen:?}"));
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// **Open, and not of this piece.** `Book::joins` takes a list from any member that answers, also from one whose

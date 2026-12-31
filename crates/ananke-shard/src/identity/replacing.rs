@@ -202,8 +202,9 @@ pub struct Replacing {
     takes: bool,
     /// The question that is open. It ends with the next write, with a newer list, and with the ten seconds.
     question: Option<u64>,
-    /// The answers to it that count for something, by their stores.
-    heard: BTreeMap<u64, Heard>,
+    /// The answers to it that count for something, by the nodes and the stores that gave them. All blank disks
+    /// have the store 0.
+    heard: BTreeMap<(u64, u64), Heard>,
     /// Who has said no to it, and why.
     refused: BTreeMap<u64, No>,
     /// For how many seconds nobody has heard the old store since the first question.
@@ -332,7 +333,7 @@ impl Replacing {
             (self.quiet, self.last) = (Some(ago / 1000), false);
             self.old_runs = Some(head.node);
         }
-        self.heard.insert(head.store, (*head, *here));
+        self.heard.insert((head.node, head.store), (*head, *here));
         match self.fits() {
             Ok((list, cluster)) => self.draws(list, cluster, fresh),
             Err(_) => Vec::new(),
@@ -471,7 +472,7 @@ impl Replacing {
             return Vec::new();
         }
         self.refused.remove(&head.node);
-        self.heard.insert(head.store, (*head, *here));
+        self.heard.insert((head.node, head.store), (*head, *here));
         if self.heard.len() < 2 && self.rules != Variant::RunsAfterOneAnswer {
             return Vec::new();
         }
