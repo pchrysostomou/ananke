@@ -54825,4 +54825,66 @@ on two machines (run 52976045086), and machines 1 to 26 are divided again.
 
 ---
 
-_Next entry: D-314. Add one before implementing anything not covered above._
+## D-314 — Two nodes hear each other only with the same list of stores, and the newer list wins
+
+**Decided 2026-12-31** as the second half of step 10 of the program that runs real nodes (D-292). `replace` rests on it.
+
+**Question.** A node's `NODE` lists the three with the count and the store of each. The count says how many stores that
+number has had. Once a lost store is replaced, one node can know the new one while another knows the old one. The old
+store may run on, and is a majority with the node that knows it. What keeps the two apart, and how does the new list
+spread?
+
+**Decided.**
+- *A packet of the server counts only where the three counts in its head are the receiver's own, and its store is the
+  one on file for its node.* The counts stand by number, whatever the file has first. A client's names no list.
+- *Any other is dropped.* Where a count of the receiver is higher, the sender hears the receiver's list. Where one of
+  the sender's is higher, or its store is not on file, the receiver asks it. Each at most once a second.
+- *The lists are joined node by node, and the higher count wins with its store.* A list is taken only out of the answer
+  to an open question, and only from a member of the cluster. An answer that nobody asked for says no more than that its
+  sender goes by another list: where that one is newer, the node asks.
+- *Two stores under one count* are not to be. The node keeps its own and says so once in its log (`NodeTwoStores`). It
+  does the same where a list has a higher count for the node's own number, and takes nothing of that list: such a node
+  was replaced, and what it does then comes with `replace`.
+- *Written first, used after.* The task that writes `NODE` is woken for a new list. Until it is written the node goes by
+  the old one, in what it takes and in what it says.
+- *A new store has nothing of the old one's.* It is where the file has it until it is heard, and it gets neither the old
+  one's start nor its place. Where the old store answers there, the new one is sent nothing until it is heard, and asked
+  for on.
+- *A node beyond the three that is not on file is dropped and asked,* where D-308 took its packet.
+- With `identity: None` nothing of this is there. The digests of the 185 families are what they were (run 52995277242).
+
+**Turned down.**
+- *To compare the store alone,* as before: nodes 1 and 2 have each other on file by either list, and would go on.
+- *To put a list into use at once,* as a place: a crash before the write would leave words said under a lost list.
+
+**How it is tested.**
+- *A course of the simulator* (`names::replaced`). Node 3 has a second store, and only that one says so. Its first store
+  runs on at another address. Node 1 has the new list from the second store, over a slow disk, so it goes on speaking
+  until the list is written. Then the second store goes away. Node 2 and the first store go by the old list, elect, and
+  a client writes. For a second node 1 hears the two and they do not hear it: no term, no vote, no entry and no commit
+  of theirs moves it. Then the links are whole, and node 2 crashes about when it writes the new list. On 655 of 1,000
+  seeds that is before the write, and on 345 after it. Its disk takes no time there, so none comes within the write.
+  Nodes 1 and 2 then have the new list and a leader without the third (at most 2.1 ms and 195 ms after it is back), the
+  client reads what was written under the old list and writes once more, packets of before the change come a second
+  time, and the second store comes back and is heard by both. Over the whole course each packet has the counts that its
+  sender has on its disk, no list goes back, and no node hears a store that is not on its list.
+- *Four broken nodes.* The course catches three on each seed: `CountsNotCompared`, `ListUsedBeforeWritten` and
+  `LowerCountWins`. `ListFromAnyHere` it does not catch, since the lists only grow: the unit test
+  `a_joined_list_is_used_once_it_is_on_the_disk` does. On a disk that takes no time it missed the second (run
+  52989529575).
+- *What the course leaves out:* nothing in it replaces a store. The scenario writes the second store's disk.
+- Green on 1,000 seeds, with `founding` and `disks` on 100 and all tests of the two crates (run 52995206065).
+- Planted faults were red at the words that were written down for them, beside green controls (runs 52985411483,
+  52987991693, 52995137713, 52995069226, 52989578567 and 52990601610).
+
+**Open.** What a node took from the old store before it wrote the list counts as said before. The two that stay are then
+needed for each majority until the second store's loss is settled, since its replicas are silent. Nothing here checks
+that silence. It is for the piece that settles it.
+
+**Beside it.** Two texts are mended, each with a test: where a re-seed's new engine takes no mark, and where an engine's
+directory cannot be read. The test `a_node_warns_each_time_that_it_founds_a_store` went with D-310, which did not say
+so. `a_node_on_an_empty_disk_waits_and_writes_nothing` asks for a directory that was moved away.
+
+---
+
+_Next entry: D-315. Add one before implementing anything not covered above._
