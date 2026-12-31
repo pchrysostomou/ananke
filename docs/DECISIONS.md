@@ -54681,23 +54681,23 @@ node had taken an address over, packets went on going to the wrong one. How does
 
 **How it is tested.**
 - A unit test for each rule, beside the node that leaves it out. Planted faults each turn the test red that is meant for
-  it, beside a green control (runs 52953850006 and RUN7).
+  it, beside a green control (runs 52953850006 and 52979730694).
 - In the simulator (`names::moved`) all three move, with crashes, cut links, a late second delivery and a client, on
   1,000 seeds, and nobody is said to run on an older copy. The same course runs with `PlaceNotKept`,
-  `LatePacketMovesAt`, `AskMovesNothing` and `WrongOneStays`, and each is caught on every seed that it has (run RUN7).
+  `LatePacketMovesAt`, `AskMovesNothing` and `WrongOneStays`, and each is caught on every seed that it has (run
+  52979754687).
 - A write of `NODE` that fails while the server runs: in the simulator the node ends and its socket says nothing any
   more (`names::stuck`), and as a process it ends with code 21 and names `NODE`. A socket that speaks on and an error
   without its words are planted and red (run 52972401624).
 - By processes node 2 takes the address of node 3, which is away. Node 1 says so as a warning, writes where node 2 is,
   and goes on with it after a restart. And node 3 runs on a copy that was made before its last start, which the two
-  others say. Planted without either warning and without the kept place it is red (run RUN7).
+  others say. Planted without either warning and without the kept place it is red (run 52979754687).
 - The digests of the 185 families are what they were (run 52955245232).
-- The two new rows of the night are weighed on two machines (run 52972427153). One of them made its machine the heaviest
-  of all, so machines 1 to 26 are divided again.
+- The two new rows of the night are weighed on two machines (run 52972427153), and machines 1 to 26 are divided again.
 
 *No check got weaker.* The founding's test by processes compares what stands on the disks before and after an `init`
-that does nothing. It takes its first picture now once each member has written down whom it heard, since that is no work
-of `init`.
+that does nothing. It takes its first picture now once the two members have written down that they heard each other,
+since that is no work of `init`.
 
 ---
 
