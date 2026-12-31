@@ -402,6 +402,42 @@ mod tests {
     }
 
     #[test]
+    fn whether_a_node_is_settled_is_told_in_words() {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&lines);
+        let say = move |level: Level, text: &str| {
+            let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+            kept.push(format!("{level} {text}"));
+        };
+        let most = Level::INFO;
+        tracing::subscriber::with_default(Log { most, say }, || {
+            RealEnv::run(|env| async move {
+                let said = [
+                    (Some(41), true),
+                    (Some(40), false),
+                    (None, false),
+                    (Some(1), true),
+                    (Some(0), true),
+                ];
+                for (at, (ranges, loud)) in said.into_iter().enumerate() {
+                    let node = 3;
+                    let event = TraceEvent::NodeUnsettled { node, ranges, loud };
+                    env.trace_at(Instant::from_nanos(at as u64 + 1), event);
+                }
+            });
+        });
+        let expected = [
+            "INFO node 3 waits for its word in 41 ranges",
+            "INFO NodeUnsettled { node: 3, ranges: Some(41), loud: true }",
+            "INFO node 3 waits for its word in 1 range",
+            "INFO NodeUnsettled { node: 3, ranges: Some(1), loud: true }",
+            "INFO node 3 is settled",
+            "INFO NodeUnsettled { node: 3, ranges: Some(0), loud: true }",
+        ];
+        assert_eq!(*lines.lock().expect("the lines"), expected);
+    }
+
+    #[test]
     fn a_time_is_written_as_the_calendar_has_it() {
         for (seconds, text) in [
             (0, "1970-01-01T00:00:00.007Z"),

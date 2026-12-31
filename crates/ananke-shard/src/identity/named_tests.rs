@@ -1223,3 +1223,51 @@ fn an_old_store_at_the_place_of_the_new_one_is_not_taken_for_it() {
     assert_eq!(book.whither(three), (place(3), Some(203)), "it is heard");
     assert!(!asked(&mut book, 2), "and asked for no more");
 }
+
+/// What a node says on the wire of whether it is settled is what its server said last, and nothing before that.
+// D-320
+#[test]
+fn a_node_says_in_how_many_ranges_it_is_not_settled() {
+    for (rules, unknown) in [
+        (Variant::Correct, None),
+        (Variant::UnknownIsSettled, Some(0)),
+    ] {
+        let mut book = Book::new(is(Standing::Member, rules), 5);
+        let said = |book: &Book| {
+            let here = book.here(5, CLUSTER, Instant::ZERO).encode();
+            Here::decode(&here).expect("it reads").unsettled
+        };
+        assert_eq!(said(&book), None, "nobody has counted");
+        for (counted, expected) in [(Some(41), Some(41)), (None, unknown), (Some(0), Some(0))] {
+            book.counts(counted, Instant::ZERO);
+            assert_eq!(said(&book), expected, "{rules:?}, {counted:?}");
+        }
+    }
+}
+
+/// The log has a line of the first number, then of another one a minute later at the soonest, and of 0 at once, but
+/// not twice in a row. The trace has each change.
+// D-320
+#[test]
+fn the_log_says_once_a_minute_in_how_many_ranges_a_node_is_not_settled() {
+    let mut book = Book::new(is(Standing::Member, Variant::Correct), 5);
+    let quiet = |ranges| Some((ranges, false));
+    let loud = |ranges| Some((Some(ranges), true));
+    for (second, ranges, expected) in [
+        (0, None, None),
+        (1, Some(41), loud(41)),
+        (2, Some(41), None),
+        (3, Some(40), quiet(Some(40))),
+        (60, Some(39), quiet(Some(39))),
+        (61, Some(39), loud(39)),
+        (62, Some(0), loud(0)),
+        (63, None, quiet(None)),
+        (64, Some(0), quiet(Some(0))),
+        (65, Some(2), quiet(Some(2))),
+        (66, Some(0), quiet(Some(0))),
+        (122, Some(2), loud(2)),
+    ] {
+        let now = Instant::ZERO + Duration::from_secs(second);
+        assert_eq!(book.counts(ranges, now), expected, "second {second}");
+    }
+}
