@@ -499,6 +499,19 @@ fn an_error_of_the_disk_is_told_as_one() {
     assert!(said.contains("File too large"), "{said}");
 }
 
+/// The directory of an engine that may not be read is named in the words of the refusal.
+// D-314
+#[test]
+fn an_engine_directory_that_may_not_be_read_is_named() {
+    let node = Node::member();
+    let line = "D=\"${1%/*}/data/engine\"; chmod 300 \"$D\"; \"$0\" node --config \"$1\"; code=$?; \
+                chmod 700 \"$D\"; exit $code";
+    let (code, said) = node.runs(line);
+    let last = said.lines().last().unwrap_or_default();
+    assert_eq!(code, Some(21), "{last}");
+    assert!(last.contains(": engine: Permission denied"), "{last}");
+}
+
 /// What a start reads and writes before its store is open, each with an error of the disk: the file of the store's
 /// format, and the snapshot that is adopted.
 #[test]

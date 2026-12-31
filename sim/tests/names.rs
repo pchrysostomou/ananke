@@ -236,10 +236,16 @@ fn a_node_that_cannot_write_its_node_file_ends_and_says_no_more() {
     let (failed, all, first) = failing(seeds(), |seed| {
         let (why, sent) = names::stuck(seed);
         let once = why.len() == 1 && why[0].contains("writing NODE");
-        if once && sent == 0 {
-            return Ok(());
+        if !once || sent != 0 {
+            return Err(format!("seed {seed}: it sent {sent} packets after {why:?}"));
         }
-        Err(format!("seed {seed}: it sent {sent} packets after {why:?}"))
+        // D-314: nor can it mark the engine that it builds for a lost store. The words say what was not made.
+        let why = names::unmarked(seed);
+        let says = "the re-seed's fresh engine: marking it whole: ";
+        if why.len() != 1 || !why[0].starts_with(says) {
+            return Err(format!("seed {seed}: without a mark it ends with {why:?}"));
+        }
+        Ok(())
     });
     assert_eq!(
         failed, 0,

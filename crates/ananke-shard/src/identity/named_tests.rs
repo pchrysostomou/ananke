@@ -885,6 +885,10 @@ fn a_packet_counts_only_under_the_same_list() {
         assert_eq!(judged(second(1)), first, "and again");
         first
     };
+    let mut file = with_three(Variant::Correct, 2, 203);
+    file.is.three = [3, 1, 2];
+    let counts = file.head(Kind::Carried, 0).counts;
+    assert_eq!(counts, [1, 1, 2], "by number, whatever the file has first");
     let other = Some(Why::AnotherList);
     let right = |counts| kinds(Variant::Correct, counts);
     assert_eq!(right([1, 1, 2]), (None, vec![]), "the same list");
@@ -997,4 +1001,38 @@ fn a_new_store_has_nothing_of_the_old_one() {
     assert_eq!(book.whither(three), (place(8), Some(203)), "it is heard");
     let line = book.unwritten().expect("its place").peers[&3].clone();
     assert_eq!(line.run.count, 1, "its own start");
+}
+
+/// The old store of node 3 answers where the file has node 3. So the new one is not there: it is sent nothing
+/// until it is heard, and it is asked for on.
+// D-314
+#[test]
+fn an_old_store_at_the_place_of_the_new_one_is_not_taken_for_it() {
+    let mut book = with_three(Variant::Correct, 2, 203);
+    let (now, three) = (Instant::ZERO, name(ServerId(3)));
+    assert_eq!(book.whither(three), (place(3), Some(203)), "by the file");
+    let question = book.asks_at(place(3), now).expect("asked");
+    let list = answers(&with_three(Variant::Correct, 1, 103), question);
+    let old = from(3, Kind::Here, 101);
+    assert_eq!(book.judge(place(3), &old, &list, now), Verdict::Done);
+    assert_eq!(book.whither(three).0, three, "no place");
+    let asked = |book: &mut Book, second| {
+        let now = Instant::ZERO + Duration::from_secs(second);
+        let asked = book.questions(now).into_iter().map(|(at, _)| at);
+        asked.collect::<Vec<_>>().contains(&place(3))
+    };
+    assert!(asked(&mut book, 1), "asked for on");
+    // A late answer that no question waits for is no word of the old store either.
+    assert_eq!(book.judge(place(3), &old, &list, now), Verdict::Done);
+    assert!(!book.knows(&old), "the old store is not heard");
+    let new = Head {
+        store: 203,
+        counts: [1, 1, 2],
+        ..old
+    };
+    let question = book.asked[&place(3)].number;
+    let list = answers(&with_three(Variant::Correct, 2, 203), question);
+    assert_eq!(book.judge(place(3), &new, &list, now), Verdict::Done);
+    assert_eq!(book.whither(three), (place(3), Some(203)), "it is heard");
+    assert!(!asked(&mut book, 2), "and asked for no more");
 }

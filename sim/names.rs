@@ -539,6 +539,37 @@ pub fn stuck(seed: u64) -> (Vec<String>, usize) {
     (why, sent)
 }
 
+/// Node 3 has lost its store, and its disk takes no mark for the engine that it builds instead. Gives why it
+/// ended.
+// D-314
+#[must_use]
+pub fn unmarked(seed: u64) -> Vec<String> {
+    let mut cluster = cluster(seed, Variant::Correct);
+    cluster.write_first_range(&Bytes::from_static(b"k0"), 1);
+    let (at, config) = cluster.node(3);
+    cluster.sim.crash(at);
+    cluster.sim.run_for(UNDER_WAY);
+    cluster.sim.restart(at);
+    let (env, mark) = (cluster.sim.env(at), cluster.sim.trace_len());
+    env.clone().spawn("node", async move {
+        let dir = config.engine.dir.clone();
+        let marked = mark_store_lost(&env, &dir, "the scenario lost this node's store").await;
+        marked.expect("the store's directory is there");
+        let fresh = generation_dir(&dir, 1);
+        env.fs().refuse_next(Refused::Create, move |path| {
+            path.starts_with(&fresh) && path.ends_with("RAFT-STORE.tmp")
+        });
+        process(env, config, Variant::Correct).await;
+    });
+    cluster.sim.run_for(FOUNDED);
+    let why = |record: TraceRecord| match record.event {
+        TraceEvent::RaftServerFailed { server: 3, reason } => Some(reason),
+        _ => None,
+    };
+    let records = cluster.sim.trace_from(mark);
+    records.into_iter().filter_map(why).collect()
+}
+
 /// Runs until something is traced from here on that `is` it, [`WAITS`] at most, and says when.
 fn until(sim: &mut Sim, is: impl Fn(&TraceRecord) -> bool) -> Option<Instant> {
     let mark = sim.trace_len();
