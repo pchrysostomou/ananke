@@ -203,12 +203,13 @@ fn three_nodes_that_moved_find_each_other_after_a_loss_of_all_power() {
         failed, 0,
         "the right node, {failed} of {all} seeds: {first}"
     );
-    for (broken, rule) in [
+    let caught = [
         (Variant::PlaceNotKept, 0),
         (Variant::LatePacketMovesAt, 0),
         (Variant::AskMovesNothing, 1),
         (Variant::WrongOneStays, 2),
-    ] {
+    ]
+    .map(|(broken, rule)| {
         let (caught, all, first) = failing(seeds().min(BROKEN), |seed| {
             let (rules, ran) = course(seed, broken);
             if rules[rule] {
@@ -217,7 +218,10 @@ fn three_nodes_that_moved_find_each_other_after_a_loss_of_all_power() {
             Err(format!("seed {seed}: {ran:?}"))
         });
         println!("{broken:?}: on {caught} of {all} seeds: {first}");
-        assert_eq!(caught, all, "{broken:?} is caught");
+        (broken, caught, all)
+    });
+    for (broken, caught, all) in caught {
+        assert_eq!(caught, all, "{broken:?} is caught on each seed");
     }
 }
 

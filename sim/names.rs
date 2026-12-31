@@ -42,6 +42,9 @@ const FOUNDED: Duration = Duration::from_secs(2);
 /// How often the network keeps a second delivery of what is under way: less than any packet needs.
 const STEP: Duration = Duration::from_micros(50);
 
+/// Longer than any packet is under way.
+const UNDER_WAY: Duration = Duration::from_millis(5);
+
 /// How long a course waits for what has to happen.
 const WAITS: Duration = Duration::from_secs(10);
 
@@ -414,7 +417,7 @@ pub fn moved(seed: u64, rules: Variant) -> Moved {
         for at in [one, two, three] {
             sim.crash(at);
         }
-        sim.run_for(Duration::from_millis(5));
+        sim.run_for(UNDER_WAY);
     };
     let (sim, while_a_link_is_cut) = (&mut cluster.sim, Duration::from_millis(1500));
     power_goes(sim);
@@ -428,6 +431,8 @@ pub fn moved(seed: u64, rules: Variant) -> Moved {
     sim.run_for(FOUNDED);
 
     sim.crash(one);
+    // The late ones are the last that the two hear of it.
+    sim.run_for(UNDER_WAY);
     sim.release_frames(one, two);
     sim.release_frames(one, three);
     sim.run_for(FOUNDED);

@@ -484,7 +484,7 @@ fn a_node_that_moved_is_found_and_who_is_not_there_any_more_is_named() {
     let mut cluster = Cluster::new("");
     cluster.put("before", 3);
     let (free, _ports) = addresses();
-    let [old, there] = [1, 2].map(|at| cluster.nodes[at].addr);
+    let there = cluster.nodes[2].addr;
     let new = free[0];
     for (at, places) in [(1, &[(2, there), (3, new)][..]), (2, &[(3, new)])] {
         let node = &mut cluster.nodes[at];
@@ -501,9 +501,13 @@ fn a_node_that_moved_is_found_and_who_is_not_there_any_more_is_named() {
     let log = cluster.nodes[0].log();
     let line = log.lines().find(|line| line.contains(&says));
     assert!(line.is_some_and(|line| line.contains(" WARN ")), "{line:?}");
-    let kept = cluster.nodes[0].dir.join("data/NODE");
+    let (kept, place) = (
+        cluster.nodes[0].dir.join("data/NODE"),
+        format!(" at {there}"),
+    );
+    let of_node_2 = |line: &str| line.starts_with("peer 2 ") && line.ends_with(&place);
     wait("node 1 keeps where node 2 is", || {
-        !read(&kept).contains(&old.to_string())
+        read(&kept).lines().any(of_node_2)
     });
 
     let node = &mut cluster.nodes[0];
