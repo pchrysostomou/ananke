@@ -53,6 +53,7 @@ fn append(settled: bool) -> Message {
 fn word(store: u64) -> Message {
     Message::SettledAppend {
         store: Incarnation(store),
+        holds: false,
         term: 5,
         prev_index: 9,
         prev_term: 4,
