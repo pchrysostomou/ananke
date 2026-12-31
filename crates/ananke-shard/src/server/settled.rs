@@ -27,10 +27,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ananke_env::{Clock, Either, Environment, Instant, Socket, race};
+use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::types::Index;
-use ananke_raft::{Raft, ServerId};
 use bytes::Bytes;
 
 use super::{Local, Queue, ROOT_RANGE, ServerHost, lock, meta_client};
@@ -108,16 +108,22 @@ impl<E: Environment> ServerHost<E> {
         if placed.installing.now() {
             return self.sock.unsettled(None);
         }
-        let held: BTreeSet<RangeId> = lock(&self.stores).keys().copied().collect();
+        // By the store, which has a word once it is on the disk. The core has it before, and a crash can take it back.
+        let told = lock(&self.stores);
+        let told: BTreeMap<RangeId, Option<Index>> = told
+            .iter()
+            .map(|(range, store)| (*range, store.told_at()))
+            .collect();
+        let held: BTreeSet<RangeId> = told.keys().copied().collect();
         let spans: Vec<Span> = lock(&self.descriptors)
             .values()
             .map(|held| held.start.clone()..held.end.clone())
             .collect();
         // A replica that has a store and no core yet is on its way from an install or a split. The core knows its mark.
-        let waiting = |core: &Raft| waits(core.quarantined(), core.told_at(), core.applied());
-        let waiting = held
-            .iter()
-            .filter(|range| cores.core(**range).is_none_or(waiting));
+        let waiting = told.iter().filter(|(range, told_at)| {
+            let core = cores.core(**range);
+            core.is_none_or(|core| waits(core.quarantined(), **told_at, core.applied()))
+        });
         let rules = self.sock.rules();
         let number = count(rules, waiting.count(), &held, &spans, placed);
         self.sock.unsettled(number);
