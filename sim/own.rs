@@ -1102,19 +1102,31 @@ impl Report {
 mod tests {
     use super::*;
 
+    fn append(index: u64) -> TraceEvent {
+        TraceEvent::RaftAppend {
+            server: 1,
+            range: FIRST_USER_RANGE,
+            index,
+            entry_term: 1,
+            hash: 0,
+        }
+    }
+
+    fn commit(index: u64) -> TraceEvent {
+        TraceEvent::RaftCommit {
+            server: 1,
+            range: FIRST_USER_RANGE,
+            term: 1,
+            index,
+        }
+    }
+
     /// What a trace says of a log of node 1 that has six entries where four are the most. All six are
     /// committed, and the first is applied. Then comes `stops`. From 100 ms on the node applies one entry each
     /// ten milliseconds. The seventh is committed at `seventh`, the eighth at 140 ms, and the log is cut at
     /// `cut`.
     fn trace(stops: &[(u64, TraceEvent)], seventh: u64, cut: u64) -> Logs {
         let (server, range, term) = (1, FIRST_USER_RANGE, 1);
-        let append = |index| TraceEvent::RaftAppend {
-            server,
-            range,
-            index,
-            entry_term: term,
-            hash: 0,
-        };
         let apply = |index| TraceEvent::RaftApply {
             server,
             range,
@@ -1123,12 +1135,6 @@ mod tests {
             hash: 0,
             key: None,
             effect: ApplyEffect::Applied,
-        };
-        let commit = |index| TraceEvent::RaftCommit {
-            server,
-            range,
-            term,
-            index,
         };
         let through = 6;
         let compacted = TraceEvent::RaftCompacted {
@@ -1159,8 +1165,9 @@ mod tests {
 
     /// A server cuts behind a record that waits for what is committed when it asks. If it made a copy, it asks
     /// once its core has the word of the copy, so after what is applied next and behind the seventh entry. If
-    /// it stood still, it knew before that six are committed, and the record waits for those alone. A cut that
-    /// comes later is late.
+    /// it stood still, it knew before that six are committed, and the record waits for those alone. If it went
+    /// down, it knows only what it has heard since: its log grows anew, four are committed, and the record waits
+    /// for no more. A cut that comes later is late.
     #[test]
     fn a_log_is_due_once_its_server_goes_on_and_by_what_it_knew_to_be_committed() {
         let node = NodeId::new(0);
@@ -1175,7 +1182,15 @@ mod tests {
             (3, TraceEvent::NodePaused { node }),
             (90, TraceEvent::NodeResumed { node }),
         ];
-        for (stops, seventh, cut) in [(&[(3, copied)][..], 50, 155), (&stood, 130, 145)] {
+        let mut went_down = vec![(3, TraceEvent::NodeCrashed { node })];
+        went_down.extend((2..=6).map(|index| (90, append(index))));
+        went_down.push((90, commit(4)));
+        let each = [
+            (&[(3, copied)][..], 50, 155),
+            (&stood, 130, 145),
+            (&went_down, 130, 125),
+        ];
+        for (stops, seventh, cut) in each {
             let right = trace(stops, seventh, cut);
             assert_eq!(right.late, [], "cut in time after {stops:?}");
             assert_eq!(right.due, 2, "due again after {stops:?}");
