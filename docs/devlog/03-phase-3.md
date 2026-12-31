@@ -1,6 +1,6 @@
 # Phase 3: a thousand ranges
 
-_December 2026. The close of Phase 3, version 0.4.0._
+_December 2026. The close of Phase 3, tagged `v0.4.0`; its five crates are on crates.io._
 
 ## What Phase 3 built
 
