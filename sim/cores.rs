@@ -54,6 +54,8 @@ struct Store {
     quarantined: bool,
     /// Whether a leader has told it that its loss is settled.
     settled: bool,
+    /// Whether that word gave it its vote back (D-315).
+    votes_again: bool,
     /// Its incarnation (D-042). A store that was made fresh has the first.
     incarnation: u64,
     /// The voters that a server starts with where its log names none.
@@ -68,6 +70,7 @@ impl Store {
             log: Vec::new(),
             quarantined: false,
             settled: false,
+            votes_again: false,
             incarnation: 1,
             initial: initial.to_vec(),
         }
@@ -77,6 +80,7 @@ impl Store {
         self.term = persist.term;
         self.vote = persist.vote;
         self.settled |= persist.settled;
+        self.votes_again |= persist.votes_again;
         assert!(persist.compact_to.is_none(), "no log here is compacted");
         if let Some(from) = persist.truncate_from {
             self.log.retain(|entry| entry.index < from);
@@ -118,6 +122,8 @@ struct Group {
     shares: bool,
     /// Whether the messages name the store that they are for (D-312). A core reads it at its start.
     names: bool,
+    /// Whether a store that a re-seed built votes again (D-315), which takes `names` too. Read at a start as well.
+    again: bool,
     /// How many voters the group starts with: servers 1 to this.
     voters: usize,
     cores: BTreeMap<u64, Raft>,
@@ -178,6 +184,7 @@ impl Group {
             variants,
             shares,
             names: false,
+            again: false,
             voters: voters.len(),
             cores: BTreeMap::new(),
             stores: BTreeMap::new(),
@@ -229,6 +236,7 @@ impl Group {
                 variants: self.variants,
                 reads_share_rounds: self.shares,
                 names_stores: self.names,
+                rebuilt_stores_vote: self.again,
                 ..RaftConfig::default()
             },
             id * 7919 + self.numbers,
@@ -240,7 +248,9 @@ impl Group {
             store.log,
             store.quarantined,
         );
-        if store.settled {
+        if store.votes_again {
+            core.vote_again();
+        } else if store.settled {
             core.settle();
         }
         let recovered = TraceEvent::RaftRecovered {

@@ -2192,11 +2192,22 @@ where
     T: Into<Traced<'a>>,
 {
     let mut lost: BTreeSet<u64> = BTreeSet::new();
+    // D-315: the replicas on such a store that vote again, each until its server loses that store.
+    let mut again: BTreeSet<(u64, u64)> = BTreeSet::new();
     for traced in events {
         let traced = traced.into();
         match traced.event {
             TraceEvent::RaftRefused { server, .. } => {
                 lost.insert(*server);
+                again.retain(|(replica, _)| replica != server);
+            }
+            TraceEvent::RaftVotesAgain { server, range, .. } => {
+                again.insert((*server, *range));
+            }
+            TraceEvent::RangeRemoved { range, .. } => {
+                if let Some(node) = traced.node {
+                    again.remove(&(node, *range));
+                }
             }
             TraceEvent::RaftVote {
                 server,
@@ -2205,7 +2216,7 @@ where
                 candidate,
                 granted: true,
                 pre,
-            } if lost.contains(server) => {
+            } if lost.contains(server) && !again.contains(&(*server, *range)) => {
                 let what = if *pre { "pre-vote" } else { "vote" };
                 return Err(format!(
                     "a lost store: server {server} lost its store and then gave server {candidate} its {what} in term {term} of group {range}"
@@ -2216,7 +2227,7 @@ where
                 range,
                 term,
                 ..
-            } if lost.contains(server) => {
+            } if lost.contains(server) && !again.contains(&(*server, *range)) => {
                 return Err(format!(
                     "a lost store: server {server} lost its store and then led term {term} of group {range}"
                 ));

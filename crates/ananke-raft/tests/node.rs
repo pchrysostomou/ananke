@@ -1253,6 +1253,7 @@ fn a_leader_that_was_slow_to_write_takes_the_answers_that_waited() {
                     config: None,
                     compact_to: None,
                     settled: false,
+                    votes_again: false,
                 };
                 store.persist(&persist).await.unwrap();
             })
@@ -1899,6 +1900,7 @@ fn a_server_whose_store_lost_state_asks_to_be_reseeded_and_grants_nothing() {
                     config: None,
                     compact_to: None,
                     settled: false,
+                    votes_again: false,
                 })
                 .await
                 .unwrap();
@@ -2081,6 +2083,7 @@ fn a_refusal_is_durable_and_the_refused_engine_does_no_work() {
                     config: None,
                     compact_to: None,
                     settled: false,
+                    votes_again: false,
                 })
                 .await
                 .unwrap();
@@ -2099,6 +2102,7 @@ fn a_refusal_is_durable_and_the_refused_engine_does_no_work() {
                     config: None,
                     compact_to: None,
                     settled: false,
+                    votes_again: false,
                 })
                 .await
                 .unwrap();
@@ -2370,6 +2374,7 @@ fn a_store_whose_log_record_rotted_reseeds_and_keeps_its_record() {
                     config: None,
                     compact_to: None,
                     settled: false,
+                    votes_again: false,
                 })
                 .await
                 .unwrap();

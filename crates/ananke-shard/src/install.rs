@@ -3569,6 +3569,7 @@ impl<E: Environment> Task<E> {
             quarantined: self.on_a_reseed,
             // The word belongs to the store that was told it, and this one is new (D-212).
             settled: false,
+            votes_again: false,
             incarnation,
         };
         let mut batch = snapshot::repair_writes(
@@ -5828,6 +5829,7 @@ pub(crate) mod tests {
             config: None,
             compact_to: None,
             settled: false,
+            votes_again: false,
         };
         store.persist(&hard).await.expect("a persist");
         let last_contact = env.clock().now();
@@ -7787,6 +7789,7 @@ pub(crate) mod tests {
                 tail: Vec::new(),
                 quarantined: false,
                 settled: false,
+                votes_again: false,
                 incarnation: 7,
             };
             task.finish(R2, FOLLOWER, repair, env.decision()).await;
@@ -8035,6 +8038,7 @@ pub(crate) mod tests {
                     quarantined: false,
                     incarnation: 7,
                     settled: false,
+                    votes_again: false,
                 };
                 task.finish(R2, from, repair, env.decision()).await;
                 let let_go = local.remove_first(|_| true).map(|answer| match answer {
@@ -8140,6 +8144,8 @@ pub(crate) mod tests {
             quarantined: false,
             incarnation: 7,
             settled: false,
+            votes_again: false,
+            votes_again: false,
         }
     }
 
@@ -10382,6 +10388,7 @@ pub(crate) mod tests {
                         quarantined: false,
                         incarnation: 7,
                         settled: false,
+                        votes_again: false,
                     };
                     task.finish(R2, from, repair, env.decision()).await;
                     let switched = matches!(

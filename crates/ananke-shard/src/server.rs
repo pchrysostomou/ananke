@@ -1930,6 +1930,8 @@ impl<E: Environment> ServerHost<E> {
             // core beside the term above, so the switch makes both durable or neither, and
             // the word never stands without the term it came in (D-212).
             settled: core.settled(),
+            votes_again: core.votes_again(),
+            votes_again: core.votes_again(),
             // An install into a live store keeps its incarnation: the kept tail is
             // everything acknowledged past the snapshot, so nothing a leader matched
             // is lost (D-042).
@@ -12055,6 +12057,7 @@ mod tests {
                         quarantined: held.quarantined,
                         incarnation: 77,
                         settled: false,
+                        votes_again: false,
                     };
                     let mut batch = ananke_raft::snapshot::repair_writes(
                         &right,

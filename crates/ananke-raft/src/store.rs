@@ -24,7 +24,7 @@
 //! |---|---|
 //! | `0 / g / 0 / hard` | `term: u64 \| vote: u64 (u64::MAX for none)` |
 //! | `0 / g / 0 / applied` | `applied: u64` |
-//! | `0 / g / 0 / reseeded` | present on a store a re-seed rebuilt (RAFT.md §3): `1`, or `2` once a leader has told the store that its loss is settled (D-212) |
+//! | `0 / g / 0 / reseeded` | present on a store a re-seed rebuilt (RAFT.md §3): `1`, `3` once it votes again (D-315), or `2` once a leader has told the store that its loss is settled (D-212) |
 //! | `0 / g / 0 / incarnation` | `incarnation: u64`: 1 for a store started fresh, a fresh value on every store a re-seed rebuilt |
 //! | `0 / g / 1 / <index: u64 BE>` | `term: u64 \| payload` |
 //! | `0 / g / 2 / config` | `index: u64 \| configuration` |
@@ -1084,6 +1084,9 @@ pub struct Recovered {
     /// quarantined.
     // D-212: a re-seeded follower counts behind a fence.
     pub settled: bool,
+    /// Whether that word said too that this store holds its committed fence, so that it votes (D-315): the server
+    /// restores its core with [`Raft::vote_again`](crate::core::Raft::vote_again).
+    pub votes_again: bool,
 }
 
 /// What the quarantine flag's key holds (D-035): the store was rebuilt by a re-seed, and
@@ -1091,8 +1094,15 @@ pub struct Recovered {
 /// of the key says that the store is quarantined, so a build that knows no word reads the
 /// same quarantine from either value, and the store's format has no new version.
 // D-212: a re-seeded follower counts behind a fence.
-pub(crate) fn quarantine_value(settled: bool) -> Bytes {
-    Bytes::from_static(if settled { &[2] } else { &[1] })
+///
+/// 3 says that the store holds its fence too and votes again (D-315). A 2 was said without that, by the rule before,
+/// and gives no vote. A build that does not know the 3 reads "not settled", which costs its leader one entry.
+pub(crate) fn quarantine_value(settled: bool, votes_again: bool) -> Bytes {
+    Bytes::from_static(match (settled, votes_again) {
+        (true, true) => &[3],
+        (true, false) => &[2],
+        (false, _) => &[1],
+    })
 }
 
 /// What the quarantine flag's key says of a store that holds it: whether its loss is
@@ -1100,7 +1110,7 @@ pub(crate) fn quarantine_value(settled: bool) -> Bytes {
 /// mark, which costs its next leader one entry; the other mistake would cost a commit.
 // D-212: a re-seeded follower counts behind a fence.
 fn decode_settled(value: &Bytes) -> bool {
-    *value == quarantine_value(true)
+    *value == quarantine_value(true, false) || *value == quarantine_value(true, true)
 }
 
 pub(crate) fn encode_snapshot_record(record: &SnapshotRecord) -> Bytes {
@@ -1261,6 +1271,7 @@ impl<E: Environment> RaftStore<E> {
         let quarantined = quarantine.is_some();
         // D-212: a re-seeded follower counts behind a fence.
         let settled = quarantine.as_ref().is_some_and(decode_settled);
+        let votes_again = quarantine.is_some_and(|value| value == quarantine_value(true, true));
         // The incarnation number: a fresh store starts at the first and writes
         // it here, synced, so every store carries the key explicitly; an
         // installed store carries the one its repair wrote.
@@ -1338,6 +1349,7 @@ impl<E: Environment> RaftStore<E> {
                 snapshot: record,
                 quarantined,
                 settled,
+                votes_again,
             },
         ))
     }
@@ -1591,7 +1603,7 @@ impl<E: Environment> RaftStore<E> {
     // PROPOSED(D-081): the mark's durability is the variant's one difference (D-067).
     pub async fn mark_reseeded(&mut self, incarnation: u64, sync: bool) -> io::Result<()> {
         let mut batch = WriteBatch::new();
-        batch.put(self.prefix.quarantine_key(), quarantine_value(false));
+        batch.put(self.prefix.quarantine_key(), quarantine_value(false, false));
         batch.put(
             self.prefix.incarnation_key(),
             encode_incarnation(incarnation),
@@ -1676,7 +1688,10 @@ impl<E: Environment> RaftStore<E> {
         }
         // D-212: a re-seeded follower counts behind a fence.
         if persist.settled {
-            batch.put(self.prefix.quarantine_key(), quarantine_value(true));
+            batch.put(
+                self.prefix.quarantine_key(),
+                quarantine_value(true, persist.votes_again),
+            );
         }
         if batch.is_empty() {
             return Ok(());
@@ -1909,7 +1924,7 @@ pub fn split_state_into(
     batch: &mut WriteBatch,
 ) {
     if quarantined {
-        batch.put(prefix.quarantine_key(), quarantine_value(false));
+        batch.put(prefix.quarantine_key(), quarantine_value(false, false));
     }
     batch.put(prefix.hard_key(), encode_hard(hard.0, hard.1));
     batch.put(prefix.applied_key(), encode_applied(index));
