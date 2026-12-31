@@ -54693,7 +54693,7 @@ it. *A check in the core* would need the number there, which every restore and i
   three crates are green (run 52954171601). None of the older ones comes to a settled loss. `names::rebuilt` does, on
   1,000 seeds: node 3 builds its store anew, each append to it in the first user range names the store from then on, and
   for 25 of the longest election timeouts it asks nobody whether a replica was removed. With the named append left out
-  of the list above it asks (run 52975252604).
+  of the list above it asks (run 52975252604; its row is weighed in run 52976070038).
 
 *No check got weaker,* and no rule of voting changes: a store that a re-seed rebuilt still votes for nobody (#457).
 
