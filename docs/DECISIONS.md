@@ -55124,4 +55124,30 @@ replaces a store yet.
 
 ---
 
-_Next entry: D-319. Add one before implementing anything not covered above._
+## D-322 — What the checklist of a release asks besides, and that 0.3.0 has only a tag
+
+**Decided 2027-01-01** on D-292 (the checklist) and D-202 (several pull requests in one).
+
+**The checklist.**
+- *The last night runs on the very commit that goes out,* also before a beta and before 1.0. That stood there for an
+  alpha alone, so a beta could have gone out by the nights of an earlier commit.
+- *Each crate that a release depends on* is in the version that the tests ran with, and none of them was withdrawn.
+  `ananke-storage` 0.2.0 was withdrawn on 31 December 2026 for #468. The same can happen to a crate that we use, and
+  nobody tells us.
+- *The label `data`* is also for a fault that needs a disk that lies or a person's mistake first. #23 and #460 are such,
+  so the "none" of a beta means them too.
+
+**Several pull requests in one.** Where a check of the combined head is red, the pull request that caused it may come
+back with a new approved head, in a new branch. The rule had only the branch without it.
+
+**0.3.0** has the tag `v0.3.0` and was never on crates.io, as RELEASES.md says since 0.4.0. SHARD.md said in two places
+that it was published, and BOOTSTRAP_PROMPT.md in its status of September. SHARD.md is put right, and the old status has
+a note.
+
+**The notes of the next release** left out what the entries of the last days had decided: what a server with an identity
+does on an empty disk (D-306), what a copy that is needed holds up (D-301), a rebuilt store that votes again (D-316,
+D-317), and the one thread and the queued frames of `ananke-env` (D-298, D-307).
+
+---
+
+_Next entry: D-323. Add one before implementing anything not covered above._

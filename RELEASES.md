@@ -15,7 +15,8 @@ story of each phase in its [devlog](docs/devlog).
   that finds nothing on its disk founds nothing, votes for nobody, and says so in its log. Up to 0.4.0 such a node takes
   itself for a new one, and a write that a client was told is done can be lost
   ([#43](https://github.com/pchrysostomou/ananke/issues/43)). A program of your own that runs `ananke_shard::server::run`
-  has this only where it gives the node an identity. Still open: a node of `ananke-server` whose disk is lost cannot be
+  has this only where it gives the node an identity. Such a server founds nothing: on an empty disk its start ends, and
+  founding the node is up to your program. Still open: a node of `ananke-server` whose disk is lost cannot be
   filled again ([#459](https://github.com/pchrysostomou/ananke/issues/459)), and one that goes on from an older copy of its
   disk is not stopped ([#460](https://github.com/pchrysostomou/ananke/issues/460)).
 - **A node may get another address, and the nodes go by one list of their stores.** A node keeps where it heard the others
@@ -25,11 +26,24 @@ story of each phase in its [devlog](docs/devlog).
   nodes hear each other only where both have the same list of the three stores: the one with the older list gets the newer
   one first. This is for a node with a new disk, and the command that gives it one is still open (#459, above). All this too
   is there only for a node that has an identity.
-- **A leader copies a range only for a node that needs the copy, and a log has a bound on its bytes.** Up to 0.4.0 it copies at
-  each `snapshot_threshold` entries, needed or not, and meanwhile no range of that node applies anything
-  ([#461](https://github.com/pchrysostomou/ananke/issues/461)). With `ananke-server node` a log is due to be cut at 4,096
-  entries or 8 MiB, whichever comes first, and a leader keeps up to four times as much for a node that lags. A program of
-  your own turns this on with `copies_on_demand` and `log_bytes` of `RaftConfig`.
+- **A node whose store was given up and filled again votes again.** Where a start finds that something of the store is lost,
+  the node gives it up and the others fill it. Up to 0.4.0 such a store never votes again, so from then on a cluster of
+  three stands still whenever one of the other two is away ([#457](https://github.com/pchrysostomou/ananke/issues/457)).
+  With `ananke-server node` it votes again in each range once it has caught up and the leader has told it so.
+  [docs/RUNNING.md](docs/RUNNING.md) says which lines of the log to wait for before another node may be away. A program of
+  your own turns this on with `names_stores` and `rebuilt_stores_vote` of `RaftConfig`. A change of the voters waits then
+  until the voters that it counts on have shown that they vote.
+- **A leader copies a range only for a node that needs the copy, and a log has a bound on its bytes.** Up to 0.4.0 it copies
+  at each `snapshot_threshold` entries, needed or not, and meanwhile no range of that node applies anything
+  ([#461](https://github.com/pchrysostomou/ananke/issues/461)). Where a node needs a copy, that is still so while the copy
+  is made. With `ananke-server node` a log is due to be cut at 4,096 entries or 8 MiB, whichever comes first, and a leader
+  keeps up to four times as much for a node that lags. A program of your own turns this on with `copies_on_demand` and
+  `log_bytes` of `RaftConfig`.
+- **`ananke-env`: a program can run on one thread, and a second one watches it.** `RealEnv::run_on_one_thread` runs
+  everything on the thread that calls it. Where a call to the disk hangs for longer than `Watch` allows, the watch writes
+  which one and ends the process. A step that holds the thread for long is traced and ends nothing. `ananke-server node`
+  runs so, and `RealEnv::run` is what it was. A frame that still waits when its connection ends goes out on the next one
+  now.
 - **A node refuses a key above 4 KiB and a value above 128 KiB,** with the new answer `SplitRefusal::TooLarge`. That holds for
   each program that runs `ananke_shard::server::run`
   ([#454](https://github.com/pchrysostomou/ananke/issues/454)).
