@@ -4610,6 +4610,8 @@ impl Raft {
                 ..
             } => self.on_request_vote(from, last_index, last_term, asker),
             Message::TimeoutNow { .. } => self.on_timeout_now(from),
+            // D-312: an AppendEntries was made of it above.
+            Message::SettledAppend { .. } => {}
             Message::RequestVoteResponse { granted, .. } => {
                 self.on_request_vote_response(from, granted)
             }
