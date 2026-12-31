@@ -522,8 +522,9 @@ fn a_new_store_that_was_cut_at_any_step_never_opens_fresh() {
                 env.fs().refuse_after(skip, KIND);
             }
             let actions = vec![Action::MarkLost(STORE)];
-            disk.perform(Some(there), actions, None).await;
-            env.fs().refused()
+            let next = disk.perform(Some(there), actions, None).await;
+            let done = matches!(next, Next::Event(Event::Done));
+            (done, env.fs().refused().is_none())
         })
     };
     for (rules, opens) in [
@@ -539,12 +540,12 @@ fn a_new_store_that_was_cut_at_any_step_never_opens_fresh() {
                     let actions = vec![Action::Write(joining(STORE))];
                     disk(&env, rules).perform(None, actions, None).await;
                 });
-                let refused = marks(&mut sim, node, rules, Some(skip));
-                ended |= refused.is_none();
+                ended |= marks(&mut sim, node, rules, Some(skip)).1;
                 cut(&mut sim, node, power);
                 fresh |= own(&mut sim, node, STORE) == Own::Whole;
                 // The next start marks it, whatever was cut.
-                assert_eq!(marks(&mut sim, node, rules, None), None);
+                let (marked, _) = marks(&mut sim, node, rules, None);
+                assert!(marked, "operation {skip}: the next start marks it");
                 cut(&mut sim, node, power);
                 let own = own(&mut sim, node, STORE);
                 fresh |= own == Own::Whole;

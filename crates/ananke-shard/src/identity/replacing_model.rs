@@ -346,6 +346,25 @@ impl World {
         !takes.is_empty()
     }
 
+    /// An answer that lacks the store of who asks, and has nothing newer, changes nothing once a `Take` is out to
+    /// both: the next one would be the same packet, and that can be heard at any time. Without this a scene has
+    /// several times as many worlds.
+    fn forgets(&mut self, rules: Variant) {
+        for machine in &mut self.machines {
+            let mut others = (1..=3).filter(|node| *node != machine.node);
+            let out = others.all(|node| self.takes.contains(&machine.take(node)));
+            if machine.does != Does::Takes || !out || rules == Variant::RunsAfterOneAnswer {
+                continue;
+            }
+            let (mine, own) = (machine.disk.list, at(machine.node));
+            machine.open.retain(|(_, disk)| {
+                let mut both = disk.list.iter().zip(&mine);
+                let newer = both.any(|(theirs, mine)| theirs.0 >= mine.0 && theirs != mine);
+                newer || disk.list[own] == mine[own]
+            });
+        }
+    }
+
     /// Two stores of one list have nothing, so a range whose fence needs two settled ones stands still.
     fn stands_still(&self) -> bool {
         let unsettled = |(_, store): &&(u8, u8)| {
@@ -519,7 +538,8 @@ impl World {
         if again.says(at, &machine.steps(scene.rules).second(1)) {
             worlds.push((Happens::AsksAgain(at), again));
         }
-        let one = scene.rules == Variant::AsksOne;
+        // In S3 one answer by a newer list is enough to go back to S1.
+        let one = scene.rules == Variant::AsksOne || machine.does == Does::Takes;
         let alone = machine.open.iter().filter(|_| one).map(|it| vec![*it]);
         let pairs = machine.open.iter().flat_map(|it| {
             let others = machine.open.iter().filter(|other| other.0 > it.0);
@@ -801,6 +821,7 @@ fn explore(scene: &Scene) -> Seen {
         for world in &layer {
             let key = world.key();
             let mut more = world.next(scene);
+            more.iter_mut().for_each(|it| it.1.forgets(scene.rules));
             let mut fault = None;
             if more.iter().all(|(_, next)| next == world) {
                 match world.waits(scene) {
@@ -817,7 +838,8 @@ fn explore(scene: &Scene) -> Seen {
                     .collect(),
             );
             world.mishaps(scene, &mut more);
-            for (happens, next) in more {
+            for (happens, mut next) in more {
+                next.forgets(scene.rules);
                 let to = next.key();
                 if fault.is_some() || from.contains_key(&to) {
                     continue;
@@ -969,7 +991,7 @@ fn each_rule_of_a_replace_is_needed() {
             older,
         ),
         (Variant::UnsettledTakes, scene(ONE, 1, 1, 2), two),
-        (Variant::AsksOne, scene(ONE, 1, 1, 2), two),
+        (Variant::AsksOne, filled(scene(ONE, 1, 0, 2)), two),
         (Variant::OldStoreAnswers, scene(TWO_ORDERS, 1, 0, 3), two),
         (Variant::ListFromAnyStore, scene(TWO_ORDERS, 1, 0, 3), two),
         (Variant::TakesUnasked, filled(scene(ONE, 1, 0, 2)), two),

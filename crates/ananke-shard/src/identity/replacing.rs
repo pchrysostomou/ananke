@@ -308,7 +308,7 @@ impl Replacing {
         if !open || !self.others().contains(&head.node) {
             return Vec::new();
         }
-        if self.takes && self.is_behind(here) {
+        if self.takes && self.is_behind(head, here) {
             self.back(None);
             return Vec::new();
         }
@@ -330,10 +330,16 @@ impl Replacing {
         }
     }
 
-    /// Whether `here` has a store that `NODE` does not have, under a higher count or under the same one.
-    fn is_behind(&self, here: &Here) -> bool {
+    /// Whether `here` has a store that `NODE` does not have, under a higher count or under the same one. Only the
+    /// list of a member counts, and only of one that stands on the joined list ([`mod@super::lists`]).
+    fn is_behind(&self, head: &Head, here: &Here) -> bool {
         let mine = self.node.as_ref().map(places).unwrap_or_default();
-        told(here).iter().any(|(id, (count, store))| {
+        let theirs = told(here);
+        let member = here.is == Is::Stands(Standing::Member);
+        if !member || !stands(&joined(&mine, &theirs), head) {
+            return false;
+        }
+        theirs.iter().any(|(id, (count, store))| {
             let known = mine.get(id);
             known.is_none_or(|(have, of)| count > have || (count == have && store != of))
         })
@@ -355,13 +361,14 @@ impl Replacing {
             return Err(Waits::AnotherCluster(head.node));
         }
         let mut both: Vec<(&Heard, &Heard)> = Vec::new();
-        if self.rules == Variant::AsksOne {
-            both.extend(self.heard.values().filter(is_member).map(|it| (it, it)));
-        } else {
-            let mut silent = others.iter().filter(|node| of(**node).next().is_none());
-            if let Some(node) = silent.next() {
+        let silent = others.iter().find(|node| of(**node).next().is_none());
+        if let Some(node) = silent {
+            let one = self.heard.values().find(is_member);
+            let Some(one) = one.filter(|_| self.rules == Variant::AsksOne) else {
                 return Err(Waits::Answer(*node));
-            }
+            };
+            both.push((one, one));
+        } else {
             if self.heard.values().all(|(_, here)| here.is == Is::Blank) {
                 return Err(Waits::NoCluster);
             }
