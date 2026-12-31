@@ -8,8 +8,8 @@ approval itself. §12's stages were approved by the owner on 2026-09-15 as draft
 two additions: a green ten-thousand-seed nightly on a stage's branch before the stage is
 tagged, and Stage A's decision and test on a v0.3.0 store. The choices listed at the end
 of §13 were answered by the owner on 2026-09-15 and are recorded there. The last stage is in
-since 2026-12-29, D-289 answers its list in §12 clause by clause, and the release that ends
-the phase is out since 2026-12-31: the tag `v0.4.0` on 40c1a003._
+since 2026-12-29, D-289 answers its list in §12 clause by clause, and the release that
+ends the phase is out since 2026-12-31: the tag `v0.4.0` on 40c1a003._
 
 **A stated assumption.** Phase 3 has no transactions: Percolator is Phase 4 (D-006, SPEC
 §5). Every "atomic" below is one engine `WriteBatch` on one node (D-024), written by the

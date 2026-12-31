@@ -124,8 +124,8 @@ hand, kills the one that leads and reads the key back, and
 `crates/ananke-server/tests/cluster.rs` does so in each CI run. A node refuses reads above a
 bound (D-295). Two faults that the work had shown were mended before it: one could lose
 acknowledged writes (D-303), the other gave a sound store up (D-304). Release 0.4.0 has both
-mends. Each log has a bound now, and a leader copies a range only for a server that needs it
-(D-301).
+mends. Not in it: each log has a bound, and a leader copies a range only for a server that
+needs it (D-301).
 
 **2026-12-29, the program that runs real nodes is begun (D-292).** Its plan and where it stands
 are in #459, together with the repairs of #43, #356, #435 and #457. What a release needs from
