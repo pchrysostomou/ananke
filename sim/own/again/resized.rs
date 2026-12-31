@@ -65,12 +65,25 @@ pub enum Course {
     Merge,
 }
 
-/// When the operator begins to ask.
+/// When the operator begins to ask, as node 3 is rebuilt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum When {
+pub enum When {
+    /// As it goes down.
     Down,
+    /// As its replica of the user range has its state again.
     Filled,
+    /// Once every replica on it votes.
     Told,
+}
+
+/// When the operator of the run of `seed` begins. Three seeds in a row have the same, since the settings
+/// that the seed draws go by every third one.
+fn when(seed: u64) -> When {
+    match seed / 3 % 3 {
+        0 => When::Down,
+        1 => When::Filled,
+        _ => When::Told,
+    }
 }
 
 /// What the operator is to ask for: the range, its generation, and the command.
@@ -124,15 +137,17 @@ struct Seen {
     /// Those whose store says that it was built after a loss, and those that were told that they vote again.
     marked: BTreeSet<(u64, u64)>,
     told: BTreeSet<(u64, u64)>,
-    /// The right halves that splits on this node have made since its loss.
-    halves: BTreeSet<(u64, u64)>,
+    /// The right halves that splits on this node have made since its loss, each with whether the parent's
+    /// store had been told by then.
+    halves: BTreeMap<(u64, u64), bool>,
     /// The right range of each split, in the order of their first apply, and of each merge.
     splits: Vec<u64>,
     merges: BTreeSet<u64>,
-    /// How many splits a rebuilt node applied that found the right half there, and how many merges one
-    /// applied.
+    /// How many splits a rebuilt node applied that found the right half there.
     found: usize,
-    joined: usize,
+    /// How many merges a rebuilt node applied while one of the two stores had not been told, and how many
+    /// once both had.
+    joined: [usize; 2],
 }
 
 impl Seen {
@@ -179,14 +194,21 @@ impl Seen {
                     }
                     self.found += usize::from(self.held.contains(&(on, *right)));
                 }
-                TraceEvent::RangeCreated { range, cause, .. } => {
-                    if *cause == RangeCause::Split && self.lost.contains(&on) {
-                        self.halves.insert((on, *range));
-                    }
+                TraceEvent::RangeCreated {
+                    range,
+                    cause: RangeCause::Split,
+                    parent: Some(parent),
+                    ..
+                } if self.lost.contains(&on) => {
+                    let told = self.votes_in(on, *parent);
+                    self.halves.insert((on, *range), told);
                 }
-                TraceEvent::RangeMerged { right, .. } => {
+                TraceEvent::RangeMerged { range, right, .. } => {
                     self.merges.insert(*right);
-                    self.joined += usize::from(self.lost.contains(&on));
+                    if self.lost.contains(&on) {
+                        let told = self.votes_in(on, *range) && self.votes_in(on, *right);
+                        self.joined[usize::from(told)] += 1;
+                    }
                 }
                 TraceEvent::RangeRemoved { range, .. } => {
                     for of in [&mut self.held, &mut self.marked, &mut self.told] {
@@ -205,14 +227,18 @@ impl Seen {
         live.copied().collect()
     }
 
-    /// Whether every range has had a leader and has a replica on `node` that votes. One on a node that never
-    /// lost its store does.
+    /// Whether the replica of `range` on `node` votes. One on a node that never lost its store does.
+    fn votes_in(&self, node: u64, range: u64) -> bool {
+        let at = (node, range);
+        let told = !self.marked.contains(&at) || self.told.contains(&at);
+        !self.lost.contains(&node) || self.held.contains(&at) && told
+    }
+
+    /// Whether every range has had a leader and has a replica on `node` that votes.
     fn votes(&self, node: u64) -> bool {
-        self.ranges().iter().all(|range| {
-            let (at, led) = ((node, *range), self.leaders.contains_key(range));
-            let told = !self.marked.contains(&at) || self.told.contains(&at);
-            led && (!self.lost.contains(&node) || self.held.contains(&at) && told)
-        })
+        self.ranges()
+            .iter()
+            .all(|range| self.leaders.contains_key(range) && self.votes_in(node, *range))
     }
 
     /// Whether every replica of every range votes.
@@ -246,6 +272,7 @@ struct Stage {
     configs: Vec<ServerConfig>,
     timeout: Duration,
     drawn: Pcg32,
+    when: When,
     wanted: Wanted,
     shared: Arc<Mutex<Shared>>,
     /// Where the trace stood as the last node went away for good.
@@ -325,7 +352,6 @@ impl Stage {
         }
 
         // The first node loses its engine, and the operator asks.
-        let when = [When::Down, When::Filled, When::Told][pick(self.drawn.below(3))];
         let (command, done): (Command, fn(&Seen) -> bool) = match course {
             Course::Split => (split(), Seen::is_split),
             Course::Merge => {
@@ -333,11 +359,11 @@ impl Stage {
                 (Command::RequestMerge { right }, Seen::is_merged)
             }
         };
-        if when == When::Down {
+        if self.when == When::Down {
             self.asks(command.clone());
         }
         self.loses_its_engine(FIRST, "the first loss")?;
-        match when {
+        match self.when {
             When::Down => {}
             When::Filled => self.until("the first range", |seen| {
                 seen.held.contains(&(FIRST, FIRST_USER_RANGE))
@@ -383,20 +409,34 @@ impl Stage {
     }
 }
 
+/// The right halves that splits made on rebuilt nodes, by what the parent's store had been told then.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Halves {
+    /// It had no word yet.
+    pub untold: usize,
+    /// It had its word, and marked the half all the same: the split's entry is from before the word.
+    pub before: usize,
+    /// It had its word, and the half has no mark: the entry lies behind the word.
+    pub behind: usize,
+}
+
 /// What came of a run.
 pub struct Report {
     /// The seed.
     pub seed: u64,
     /// What the operator asked for.
     pub course: Course,
+    /// When he began to ask, as node 3 was rebuilt.
+    pub when: When,
     /// The first step of the run that did not end in time.
     pub late: Option<&'static str>,
-    /// How many right halves a split made on a rebuilt node, and how many of them its store marked.
-    pub halves: (usize, usize),
+    /// How many right halves splits made on rebuilt nodes.
+    pub halves: Halves,
     /// How many splits on a rebuilt node found their right half there.
     pub found: usize,
-    /// How many merges applied on a node after its loss.
-    pub merges: usize,
+    /// How many merges a rebuilt node applied while the store of one of the two ranges had not been told that
+    /// it votes again, and how many once both had.
+    pub merges: [usize; 2],
     /// How often a rebuilt store led, from the last loss on.
     pub led: usize,
     /// The run's header.
@@ -478,6 +518,7 @@ pub fn run(seed: u64, course: Course, bug: Option<NodeVariant>) -> Report {
         configs,
         timeout,
         drawn,
+        when: when(seed),
         wanted,
         shared,
         alone: None,
@@ -494,11 +535,20 @@ pub fn run(seed: u64, course: Course, bug: Option<NodeVariant>) -> Report {
             marked.insert((server, range));
         }
     }
+    let mut halves = Halves::default();
+    for (half, told) in &seen.halves {
+        *match (told, marked.contains(half)) {
+            (false, _) => &mut halves.untold,
+            (true, true) => &mut halves.before,
+            (true, false) => &mut halves.behind,
+        } += 1;
+    }
     Report {
         seed,
         course,
+        when: when(seed),
         late,
-        halves: (seen.halves.len(), seen.halves.intersection(&marked).count()),
+        halves,
         found: seen.found,
         merges: seen.joined,
         led: alone.map_or(0, |from| records[from..].iter().filter(leads).count()),
@@ -511,11 +561,35 @@ impl Report {
     /// The run in one line.
     #[must_use]
     pub fn figures(&self) -> String {
+        let came: Vec<String> = self
+            .reached()
+            .into_iter()
+            .filter(|(_, times)| *times > 0)
+            .map(|(what, times)| format!("{what} {times}"))
+            .collect();
         format!(
-            "seed {}: splits made {} right halves on rebuilt nodes, {} of them marked, and found {} there; {} merges; \
-             rebuilt stores led {} times at the end; late: {:?}",
-            self.seed, self.halves.0, self.halves.1, self.found, self.merges, self.led, self.late
+            "seed {}, late: {:?}: {}",
+            self.seed,
+            self.late,
+            came.join(", ")
         )
+    }
+
+    /// How often the run came to each thing.
+    #[must_use]
+    pub fn reached(&self) -> [(&'static str, usize); 9] {
+        let asked = |when| usize::from(self.when == when);
+        [
+            ("asked as the node went down", asked(When::Down)),
+            ("asked as it had the range again", asked(When::Filled)),
+            ("asked once it voted", asked(When::Told)),
+            ("right halves before the word", self.halves.untold),
+            ("right halves of an older entry", self.halves.before),
+            ("right halves behind the word", self.halves.behind),
+            ("merges before a word", self.merges[0]),
+            ("merges after both", self.merges[1]),
+            ("rebuilt stores led", self.led),
+        ]
     }
 
     /// What has to hold of a run.
@@ -526,9 +600,14 @@ impl Report {
     pub fn check(&self) -> Result<(), String> {
         let fail = |what: String| Err(format!("{what}: {}", self.figures()));
         holds(&self.records).or_else(fail)?;
-        match self.late {
-            Some(what) => fail(format!("not in time: {what}")),
-            None => Ok(()),
+        if let Some(what) = self.late {
+            return fail(format!("not in time: {what}"));
+        }
+        // A rebuilt node gets a user range by a snapshot, and never by its log (D-225). The range's keys keep
+        // the right half out until the split applies.
+        match self.found {
+            0 => Ok(()),
+            found => fail(format!("{found} splits found their right half there")),
         }
     }
 

@@ -1,6 +1,8 @@
 //! A node of the program that builds a new engine, and another that goes away for good (`ananke_sim::own::again`).
 // D-316
 
+use std::collections::BTreeMap;
+
 use ananke_shard::identity::Variant;
 use ananke_shard::variant::NodeVariant;
 use ananke_sim::own::again::resized::{self, Course};
@@ -61,12 +63,11 @@ fn a_rebuilt_store_that_never_votes_leaves_the_user_range_without_a_leader_for_g
     }
 }
 
+/// A run of nodes whose ranges are split and merged, with what its check says.
+type Resized = (resized::Report, Result<(), String>);
+
 /// The runs of `course` on nodes with `bug`, each with what its check says.
-fn resized(
-    name: &str,
-    course: Course,
-    bug: Option<NodeVariant>,
-) -> Vec<(resized::Report, Result<(), String>)> {
+fn resized(name: &str, course: Course, bug: Option<NodeVariant>) -> Vec<Resized> {
     let runs = sweep(seeds(), |seed| {
         let mut report = resized::run(seed, course, bug);
         let checked = report.check();
@@ -82,23 +83,22 @@ fn resized(
             println!("{name}, wrong: {why}");
         }
     }
-    let sum = |came: fn(&resized::Report) -> usize| -> (usize, usize) {
-        let on = runs.iter().filter(|(run, _)| came(run) > 0).count();
-        (runs.iter().map(|(run, _)| came(run)).sum(), on)
-    };
-    println!(
-        "{name}, times and seeds: unmarked {:?}, marked {:?}, found {:?}, merged {:?}, led {:?}",
-        sum(|run| run.halves.0 - run.halves.1),
-        sum(|run| run.halves.1),
-        sum(|run| run.found),
-        sum(|run| run.merges),
-        sum(|run| run.led)
-    );
+    println!("{name}, times and seeds: {:?}", reached(&runs));
     runs
 }
 
+/// How often the runs came to each thing, and on how many seeds.
+fn reached(runs: &[Resized]) -> BTreeMap<&'static str, (usize, usize)> {
+    let mut reached = BTreeMap::<_, (usize, usize)>::new();
+    for (what, times) in runs.iter().flat_map(|(run, _)| run.reached()) {
+        let of = reached.entry(what).or_default();
+        *of = (of.0 + times, of.1 + usize::from(times > 0));
+    }
+    reached
+}
+
 /// No run of `runs` is wrong.
-fn right(runs: &[(resized::Report, Result<(), String>)]) {
+fn right(runs: &[Resized]) {
     let wrong: Vec<&String> = runs
         .iter()
         .filter_map(|(_, is)| is.as_ref().err())
