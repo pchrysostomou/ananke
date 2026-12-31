@@ -281,8 +281,8 @@ fn a_node_with_a_rebuilt_store_hears_its_leader_in_packets_that_name_the_store()
 // D-314
 #[test]
 fn the_two_that_stay_go_on_by_the_new_list_and_never_hear_the_old_store() {
-    /// The question of a start, its answer and one write. A question that is lost comes again in a second.
-    const JOINED: Duration = Duration::from_millis(1500);
+    /// The question of a start, its answer and one write. A write that waits for the beat takes a second.
+    const JOINED: Duration = Duration::from_millis(500);
     /// A few of the longest election timeouts.
     const LED: Duration = Duration::from_secs(5);
     let (starts, longest) = (Mutex::new(BTreeMap::new()), Mutex::new([Duration::ZERO; 2]));

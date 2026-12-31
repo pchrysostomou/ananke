@@ -795,7 +795,7 @@ pub fn replaced(seed: u64, rules: Variant) -> Replaced {
         sim.block(one, there);
     }
     sim.run_for(Duration::from_secs(1));
-    for _ in 0..200 {
+    for _ in 0..2000 {
         sim.run_for(STEP);
         for (from, to) in [(two, one), (old, one), (old, two)] {
             sim.copy_frames(from, to);
@@ -818,12 +818,12 @@ pub fn replaced(seed: u64, rules: Variant) -> Replaced {
 
     let mark = sim.trace_len();
     sim.heal();
-    let tells = |record: &TraceRecord| {
+    let asks = |record: &TraceRecord| {
         matches!(&record.event, TraceEvent::MessageSent { from, to, payload, .. }
-            if (*from, *to) == (server_addr(1), server_addr(2))
-                && matches!(Head::read(payload.bytes()), Read::Whole(head, _) if head.kind == Kind::Here))
+            if (*from, *to) == (server_addr(2), server_addr(1))
+                && matches!(Head::read(payload.bytes()), Read::Whole(head, _) if head.kind == Kind::Ask))
     };
-    since(sim, mark, STEP, tells);
+    since(sim, mark, STEP, asks);
     // The seed says how long after that. Some of the crashes come before the list is written, and some after.
     sim.run_for(STEP * u32::try_from(seed % 64).unwrap_or_default());
     sim.crash(two);
