@@ -13,6 +13,7 @@ use super::super::*;
 use crate::collection::NEVER;
 
 mod ended;
+mod told;
 
 const L: RangeId = RangeId(2);
 const R: RangeId = RangeId(3);
