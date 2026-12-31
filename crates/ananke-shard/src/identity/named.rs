@@ -5,9 +5,14 @@
 //! `0.0.0.N:0`, which nobody can bind or reach. The routes, the lookups, the collector and the records
 //! of range 0 hold it. [`Named`] turns it into the place where the node is now, at each send, and
 //! gives it as the sender of what comes from there. Every other node and every client keeps its real
-//! address. A node's place is where the last packet of its store on file came from, and until then
-//! where the configuration has it. So a wrong address costs packets, and it says nothing about who
-//! somebody is.
+//! address. A node's place is where the last packet of its store on file came from. Until one has come it
+//! is where `NODE` has it, which keeps that place ([`Book::unwritten`]), and the node asks there and at the
+//! address of the configuration ([`Book::questions`]). So a wrong address costs packets, and it says nothing
+//! about who somebody is.
+//!
+//! *The wrong one.* Who hears `Found` from the place of a node asks there, and the answer says who that is.
+//! From then on the place is that one's, and the other is where the configuration has it, or nowhere until
+//! it is heard ([`TraceEvent::NodeElsewhere`]).
 //!
 //! *What is taken* ([`Book::judge`]), in this order:
 //! 0. A packet for another store is dropped. Its sender hears `Found`, once a second at most, if it is
@@ -22,11 +27,12 @@
 //! Rules 3 and 4 of the design compare the list. No version does that yet, and `Take`, `Refused` and
 //! `Gone` are dropped. The node names what it drops in its log, once a minute for each address and
 //! reason ([`TraceEvent::NodeDrops`]).
-// D-308
+// D-308, D-311
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::num::NonZeroU64;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -38,7 +44,7 @@ use ananke_raft::types::ServerId;
 use bytes::Bytes;
 
 use super::head::{self, HEAD_LEN, Head, Here, Is, Kind, Listed, Read, ask, asked};
-use super::{Identity, Standing, Told, Variant};
+use super::{Identity, NodeFile, Run, Standing, Told, Variant};
 use crate::client::{RANGED_RESPONSE_TAG, RangedRequest, RangedResponse};
 use crate::server::lock;
 
@@ -88,6 +94,9 @@ pub enum Why {
     NotYet,
     /// It goes to a node whose store is not known. That node is asked first.
     StoreUnknown,
+    /// It goes to one of the three, and somebody else is where that one was.
+    // D-311
+    PlaceUnknown,
 }
 
 impl Why {
@@ -104,6 +113,7 @@ impl Why {
             Why::NoMember => "no-member-yet",
             Why::NotYet => "kind-not-taken-yet",
             Why::StoreUnknown => "store-unknown",
+            Why::PlaceUnknown => "place-unknown",
         }
     }
 }
@@ -139,9 +149,17 @@ pub enum Verdict {
 /// What a node knows of itself and of the others, and what it goes by with each packet.
 #[derive(Debug)]
 pub struct Book {
+    /// Who the node is. Its [`NodeFile`] says what is on the disk, and nothing that is not there yet.
     is: Identity,
-    /// Where each of the three is, as far as this node knows.
+    /// Where each of the three is, as far as this node knows. One that is not there is sent nothing.
     places: BTreeMap<u64, SocketAddr>,
+    /// Where the last packet of each of the others came from, and of which start of it.
+    // D-311
+    news: BTreeMap<u64, (SocketAddr, Run)>,
+    /// The others that this node asks where they are: each at a start, until it has answered.
+    asks: BTreeSet<u64>,
+    /// Those that were thought to be where another node has answered, with the place and that one.
+    elsewhere: Vec<(u64, SocketAddr, u64)>,
     /// The other nodes that it heard of: each one's address and store.
     beyond: BTreeMap<u64, (SocketAddr, u64)>,
     /// When it last heard each of these stores, and the newest start of it that it heard.
@@ -163,12 +181,34 @@ fn due<K: Ord>(last: &mut BTreeMap<K, Instant>, key: K, now: Instant, after: Dur
     true
 }
 
+/// Where the three are at a start: where `NODE` has the others, and the node itself where its file has it.
+fn places(is: &Identity) -> BTreeMap<u64, SocketAddr> {
+    let mut places = is.places.clone();
+    for (id, place) in &mut places {
+        let peer = is.node.peers.get(id).filter(|_| *id != is.node.node);
+        if let Some(at) = peer.and_then(|peer| peer.at.parse().ok()) {
+            *place = at;
+        }
+    }
+    places
+}
+
+/// The two others, which a member asks at its start.
+fn others(is: &Identity) -> BTreeSet<u64> {
+    let member = is.node.standing == Standing::Member;
+    let others = is.three.into_iter().filter(|id| *id != is.node.node);
+    others.filter(|_| member).collect()
+}
+
 impl Book {
     /// What the node `is` knows at its start.
     #[must_use]
     pub fn new(is: Identity, question: u64) -> Self {
         Self {
-            places: is.places.clone(),
+            places: places(&is),
+            news: BTreeMap::new(),
+            asks: others(&is),
+            elsewhere: Vec::new(),
             is,
             beyond: BTreeMap::new(),
             heard: BTreeMap::new(),
@@ -176,6 +216,90 @@ impl Book {
             found: BTreeMap::new(),
             asked: BTreeMap::new(),
             question,
+        }
+    }
+
+    /// Goes by `is` from here on. Whoever was heard by the store that `is` has for it stays where it was heard.
+    fn becomes(&mut self, is: Identity) {
+        let mut now = places(&is);
+        self.news.retain(|id, _| {
+            let store = is.node.peers.get(id).map(|peer| peer.store);
+            store.is_some_and(|store| self.heard.contains_key(&store))
+        });
+        for (id, (at, _)) in &self.news {
+            now.insert(*id, *at);
+        }
+        (self.places, self.asks) = (now, others(&is));
+        self.is = is;
+    }
+
+    /// What `NODE` is to say where that is something else than it says by now: the place of each of the
+    /// others that was heard, and its start. Nobody goes by it before it is on the disk
+    /// ([`Named::wrote`]). The places alone are in use at once, since an address says nothing about who
+    /// somebody is.
+    // D-311
+    #[must_use]
+    pub fn unwritten(&self) -> Option<NodeFile> {
+        let mut next = self.is.node.clone();
+        for (id, (at, run)) in &self.news {
+            if let Some(peer) = next.peers.get_mut(id) {
+                (peer.at, peer.run) = (at.to_string(), *run);
+            }
+        }
+        let keeps = self.is.rules != Variant::PlaceNotKept;
+        (keeps && next != self.is.node).then_some(next)
+    }
+
+    /// Where this node asks now who is there, once a second at most: for each of the others that has not
+    /// answered yet at the place where it was last, and at the one of the configuration.
+    // D-311
+    pub fn questions(&mut self, now: Instant) -> Vec<SocketAddr> {
+        let at = |id: &u64| [self.places.get(id), self.is.places.get(id)];
+        let all = self.asks.iter().flat_map(at).flatten().copied();
+        let mut all: Vec<SocketAddr> = all.collect::<BTreeSet<_>>().into_iter().collect();
+        all.retain(|at| due(&mut self.asked, (*at, ()), now, ASKED));
+        all
+    }
+
+    /// Takes note of where the store that sent `head` is, if it is the one on file for one of the three.
+    fn hears(&mut self, at: SocketAddr, head: &Head, now: Instant) {
+        let three = self.is.three.contains(&head.node);
+        let peer = self.is.node.peers.get(&head.node);
+        let Some(peer) = peer.filter(|peer| three && peer.store == head.store) else {
+            return;
+        };
+        // An address changes only with a start, so a late packet of an earlier one moves nothing, also
+        // where this node has heard of the later start before its own last one.
+        let heard = self.heard.get(&head.store).map_or(0, |(_, start)| *start);
+        let late = head.run.count < heard.max(peer.run.count);
+        if late && self.is.rules != Variant::LatePacketMovesAt {
+            return;
+        }
+        self.places.insert(head.node, at);
+        self.heard.insert(head.store, (now, head.run.count));
+        if head.node != self.is.node.node {
+            self.news.insert(head.node, (at, head.run));
+        }
+    }
+
+    /// Node `id` has answered from `at`, so nobody else is there. Whoever was thought to be is where the
+    /// configuration has it. Where that is this very place it is sent nothing until it is heard, and this
+    /// node goes on asking there.
+    // D-311
+    fn answered(&mut self, at: SocketAddr, id: u64) {
+        self.asks.remove(&id);
+        let own = self.is.node.node;
+        let wrong = |(other, place): (&u64, &SocketAddr)| {
+            (*place == at && *other != id && *other != own).then_some(*other)
+        };
+        let wrong: Vec<u64> = self.places.iter().filter_map(wrong).collect();
+        for other in wrong {
+            self.places.remove(&other);
+            if let Some(place) = self.is.places.get(&other).filter(|place| **place != at) {
+                self.places.insert(other, *place);
+            }
+            self.asks.insert(other);
+            self.elsewhere.push((other, at, id));
         }
     }
 
@@ -200,7 +324,8 @@ impl Book {
         }
     }
 
-    /// Where a packet to `to` goes, and the store that it is for. `None` is a store not known.
+    /// Where a packet to `to` goes, and the store that it is for. `None` is a store not known. One of the
+    /// three whose place is not known has its name there.
     #[must_use]
     pub fn whither(&self, to: SocketAddr) -> (SocketAddr, Option<u64>) {
         // The three have names here, so a real address is another node's, even where one of the three is
@@ -212,7 +337,10 @@ impl Book {
         let node = named(to).or_else(|| by_place().map(|(id, _)| *id));
         if let Some(id) = node {
             let store = self.is.node.peers.get(&id).map(|peer| peer.store);
-            return (self.places.get(&id).copied().unwrap_or(to), store);
+            return (
+                self.places.get(&id).copied().unwrap_or(name(ServerId(id))),
+                store,
+            );
         }
         let mut beyond = self.beyond.values();
         (
@@ -294,6 +422,10 @@ impl Book {
                 return Verdict::Take(at);
             }
             let here = self.here(question, head.cluster, now);
+            // D-311: who asks is where the question comes from, as with every other packet.
+            if head.cluster == cluster && self.is.rules != Variant::AskMovesNothing {
+                self.hears(at, head, now);
+            }
             return Verdict::Answer(Kind::Here, head.store, here.encode());
         }
         // Rule 1, with what a node that is no member hears of any cluster. An operator has none.
@@ -321,14 +453,21 @@ impl Book {
         let answers = head.kind == Kind::Here
             && question == Some(self.question)
             && self.asked.remove(&(at, ())).is_some();
-        let from = if self.is.three.contains(&head.node) {
-            let peer = self.is.node.peers.get(&head.node);
-            let last = self.heard.get(&head.store).map_or(0, |(_, start)| *start);
-            // An address changes only with a start, so a late packet of an earlier one moves nothing.
-            if peer.is_some_and(|peer| peer.store == head.store) && head.run.count >= last {
-                self.places.insert(head.node, at);
-                self.heard.insert(head.store, (now, head.run.count));
+        self.hears(at, head, now);
+        if member && self.is.rules != Variant::WrongOneStays {
+            // D-311: a `Found` says that this node has sent there what was meant for somebody else, and
+            // only the answer to a question says who is there now.
+            let others = |(id, place): (&u64, &SocketAddr)| *place == at && *id != head.node;
+            let wrong = head.kind == Kind::Found && self.places.iter().any(others);
+            if wrong && due(&mut self.asked, (at, ()), now, ASKED) {
+                return Verdict::Answer(Kind::Ask, 0, ask(self.question));
             }
+            let three = self.is.three.contains(&head.node);
+            if answers && (!three || self.places.get(&head.node) == Some(&at)) {
+                self.answered(at, head.node);
+            }
+        }
+        let from = if self.is.three.contains(&head.node) {
             match self.is.rules {
                 Variant::RealAddressAsFrom => at,
                 _ => name(ServerId(head.node)),
@@ -404,7 +543,18 @@ impl<E: Environment> Named<E> {
 
     /// A client's socket to nodes that know who they are.
     pub fn client(env: E, socket: <E::Net as Network>::Socket) -> Self {
-        let speaks = Speaks::Client(AtomicU64::new(0));
+        Self::client_of(env, socket, None)
+    }
+
+    /// [`Named::client`] of a client that knows the number of its `cluster`, so that its first packet
+    /// names it, and no answer changes it.
+    // D-311
+    pub fn client_of(
+        env: E,
+        socket: <E::Net as Network>::Socket,
+        cluster: Option<NonZeroU64>,
+    ) -> Self {
+        let speaks = Speaks::Client(AtomicU64::new(cluster.map_or(0, NonZeroU64::get)));
         Self {
             env,
             socket,
@@ -435,7 +585,41 @@ impl<E: Environment> Named<E> {
     /// Goes by another identity from here on: another `NODE`, once that is on the disk.
     pub fn becomes(&self, is: Identity) {
         if let Speaks::Node(book) = &self.speaks {
-            lock(book).is = is;
+            lock(book).becomes(is);
+        }
+    }
+
+    /// What `NODE` says, and what it is to say ([`Book::unwritten`]).
+    // D-311
+    pub(super) fn unwritten(&self) -> Option<(NodeFile, NodeFile)> {
+        let Speaks::Node(book) = &self.speaks else {
+            return None;
+        };
+        let book = lock(book);
+        Some((book.is.node.clone(), book.unwritten()?))
+    }
+
+    /// Goes by `node` from here on, which is on the disk.
+    // D-311
+    pub(super) fn wrote(&self, node: NodeFile) {
+        if let Speaks::Node(book) = &self.speaks {
+            lock(book).is.node = node;
+        }
+    }
+
+    /// Asks where the others are that have not answered yet ([`Book::questions`]).
+    // D-311
+    pub(super) async fn asks(&self) {
+        let Speaks::Node(book) = &self.speaks else {
+            return;
+        };
+        let (all, question) = {
+            let mut book = lock(book);
+            (book.questions(self.env.clock().now()), book.question)
+        };
+        for at in all {
+            // One that is lost is asked for again a second later.
+            let _ = self.say(at, Kind::Ask, 0, &ask(question)).await;
         }
     }
 
@@ -508,12 +692,21 @@ impl<E: Environment> Named<E> {
                 }
             };
             let now = self.env.clock().now();
-            let (verdict, first) = {
+            let (verdict, first, elsewhere) = {
                 let mut book = lock(book);
                 let before = book.knows(&head);
                 let verdict = book.judge(at, &head, &body, now);
-                (verdict, !before && book.knows(&head))
+                let elsewhere = std::mem::take(&mut book.elsewhere);
+                (verdict, !before && book.knows(&head), elsewhere)
             };
+            for (thought, at, answers) in elsewhere {
+                self.env.trace(TraceEvent::NodeElsewhere {
+                    node: lock(book).is.node.node,
+                    thought,
+                    at,
+                    answers,
+                });
+            }
             if first {
                 self.env.trace(TraceEvent::NodeHears {
                     node: lock(book).is.node.node,
@@ -579,13 +772,18 @@ impl<E: Environment> Socket for Named<E> {
             // there, so the node there is asked, and the sender sends again.
             let client = msg.first() == Some(&RANGED_RESPONSE_TAG);
             let store = store.or(client.then_some(0));
-            let asks = store.is_none() && due(&mut book.asked, (at, ()), now, ASKED);
+            let nowhere = named(at).is_some();
+            let asks = store.is_none() && !nowhere && due(&mut book.asked, (at, ()), now, ASKED);
             let question = asks.then_some(book.question);
             let broken = book.is.rules == Variant::NoReceiver;
             (member, (at, store), question, broken)
         };
         if !member {
             self.drops(book, at, None, Why::NoMember);
+            return Ok(());
+        }
+        if named(at).is_some() {
+            self.drops(book, at, None, Why::PlaceUnknown);
             return Ok(());
         }
         if let Some(question) = question {

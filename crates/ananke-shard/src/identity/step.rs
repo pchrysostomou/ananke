@@ -242,6 +242,18 @@ pub enum End {
     EngineGone,
 }
 
+impl std::error::Error for End {}
+
+impl From<Failure> for End {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::NotMine => End::AnotherDisk,
+            Failure::NoRoom(error) => End::NoRoom(error),
+            Failure::Disk(error) => End::Disk(error),
+        }
+    }
+}
+
 impl fmt::Display for End {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -345,11 +357,7 @@ impl State {
                 }
                 Vec::new()
             }
-            Event::Failed(failure) => self.end(match failure {
-                Failure::NotMine => End::AnotherDisk,
-                Failure::NoRoom(error) => End::NoRoom(error),
-                Failure::Disk(error) => End::Disk(error),
-            }),
+            Event::Failed(failure) => self.end(failure.into()),
             // D-309
             Event::Packet(at, packet, fresh) => self.packet(&at, packet, fresh),
             Event::Second(fresh) if self.at == At::Waiting => self.second(fresh),

@@ -939,6 +939,18 @@ pub enum TraceEvent {
         /// The address that it came from.
         at: SocketAddr,
     },
+    /// A node was thought to be at an address, and another one answers there (ananke#43).
+    // D-311
+    NodeElsewhere {
+        /// The node that thought so.
+        node: u64,
+        /// The one that it thought to be there.
+        thought: u64,
+        /// The address.
+        at: SocketAddr,
+        /// The node that is there.
+        answers: u64,
+    },
     /// A node drops packets of an address for this reason. It says so once a minute (ananke#43).
     // D-308
     NodeDrops {

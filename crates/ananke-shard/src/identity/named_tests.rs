@@ -576,3 +576,155 @@ fn a_member_answers_an_order_by_itself() {
     let joins = judge(Standing::Joining(Order::Init));
     assert_eq!(joins, Verdict::Take(place(9)), "a joining node takes it");
 }
+
+fn started(node: u64, count: u64, kind: Kind, to: u64) -> Head {
+    let run = Run { count, random: 0 };
+    Head {
+        run,
+        ..from(node, kind, to)
+    }
+}
+
+/// The place of each of the others is kept with the start that it was heard in, and a late packet of an
+/// earlier start moves neither. Where nothing is new, nothing is to be written.
+// D-311
+#[test]
+fn a_place_is_kept_in_node_and_a_late_packet_does_not_move_it() {
+    // Node 2's line after these packets: of which start each is, and where it came from.
+    let kept = |rules, heard: &[(u64, u64)]| {
+        let mut book = Book::new(is(Standing::Member, rules), 5);
+        for (count, at) in heard {
+            let packet = started(2, *count, Kind::Carried, 101);
+            book.judge(place(*at), &packet, &Bytes::new(), Instant::ZERO);
+        }
+        let node = book.unwritten()?;
+        let two = &node.peers[&2];
+        Some((two.at.clone(), two.run.count))
+    };
+    let right = |heard: &[(u64, u64)]| kept(Variant::Correct, heard);
+    assert_eq!(right(&[]), None, "nobody was heard");
+    assert_eq!(right(&[(0, 2)]), None, "it is where NODE has it");
+    let (nine, eight) = (place(9).to_string(), place(8).to_string());
+    let late = [(1, 9), (0, 8)];
+    assert_eq!(right(&late), Some((nine, 1)), "its last start");
+    let broken = kept(Variant::LatePacketMovesAt, &late);
+    assert_eq!(
+        broken,
+        Some((eight, 0)),
+        "the broken node takes the late one"
+    );
+    let broken = kept(Variant::PlaceNotKept, &late);
+    assert_eq!(broken, None, "the broken node keeps no place");
+}
+
+/// A start goes by the place in `NODE`, asks there and at the configuration's address, and goes on until
+/// each has answered.
+// D-311
+#[test]
+fn a_member_asks_at_both_places_until_each_has_answered() {
+    let mut who = is(Standing::Member, Variant::Correct);
+    let two = who.node.peers.get_mut(&2).expect("node 2");
+    (two.at, two.run.count) = (place(9).to_string(), 3);
+    let mut book = Book::new(who, 5);
+    let at = |second| Instant::ZERO + Duration::from_secs(second);
+    let two = name(ServerId(2));
+    book.judge(
+        place(8),
+        &started(2, 2, Kind::Carried, 101),
+        &Bytes::new(),
+        at(0),
+    );
+    assert_eq!(book.whither(two).0, place(9), "NODE knows a later start");
+    assert_eq!(book.questions(at(0)), [place(2), place(3), place(9)]);
+    assert_eq!(book.questions(at(0)), [], "once a second");
+    let here = book.here(5, CLUSTER, at(0)).encode();
+    book.judge(place(2), &started(2, 4, Kind::Here, 101), &here, at(0));
+    assert_eq!(book.whither(two).0, place(2), "where it answered");
+    assert_eq!(book.questions(at(1)), [place(3)], "node 2 has answered");
+}
+
+/// Who asks is where its question comes from.
+// D-311
+#[test]
+fn a_question_says_where_its_sender_is() {
+    for (rules, there) in [(Variant::Correct, 9), (Variant::AskMovesNothing, 2)] {
+        let mut book = Book::new(is(Standing::Member, rules), 5);
+        book.judge(place(9), &from(2, Kind::Ask, 0), &ask(7), Instant::ZERO);
+        assert_eq!(book.whither(name(ServerId(2))).0, place(there), "{rules:?}");
+    }
+}
+
+/// Node 3 was last at the address where node 2 is now. Node 2 says `Found`, is asked, and answers.
+// D-311
+#[test]
+fn a_place_is_that_of_the_node_that_answers_there() {
+    let at = |second| Instant::ZERO + Duration::from_secs(second);
+    let course = |rules, configured| {
+        let mut who = is(Standing::Member, rules);
+        who.places.insert(3, place(configured));
+        who.node.peers.get_mut(&3).expect("node 3").at = place(2).to_string();
+        let mut book = Book::new(who, 5);
+        let found = book.judge(place(2), &from(2, Kind::Found, 101), &Bytes::new(), at(0));
+        let here = book.here(5, CLUSTER, at(0)).encode();
+        book.judge(place(2), &from(2, Kind::Here, 101), &here, at(0));
+        let three = book.whither(name(ServerId(3))).0;
+        (found, three, book.elsewhere.clone(), book.questions(at(1)))
+    };
+    let asks = Verdict::Answer(Kind::Ask, 0, ask(5));
+    let told = vec![(3, place(2), 2)];
+    let right = course(Variant::Correct, 3);
+    assert_eq!(
+        right,
+        (asks.clone(), place(3), told.clone(), vec![place(3)])
+    );
+    // The configuration names that very place: nothing is sent to node 3, and the node asks there.
+    let right = course(Variant::Correct, 2);
+    let nowhere = name(ServerId(3));
+    assert_eq!(right, (asks, nowhere, told, vec![place(2)]));
+    let (found, three, told, _) = course(Variant::WrongOneStays, 3);
+    let broken = (found, three, told.len());
+    assert_eq!(
+        broken,
+        (Verdict::Done, place(2), 0),
+        "the broken node goes on"
+    );
+}
+
+/// A client that names its cluster does so from its first packet on, and no answer changes it.
+// D-311
+#[test]
+fn a_client_that_names_its_cluster_stays_with_it() {
+    let named = |cluster| {
+        let mut sim = Sim::new(SimConfig::new(1));
+        let (node, asks) = (sim.add_node(), sim.add_node());
+        let heard = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (env, out) = (sim.env(node), heard.clone());
+        env.clone().spawn("another cluster", async move {
+            let socket = env.net().bind(place(1)).await.expect("a socket");
+            while let Ok((at, packet)) = socket.recv().await {
+                let Read::Whole(head, _) = Head::read(&packet) else {
+                    panic!("no head: {packet:?}");
+                };
+                lock(&out).push(head.cluster);
+                let mut answer = from(1, Kind::Carried, 0);
+                answer.cluster = 51;
+                socket.send(at, answer.seal(b"no")).await.expect("sent");
+            }
+        });
+        let env = sim.env(asks);
+        env.clone().spawn("client", async move {
+            env.clock().sleep(Duration::from_millis(100)).await;
+            let socket = env.net().bind(place(2)).await.expect("a socket");
+            let client = Named::client_of(env.clone(), socket, NonZeroU64::new(cluster));
+            for _ in 0..2 {
+                let asked = client.send(place(1), Bytes::from_static(b"?")).await;
+                asked.expect("sent");
+                client.next().await.expect("an answer");
+            }
+        });
+        sim.run_for(Duration::from_secs(2));
+        std::mem::take(&mut *lock(&heard))
+    };
+    assert_eq!(named(CLUSTER), [CLUSTER, CLUSTER], "its own");
+    assert_eq!(named(0), [0, 51], "without one, that of the first answer");
+}

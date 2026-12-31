@@ -6034,7 +6034,7 @@ pub async fn run<E: Environment>(env: E, config: ServerConfig) -> io::Result<()>
 pub(crate) async fn run_at<E: Environment>(
     env: E,
     config: ServerConfig,
-    bound: Option<Named<E>>,
+    bound: Option<Arc<Named<E>>>,
 ) -> io::Result<()> {
     let ServerConfig {
         id,
@@ -6148,16 +6148,16 @@ pub(crate) async fn run_at<E: Environment>(
     };
     // D-308: with an identity `listen` can be the node's name, and its place stands in the identity.
     let place = identity.as_ref().map_or(listen, |identity| identity.listen);
-    let sock = Arc::new(match bound {
+    let sock = match bound {
         Some(bound) => bound,
         None => {
             let sock = bind(&env, place).await?;
-            match &identity {
+            Arc::new(match &identity {
                 Some(identity) => Named::node(env.clone(), sock, identity.clone()),
                 None => Named::plain(env.clone(), sock),
-            }
+            })
         }
-    });
+    };
     // The run's nonce (SHARD.md §5, Q17): drawn at every start from the node's own
     // generator, as a re-seed draws a store incarnation, and carried by every refill
     // this run sends, so that a grant to an earlier run is never adopted.

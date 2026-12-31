@@ -27,6 +27,8 @@ pub(super) fn level(event: &TraceEvent) -> Level {
         TraceEvent::RaftServerFailed { .. } | TraceEvent::FlusherFailed { .. } => Level::ERROR,
         TraceEvent::LongStep { .. }
         | TraceEvent::PeerUnreachable { .. }
+        // An address in the configuration or in `NODE` is another node's (D-311).
+        | TraceEvent::NodeElsewhere { .. }
         | TraceEvent::RaftQuorumLost { .. }
         // Only the first of a range, by `ReadsRefused`.
         | TraceEvent::RaftReadsFull { .. }
@@ -97,6 +99,18 @@ impl ReadsRefused {
             ));
             false
         });
+        // D-311: in words, since a person has to set an address right.
+        if let TraceEvent::NodeElsewhere {
+            thought,
+            at,
+            answers,
+            ..
+        } = event
+        {
+            ended.push(format!(
+                "node {thought} was thought to be at {at}, and node {answers} answers there"
+            ));
+        }
         let mut level = level(event);
         if let TraceEvent::RaftReadsFull { server, range, .. } = event {
             match ranges.entry((*server, *range)) {
