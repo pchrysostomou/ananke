@@ -479,10 +479,12 @@ pub fn moved(seed: u64, rules: Variant) -> Moved {
     }
 }
 
-/// Who heard whom in these records where that one is by `place`.
+/// Who heard which other node in these records where that one is by `place`. A node hears itself too.
 fn heard(records: &[TraceRecord], place: impl Fn(u64) -> u64) -> BTreeSet<(u64, u64)> {
     let heard = |record: &TraceRecord| match record.event {
-        TraceEvent::NodeHears { node, from, at, .. } if at == server_addr(place(from)) => {
+        TraceEvent::NodeHears { node, from, at, .. }
+            if node != from && at == server_addr(place(from)) =>
+        {
             Some((node, from))
         }
         _ => None,
