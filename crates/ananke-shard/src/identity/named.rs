@@ -32,11 +32,10 @@
 //!    that this node has on file for it. A client's names no list.
 //! 4. Any other is dropped. Where a count of this node is higher, the sender hears this node's list, and
 //!    where one of the sender's is, or its store is not on file, it is asked: once a second at most. The
-//!    list of a member that answers is joined by the higher count, and it is in use once it is on the disk
-//!    ([`Named::wrote`]).
+//!    list of a member that answers is joined by the higher count, and it is in use once it is on the disk.
 //!
-//! `Take`, `Refused` and `Gone` are dropped yet. The node names what it drops in its log, once a minute for each address and
-//! reason ([`TraceEvent::NodeDrops`]).
+//! `Take`, `Refused` and `Gone` are dropped yet. The node names what it drops in its log, once a minute for
+//! each address and reason ([`TraceEvent::NodeDrops`]).
 // D-308, D-311, D-314
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -804,8 +803,8 @@ impl Book {
             if let Some(verdict) = self.compares(at, head, now) {
                 return verdict;
             }
-            // The broken node takes what is not on file.
-            if !self.on_file(head) {
+            // The broken node takes what is not on file. The right one is never here with such a packet.
+            if carried && !self.on_file(head) {
                 self.heard.insert(head.store, now);
             }
         }
