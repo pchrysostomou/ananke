@@ -505,3 +505,58 @@ fn release_0_4_0_refuses_a_store_with_a_number_and_touches_nothing() {
         assert_eq!((found, lost, same), (refused, old_record, true));
     }
 }
+
+/// S5 of a `replace`: the engine of a new store gets the mark of a loss and nothing else. Power is lost at each
+/// operation, and no start behind it finds an engine that is whole, which would have nothing and say so to
+/// nobody.
+// D-319
+#[test]
+fn a_new_store_that_was_cut_at_any_step_never_opens_fresh() {
+    let marks = |sim: &mut Sim, node, rules, refuse: Option<u64>| {
+        on(sim, node, move |env| async move {
+            let disk = disk(&env, rules);
+            let Some(Read::Whole(there)) = disk.node().await.unwrap() else {
+                panic!("NODE is whole");
+            };
+            if let Some(skip) = refuse {
+                env.fs().refuse_after(skip, KIND);
+            }
+            let actions = vec![Action::MarkLost(STORE)];
+            disk.perform(Some(there), actions, None).await;
+            env.fs().refused()
+        })
+    };
+    for (rules, opens) in [
+        (Variant::Correct, false),
+        (Variant::ReplacedOpensFresh, true),
+    ] {
+        let mut fresh = false;
+        for skip in 0.. {
+            let mut ended = false;
+            for power in [true, false] {
+                let (mut sim, node) = machine(31_900 + skip);
+                on(&mut sim, node, move |env| async move {
+                    let actions = vec![Action::Write(joining(STORE))];
+                    disk(&env, rules).perform(None, actions, None).await;
+                });
+                let refused = marks(&mut sim, node, rules, Some(skip));
+                ended |= refused.is_none();
+                cut(&mut sim, node, power);
+                fresh |= own(&mut sim, node, STORE) == Own::Whole;
+                // The next start marks it, whatever was cut.
+                assert_eq!(marks(&mut sim, node, rules, None), None);
+                cut(&mut sim, node, power);
+                let own = own(&mut sim, node, STORE);
+                fresh |= own == Own::Whole;
+                if rules == Variant::Correct {
+                    assert_eq!(own, Own::Cut, "operation {skip}: marked as lost");
+                }
+            }
+            if ended {
+                assert!(skip > 5, "only {skip} operations were cut");
+                break;
+            }
+        }
+        assert_eq!(fresh, opens, "{rules:?}: a start finds a whole engine");
+    }
+}

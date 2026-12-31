@@ -558,3 +558,7 @@ impl Replacing {
 #[cfg(test)]
 #[path = "replacing_model.rs"]
 mod model;
+
+#[cfg(test)]
+#[path = "replacing_tests.rs"]
+mod tests;

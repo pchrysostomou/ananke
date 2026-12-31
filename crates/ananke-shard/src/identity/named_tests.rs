@@ -1335,3 +1335,26 @@ fn a_list_counts_where_its_giver_stands_on_the_joined_one() {
     let told = one.two_stores.iter().map(|it| (it.of, it.told, it.keeps));
     assert_eq!(told.collect::<Vec<_>>(), [(2, (2, 212), NEW_TWO)]);
 }
+
+/// A version that does not know how a store is replaced drops both packets, as a member and before it is one.
+// D-319
+#[test]
+fn a_node_that_cannot_replace_drops_a_take_and_the_no_to_it() {
+    let begins = Standing::Joining(Order::Init);
+    for standing in [Standing::Member, begins] {
+        for kind in [Kind::Take, Kind::Refused] {
+            let is = is(standing, Variant::Correct);
+            let verdict = judged(
+                is,
+                place(3),
+                from(3, kind, 101),
+                &Bytes::from_static(&[1; 13]),
+            );
+            assert_eq!(
+                verdict,
+                Verdict::Drop(Why::NotYet),
+                "{standing:?}, {kind:?}"
+            );
+        }
+    }
+}
