@@ -13,8 +13,11 @@
 //! all of them. An answer can be behind a split that this node has skipped by an install, and then it does not name the
 //! right half. That one leaves a gap between the node's own spans, and a gap counts as a range.
 //!
+//! **The asked node gives no value** while a log of its own holds a split that it has yet to apply, committed or not. It
+//! cannot tell the two apart, and its answer would not name the right half.
+//!
 //! **It does not know** before one of the others has answered since its start, once the last answer is too old, and
-//! while an install is being made, which can leave such a gap.
+//! from the beginning of an install until the next count, since an install can leave such a gap.
 //!
 //! A node whose engine was never rebuilt runs none of this: no replica of it can wait, and a range that comes to it by
 //! an install votes at once (D-109).
@@ -27,10 +30,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ananke_env::{Clock, Either, Environment, Instant, Socket, race};
-use ananke_raft::ServerId;
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request};
-use ananke_raft::types::Index;
+use ananke_raft::types::{Index, Payload};
+use ananke_raft::{Raft, ServerId};
 use bytes::Bytes;
 
 use super::{Local, Queue, ROOT_RANGE, ServerHost, lock, meta_client};
@@ -43,12 +46,28 @@ use crate::summary::NodeSummary;
 
 /// How long lies between two questions to the same node, and between two counts at most.
 const ASKS: Duration = Duration::from_secs(2);
-/// How long after its question an answer counts. The next count after that no longer goes by it.
-const COUNTS_FOR: Duration = Duration::from_secs(10);
+/// How long after its question an answer counts. The node counts anew at that instant. `replace` waits twice as long for
+/// a silent node, so that whatever that one had a part in lies before each question that counts.
+const COUNTS_FOR: Duration = Duration::from_secs(5);
 
 /// The number under which the task asks. No other task of the node has it.
 pub(super) fn settled_client(id: ServerId) -> u64 {
     meta_client(id) ^ (1 << 58)
+}
+
+/// Whether `client` is the number under which this task asks, on whichever node.
+pub(super) fn counts_by_the_answer(client: u64) -> bool {
+    client >> 58 == settled_client(ServerId(0)) >> 58
+}
+
+/// Whether the log of `core` holds a split that the replica has yet to apply. One that is not known to be committed
+/// counts too: the node that knew it may be gone.
+fn has_a_split_to_apply(core: &Raft) -> bool {
+    (core.applied() + 1..=core.last_index()).any(|index| {
+        core.entry(index).is_some_and(|entry| {
+            matches!(&entry.payload, Payload::Command(command) if Command::encodes_split(command))
+        })
+    })
 }
 
 /// From where to where a range goes.
@@ -91,6 +110,9 @@ fn count(
     spans: &[Span],
     placed: &Placed,
 ) -> Option<u32> {
+    if placed.installing.now() {
+        return None;
+    }
     let lacks = if rules == Variant::RangeNotComeIsSettled {
         0
     } else {
@@ -103,11 +125,16 @@ fn count(
 }
 
 impl<E: Environment> ServerHost<E> {
+    /// Whether an answer of this node names the right half of each split that its logs held by now. A right half has its
+    /// store before its core, and an answer names it once it has both.
+    pub(super) fn names_each_right_half(&self, cores: &Cores) -> bool {
+        let held: Vec<RangeId> = lock(&self.stores).keys().copied().collect();
+        let mut held = held.into_iter().map(|range| cores.core(range));
+        !held.any(|core| core.is_none_or(has_a_split_to_apply))
+    }
+
     /// Counts in how many ranges the node is not settled, and says it from now on.
     pub(super) fn settles(&self, cores: &Cores, placed: &Placed) {
-        if placed.installing.now() {
-            return self.sock.unsettled(None);
-        }
         // By the store, which has a word once it is on the disk. The core has it before, and a crash can take it back.
         let told = lock(&self.stores);
         let told: BTreeMap<RangeId, Option<Index>> = told
@@ -115,9 +142,11 @@ impl<E: Environment> ServerHost<E> {
             .map(|(range, store)| (*range, store.told_at()))
             .collect();
         let held: BTreeSet<RangeId> = told.keys().copied().collect();
+        // An install and a split put a span into the table before the store is there. Until then it is a gap.
         let spans: Vec<Span> = lock(&self.descriptors)
-            .values()
-            .map(|held| held.start.clone()..held.end.clone())
+            .iter()
+            .filter(|(range, _)| held.contains(range))
+            .map(|(_, held)| held.start.clone()..held.end.clone())
             .collect();
         // A replica that has a store and no core yet is on its way from an install or a split. The core knows its mark.
         let waiting = told.iter().filter(|(range, told_at)| {
@@ -168,8 +197,10 @@ pub(super) async fn asks<E: Environment>(
                 return;
             }
         }
+        let next = now + ASKS;
         loop {
-            known.retain(|_, (at, _)| env.clock().now().duration_since(*at) < COUNTS_FOR);
+            let now = env.clock().now();
+            known.retain(|_, (at, _)| now.duration_since(*at) < COUNTS_FOR);
             let ranges = known.values().flat_map(|(_, ranges)| ranges).copied();
             let there = (!known.is_empty()).then(|| ranges.collect());
             local.push(Local::Settles(Placed {
@@ -177,10 +208,13 @@ pub(super) async fn asks<E: Environment>(
                 whole: whole.clone(),
                 installing: installing.clone(),
             }));
+            let too_old = known.values().map(|(at, _)| *at + COUNTS_FOR).min();
+            let until = too_old.map_or(next, |too_old| too_old.min(next));
             let answer = pin!(answers.pop());
-            let answer = match race(&env, answer, pin!(env.clock().sleep_until(now + ASKS))).await {
+            let answer = match race(&env, answer, pin!(env.clock().sleep_until(until))).await {
                 Either::Left(Some(answer)) => answer.response,
                 Either::Left(None) => return,
+                Either::Right(()) if until < next => continue,
                 Either::Right(()) => break,
             };
             // Anything but a value is no answer.
@@ -287,6 +321,20 @@ mod tests {
         }
     }
 
+    /// While an install is being made the node does not know: what it leaves behind is counted after it.
+    #[test]
+    fn during_an_install_the_number_is_not_known() {
+        let placed = placed(Some(&[0, 1, 2]));
+        let number = || {
+            let held = ids(&[0, 1, 2]);
+            count(Variant::Correct, 0, &held, &[span("a", "z")], &placed)
+        };
+        let making = placed.installing.mark();
+        assert_eq!(number(), None, "during the install");
+        drop(making);
+        assert_eq!(number(), Some(0), "after it");
+    }
+
     /// A replica with a mark waits until it is told, and then until it has applied what its log held by then.
     #[test]
     fn a_replica_waits_until_it_is_told_and_has_applied_what_it_held_then() {
@@ -317,9 +365,10 @@ mod tests {
                 super::super::collection_client(id),
                 super::super::merge_client(id),
                 super::super::rebalance::rebalance_client(id),
-                settled_client(ServerId(id.0 + 1)),
             ];
-            assert!(!others.contains(&settled_client(id)));
+            assert!(!others.into_iter().any(counts_by_the_answer));
+            assert!(counts_by_the_answer(settled_client(id)));
+            assert_ne!(settled_client(id), settled_client(ServerId(id.0 + 1)));
         }
     }
 }

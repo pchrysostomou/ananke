@@ -392,14 +392,14 @@ impl Installing {
 
     /// Marks an install as being made until the mark is dropped, which it is however
     /// the install ends.
-    fn mark(&self) -> Making {
+    pub(crate) fn mark(&self) -> Making {
         self.0.store(true, Ordering::SeqCst);
         Making(self.0.clone())
     }
 }
 
 /// One install being made: see [`Installing::mark`].
-struct Making(Arc<AtomicBool>);
+pub(crate) struct Making(Arc<AtomicBool>);
 
 impl Drop for Making {
     fn drop(&mut self) {
