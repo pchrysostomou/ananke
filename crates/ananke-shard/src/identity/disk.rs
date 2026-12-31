@@ -268,7 +268,8 @@ impl<E: Environment> Disk<E> {
         if file::read(&bytes, Variant::Correct) != Read::Whole(next.clone()) {
             return Err(Failure::Disk(format!("NODE has no way to say {next:?}")));
         }
-        self.put(bytes).await.map_err(failure)?;
+        let put = self.put(bytes).await;
+        put.map_err(|error| failure(error_while("writing NODE", error)))?;
         self.env.trace(TraceEvent::NodeWritten {
             node: next.node,
             cluster: next.cluster,

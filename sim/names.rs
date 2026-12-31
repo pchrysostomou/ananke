@@ -1,21 +1,23 @@
 //! Nodes that know each other by names, and packets that say which store they are for (ananke#43).
 //!
-//! Four courses, each driven by hand on a network that loses nothing, so that every seed comes to what
+//! Six courses, each driven by hand on a network that loses nothing, so that every seed comes to what
 //! its course is about. The seed changes how long each packet and each write takes, and the elections.
 //!
 //! - [`exchanged`]: two nodes exchange their addresses while a yes to a vote is under way.
 //! - [`first_states`]: files that differ in addresses alone, at a founding and at a re-seed.
 //! - [`to_the_end`]: the node of a dropped replica asks for its descriptor, and a leader looks up where
 //!   another node is.
+//! - [`moved`]: each node gets another address, which its own file alone has.
+//! - [`stuck`]: a node cannot write down where another one is.
 //! - [`rebuilt`]: a node whose store was built anew hears its leader in packets that name that store.
-// D-308, D-312
+// D-308, D-311, D-312
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ananke_env::sim::{Sim, SimConfig, TraceRecord};
+use ananke_env::sim::{Refused, Sim, SimConfig, TraceRecord};
 use ananke_env::{Environment, Instant, NodeId, RangeRemovedCause, TraceEvent};
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::Reply;
@@ -42,6 +44,9 @@ const FOUNDED: Duration = Duration::from_secs(2);
 
 /// How often the network keeps a second delivery of what is under way: less than any packet needs.
 const STEP: Duration = Duration::from_micros(50);
+
+/// Longer than any packet is under way.
+const UNDER_WAY: Duration = Duration::from_millis(5);
 
 /// How long a course waits for what has to happen.
 const WAITS: Duration = Duration::from_secs(10);
@@ -332,6 +337,205 @@ pub fn to_the_end(seed: u64, rules: Variant) -> Ended {
         looked_up: copied.map(|at| at.duration_since(order)),
         records: cluster.sim.trace(),
     }
+}
+
+/// What nodes that moved know of each other.
+#[derive(Clone, Debug)]
+pub struct Moved {
+    /// Who heard node 1 at its new address before any timer of an election can have run out there.
+    pub soon: BTreeSet<u64>,
+    /// Whom node 1 thought to be at an address where it was told of another one, and that one.
+    pub wrong: Vec<(u64, u64)>,
+    /// Who heard whom at its last address within three seconds, after a loss of all power.
+    pub heard: BTreeSet<(u64, u64)>,
+    /// What the key has at the end that was written while node 1 was away. None where somebody was not heard.
+    pub read: Option<Reply>,
+    /// How often a node said of another that it runs on an older copy of its disk. None does.
+    pub older: usize,
+}
+
+/// Three nodes in a cluster, each a process that goes by `rules`.
+fn cluster(seed: u64, rules: Variant) -> Cluster {
+    let configs = [1, 2, 3].map(|id| file(id, |id| id));
+    let mut cluster = Cluster::with_sim(SimConfig::new(seed), configs, |sim, at, config| {
+        let env = sim.env(at);
+        env.clone().spawn("node", async move {
+            let written = found_by(env.clone(), &config, rules).await;
+            written.expect("the disk takes it");
+            process(env, config, rules).await;
+        });
+    });
+    cluster.named = true;
+    cluster
+}
+
+/// The three move, and of a node's new address no file but its own knows, but that node 2 knows node 3's.
+///
+/// 1. Node 1 leads, and the network keeps a second delivery of what it sends. All power goes, and node 1 comes
+///    back last and at address 11. The others hear its question.
+/// 2. Node 1 is away, and what it sent before the move comes a second time.
+/// 3. Node 3 comes back at address 13, cut off from node 2 at first. Then node 2 comes back at 3, where node 3
+///    was. A client writes.
+/// 4. Node 1 is back and cut off from node 3 at first. Its file and its `NODE` have node 3 at address 3.
+/// 5. All power goes, and all are back.
+#[must_use]
+pub fn moved(seed: u64, rules: Variant) -> Moved {
+    let mut cluster = cluster(seed, rules);
+    let [one, two, three] = [1, 2, 3].map(|id| cluster.node(id).0);
+    let put = |value| Command::Put {
+        key: Bytes::from_static(b"k0"),
+        value: Bytes::from_static(value),
+    };
+    let done = Reply::Outcome(Outcome::Done);
+    assert_eq!(cluster.call(FIRST_RANGE, put(b"before")), done);
+    if raft::leader_of_range(&cluster.sim, FIRST_RANGE) != 1 {
+        let handed = cluster.call(FIRST_RANGE, Command::Transfer { to: 1 });
+        assert_eq!(handed, done, "seed {seed}: node 1 is to lead");
+        cluster.sim.run_for(Duration::from_secs(1));
+    }
+    let until = cluster.sim.now() + raft::ELECTION_MIN;
+    while cluster.sim.now() < until {
+        cluster.sim.run_for(STEP);
+        cluster.sim.copy_frames(one, two);
+        cluster.sim.copy_frames(one, three);
+    }
+
+    // The address of each node, and what the file of node `own` has.
+    let place = |id: u64| [11, 3, 13][id as usize - 1];
+    let its_file = |own: u64| {
+        file(own, |id| {
+            let knows = id == own || (own, id) == (2, 3);
+            if knows { place(id) } else { id }
+        })
+    };
+    let comes = |sim: &mut Sim, at, config| {
+        sim.crash(at);
+        sim.restart(at);
+        starts(sim, at, config, rules);
+    };
+    let cut = |sim: &mut Sim, a, b| {
+        sim.block(a, b);
+        sim.block(b, a);
+    };
+    // What was on its way is lost with the power. Else a node hears after its start who sent before it.
+    let power_goes = |sim: &mut Sim| {
+        for at in [one, two, three] {
+            sim.crash(at);
+        }
+        sim.run_for(UNDER_WAY);
+    };
+    let (sim, while_a_link_is_cut) = (&mut cluster.sim, Duration::from_millis(1500));
+    power_goes(sim);
+    comes(sim, two, file(2, |id| id));
+    comes(sim, three, file(3, |id| id));
+    sim.run_for(raft::ELECTION_MIN / 2);
+    let mark = sim.trace_len();
+    comes(sim, one, its_file(1));
+    sim.run_for(raft::ELECTION_MIN);
+    let soon = heard(&sim.trace_from(mark), place);
+    sim.run_for(FOUNDED);
+
+    sim.crash(one);
+    // The late ones are the last that the two hear of it.
+    sim.run_for(UNDER_WAY);
+    sim.release_frames(one, two);
+    sim.release_frames(one, three);
+    sim.run_for(FOUNDED);
+
+    cut(sim, two, three);
+    comes(sim, three, its_file(3));
+    sim.run_for(while_a_link_is_cut);
+    sim.heal();
+    sim.run_for(FOUNDED);
+    comes(sim, two, its_file(2));
+    sim.run_for(FOUNDED);
+    let leads = raft::leader_of_range(sim, FIRST_RANGE);
+    let at = server_addr(place(leads));
+    assert_eq!(cluster.call_at(FIRST_RANGE, put(b"while"), at), done);
+
+    let mark = cluster.sim.trace_len();
+    let sim = &mut cluster.sim;
+    cut(sim, one, three);
+    comes(sim, one, its_file(1));
+    sim.run_for(while_a_link_is_cut);
+    let wrong = |record: &TraceRecord| match record.event {
+        TraceEvent::NodeElsewhere {
+            node: 1,
+            thought,
+            answers,
+            ..
+        } => Some((thought, answers)),
+        _ => None,
+    };
+    sim.heal();
+    sim.run_for(FOUNDED);
+    let wrong = sim.trace_from(mark).iter().filter_map(wrong).collect();
+
+    power_goes(sim);
+    let mark = sim.trace_len();
+    for (id, at) in [(1, one), (2, two), (3, three)] {
+        comes(sim, at, its_file(id));
+    }
+    sim.run_for(Duration::from_secs(3));
+    let heard = heard(&sim.trace_from(mark), place);
+    let read = (heard.len() == 6).then(|| {
+        let leads = raft::leader_of_range(&cluster.sim, FIRST_RANGE);
+        let key = Bytes::from_static(b"k0");
+        cluster.call_at(FIRST_RANGE, Command::Get { key }, server_addr(place(leads)))
+    });
+    let soon = soon.into_iter().filter(|(_, of)| *of == 1);
+    let older = |record: &&TraceRecord| matches!(record.event, TraceEvent::NodeOlder { .. });
+    let older = cluster.sim.trace().iter().filter(older).count();
+    Moved {
+        older,
+        soon: soon.map(|(who, _)| who).collect(),
+        wrong,
+        heard,
+        read,
+    }
+}
+
+/// Who heard which other node in these records where that one is by `place`. A node hears itself too.
+fn heard(records: &[TraceRecord], place: impl Fn(u64) -> u64) -> BTreeSet<(u64, u64)> {
+    let heard = |record: &TraceRecord| match record.event {
+        TraceEvent::NodeHears { node, from, at, .. }
+            if node != from && at == server_addr(place(from)) =>
+        {
+            Some((node, from))
+        }
+        _ => None,
+    };
+    records.iter().filter_map(heard).collect()
+}
+
+/// The disk of node 1 takes no new `NODE` when node 2 has started again. Then node 3 starts again, and asks node
+/// 1 where it is. Gives why node 1 ended, and how many packets it sent afterwards.
+#[must_use]
+pub fn stuck(seed: u64) -> (Vec<String>, usize) {
+    let mut cluster = cluster(seed, Variant::Correct);
+    let one = cluster.node(1).0;
+    cluster.write_first_range(&Bytes::from_static(b"k0"), 1);
+    let disk = cluster.sim.env(one).fs().clone();
+    disk.refuse_next(Refused::Create, |path| path.ends_with("NODE.new"));
+    let mark = cluster.sim.trace_len();
+    for id in [2, 3] {
+        let (at, config) = cluster.node(id);
+        cluster.sim.crash(at);
+        cluster.sim.restart(at);
+        starts(&cluster.sim, at, config, Variant::Correct);
+        cluster.sim.run_for(FOUNDED);
+    }
+    let (mut why, mut sent) = (Vec::new(), 0);
+    for record in cluster.sim.trace_from(mark) {
+        match record.event {
+            TraceEvent::RaftServerFailed { server: 1, reason } => why.push(reason),
+            TraceEvent::MessageSent { .. } if record.node == Some(one) => {
+                sent += usize::from(!why.is_empty());
+            }
+            _ => {}
+        }
+    }
+    (why, sent)
 }
 
 /// Runs until something is traced from here on that `is` it, [`WAITS`] at most, and says when.

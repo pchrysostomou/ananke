@@ -92,9 +92,26 @@ goes on. Without it there is no way yet to fill the node again under its number
 Where a disk is lost while the cluster is being founded, `init` can ask for `--give-up` and a number. [SHARD.md](SHARD.md) §2
 says what to look at before anybody types that. A wrong word there can cost the data of a cluster.
 
-**A directory that comes from a copy** is not empty, so the node runs with it, and nothing notices. That is not safe. The
-copy does not know what the node has acknowledged since, and writes that were done can be lost
-([#460](https://github.com/pchrysostomou/ananke/issues/460)).
+**A directory that comes from a copy** is not empty, so the node runs with it. That is not safe. The copy does not know
+what the node has acknowledged since, and writes that were done can be lost
+([#460](https://github.com/pchrysostomou/ananke/issues/460)). Nothing stops such a node yet. If the node has started since
+the copy was made, the others find it out, and each says once, as a warning: "node 3 at ADDRESS runs on an older copy of its
+disk". Stop that node then. At a new address the others do not look for it.
+
+## When a node gets another address
+
+Stop the node. In its own file change `listen` and its line in `[cluster.nodes]`, and start it again. It finds the
+others by its file or by its `NODE` and tells them where it is. They need no change for that, and keep the new address
+in their own `NODE`. Change its line in their files too, and start each of them again when it suits. A client's
+`--nodes` needs the new address as well.
+
+If all three get another address, change them one after the other, or change all three files first. Two nodes that moved
+do not find each other if each knows only the old address of the other, from its file and its `NODE`: the third one does
+not pass addresses on. Set the addresses in their files right and start them again.
+
+A line "node 3 was thought to be at ADDRESS, and node 2 answers there" says that a file or a `NODE` has an old or a
+wrong address of node 3. It comes at each start until node 3 is heard. If node 3 runs and it comes again, set the file
+right.
 
 ## When a node does not start
 

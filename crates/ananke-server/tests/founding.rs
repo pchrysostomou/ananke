@@ -431,13 +431,28 @@ fn a_disk_lost_at_a_first_member_says_how_to_go_on() {
 }
 
 /// `init` at node 1, with and without `--give-up` for `cluster`, ends with `code` and `says`, and no node has
-/// changed what its disk says of it. The one at `lost` of the three has an empty disk.
+/// changed what its disk says of it. The one at `lost` of the three has an empty disk, and the two others are
+/// members.
 fn stays(three: &Three, lost: usize, code: i32, cluster: u64, says: &str) {
     let stand = || -> Vec<String> {
         let of = |node: &Node| read(&node.dir.join("data/NODE"));
         three.nodes.iter().map(of).collect()
     };
-    let before = stand();
+    // D-311: a member writes down where it heard each other node, within a second or so, and that is no work of
+    // `init`. So in the first picture each of the two has a start of the other one, and it has stood for longer
+    // than lies between two such writes.
+    let members: Vec<usize> = (0..3).filter(|at| *at != lost).collect();
+    let mut before = stand();
+    wait("the members have written down whom they heard", || {
+        RealEnv::run(|env| async move { env.clock().sleep(Duration::from_millis(1500)).await });
+        let last = std::mem::replace(&mut before, stand());
+        let heard = |at: usize, other: usize| {
+            let peer = format!("peer {} ", other + 1);
+            let line = before[at].lines().find(|line| line.starts_with(&peer));
+            line.is_some_and(|line| !line.contains(" run 0 "))
+        };
+        last == before && heard(members[0], members[1]) && heard(members[1], members[0])
+    });
     let number = cluster.to_string();
     for more in [&[][..], &["--give-up", &number]] {
         three.nodes[0].init(more, code, &[&says.replace("{}", &number)]);

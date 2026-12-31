@@ -27,6 +27,9 @@ pub(super) fn level(event: &TraceEvent) -> Level {
         TraceEvent::RaftServerFailed { .. } | TraceEvent::FlusherFailed { .. } => Level::ERROR,
         TraceEvent::LongStep { .. }
         | TraceEvent::PeerUnreachable { .. }
+        // An address in the configuration or in `NODE` is another node's (D-311).
+        | TraceEvent::NodeElsewhere { .. }
+        | TraceEvent::NodeOlder { .. }
         | TraceEvent::RaftQuorumLost { .. }
         // Only the first of a range, by `ReadsRefused`.
         | TraceEvent::RaftReadsFull { .. }
@@ -115,6 +118,32 @@ impl ReadsRefused {
             }
         }
         (level, ended)
+    }
+}
+
+/// What the log says in words before `event`, at the event's own level: a person has something to do.
+// D-311
+pub(super) fn words(event: &TraceEvent) -> Option<String> {
+    match event {
+        TraceEvent::NodeElsewhere {
+            thought,
+            at,
+            answers,
+            ..
+        } => Some(format!(
+            "node {thought} was thought to be at {at}, and node {answers} answers there"
+        )),
+        TraceEvent::NodeOlder {
+            answers,
+            at,
+            start,
+            known,
+            ..
+        } => Some(format!(
+            "node {answers} at {at} runs on an older copy of its disk: its start there is number {start}, \
+             and number {known} was heard before"
+        )),
+        _ => None,
     }
 }
 
