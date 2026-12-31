@@ -235,7 +235,12 @@ fn a_store_that_votes_again_keeps_its_promise_over_a_restart() {
         group.tick(3, WINDOW);
         group.beat(1, &[1, 2]);
         group.restart(2);
-        assert_eq!(group.wins_at_once(3, &[2, 3]), broken, "{}", group.show());
+        assert_eq!(
+            group.wins_at_once(3, &[2, 3]),
+            broken,
+            "whether server 3 is elected while the promise of server 2 to leader 1 runs\n{}",
+            group.show()
+        );
         if broken {
             group.propose(3, "b");
             group.settle(&[2, 3]);
