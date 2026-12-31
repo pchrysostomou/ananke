@@ -1591,16 +1591,18 @@ pub enum TraceEvent {
     },
     /// A leader gave up a change that it had accepted and not proposed yet, because a server
     /// that the change was to add had been silent for ten maximum election timeouts
-    /// (RAFT.md §1, thesis §4.2.1). The change is over: no joint entry follows for it, and
-    /// the leader takes another change. The configuration in force is what it was. The leader
-    /// is the record's node.
+    /// (RAFT.md §1, thesis §4.2.1), or a voter that it keeps and cannot do without had given no
+    /// answer without the re-seeded mark for as long (D-317). The change is over: no joint entry
+    /// follows for it, and the leader takes another change. The configuration in force is what
+    /// it was. The leader is the record's node.
     // D-245: a change whose new server is silent is given up.
     RaftChangeGivenUp {
         /// The range.
         range: u64,
         /// The voters that the change asked for.
         voters: Vec<u64>,
-        /// The server that was silent, the first in order where several were.
+        /// The server that was silent, or the voter that had no store or not the word: the first in
+        /// order where several were. One that the change was to add comes before one that it keeps.
         silent: u64,
         /// The leader's term.
         term: u64,

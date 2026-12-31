@@ -768,8 +768,10 @@ struct Accepted {
 /// **A change that is given up.** The leader can give a change up before its joint entry
 /// (`RaftChangeGivenUp`, D-245). The check holds the leader to its word. The change that it
 /// gives up is the one it accepted and has open. No round of it counts for a later joint entry,
-/// which needs an acceptance of its own. And the leader takes no answer of the silent server
-/// any more, until it accepts a change that names it again.
+/// which needs an acceptance of its own. The silent server is one that the change asked for. And
+/// the leader takes no answer any more of any server that the change was to add, silent or not,
+/// until it accepts a change that names it again. A voter in force that the change was to keep
+/// (D-317) stays a follower, and its answers count.
 // D-164
 // D-216: the log is the learner's under that leader, since the change began. The question of
 // D-164, which is the strict one, is asked beside it.
@@ -783,7 +785,7 @@ struct IncomingVoters {
     /// Per leader.
     // D-216
     changes: Map<(Group, u64), Accepted>,
-    /// Per leader, the term it leads in and the servers whose silence ended a change of it.
+    /// Per leader, the term it leads in and the servers that a change was to add which it gave up.
     // D-245: a change whose new server is silent is given up.
     dropped: Map<(Group, u64), (Term, Set<u64>)>,
     /// Per replica.
@@ -894,7 +896,8 @@ impl IncomingVoters {
         }
     }
 
-    /// `leader` gives up the change to `voters` in `term`, for the silence of `silent`.
+    /// `leader` gives up the change to `voters` in `term`, for the silence of `silent`. It has the voters `in_force`, and the
+    /// others of the change were its learners. It forgets all of these.
     // D-245: a change whose new server is silent is given up.
     fn given_up(
         &mut self,
@@ -902,6 +905,7 @@ impl IncomingVoters {
         term: Term,
         voters: &[u64],
         silent: u64,
+        in_force: &[u64],
     ) -> Result<(), String> {
         let open = self.changes.remove(&(group, leader));
         if !open.is_some_and(|change| change.term == term && change.voters == voters) {
@@ -909,12 +913,21 @@ impl IncomingVoters {
                 "incoming voters: leader {leader} gave up a change of group {group} to {voters:?} in term {term} that it had not accepted"
             ));
         }
+        // D-317: a wait for a silent voter has an end.
+        if !voters.contains(&silent) {
+            return Err(format!(
+                "incoming voters: leader {leader} gave up a change of group {group} to {voters:?} in term {term} for the silence of {silent}, which is none of them"
+            ));
+        }
         let (of, dropped) = self.dropped.entry((group, leader)).or_default();
         if *of != term {
             *of = term;
             dropped.clear();
         }
-        dropped.insert(silent);
+        // Where the trace does not say who is in force, the silent one alone is known to be a learner.
+        let is_known = in_force.contains(&leader);
+        let added = |id: &&u64| !in_force.contains(id) && (is_known || **id == silent);
+        dropped.extend(voters.iter().filter(added).copied());
         Ok(())
     }
 
@@ -966,6 +979,7 @@ impl IncomingVoters {
         traced: Traced<'_>,
         leaders: &Map<(Group, u64), Term>,
         logs: &Logs,
+        in_force: &[u64],
     ) -> Result<(), String> {
         self.follow(traced);
         if let TraceEvent::RaftMatchStarted {
@@ -993,7 +1007,7 @@ impl IncomingVoters {
                 term,
             } => {
                 if let Some(leader) = traced.node {
-                    self.given_up((*range, leader), *term, voters, *silent)?;
+                    self.given_up((*range, leader), *term, voters, *silent, in_force)?;
                 }
             }
             TraceEvent::RaftChangeAccepted {
@@ -1305,9 +1319,10 @@ impl Checker {
         let traced = traced.into();
         self.replay(traced);
         self.track_leader(traced.event);
+        let in_force = self.in_force_at_a_give_up(traced);
         if self.verdicts.incoming_voters.is_none()
             && let Some(incoming) = &mut self.incoming
-            && let Err(why) = incoming.push(traced, &self.is_leader, &self.logs)
+            && let Err(why) = incoming.push(traced, &self.is_leader, &self.logs, &in_force)
         {
             self.verdicts.incoming_voters = Some(why);
         }
@@ -1347,6 +1362,19 @@ impl Checker {
             && let Err(why) = self.commit_majority(traced.event)
         {
             self.verdicts.commit_majority = Some(why);
+        }
+    }
+
+    /// The voters in force at the leader where this record gives up a change, and nobody for any other record.
+    // D-317: each wait for a voter has an end.
+    fn in_force_at_a_give_up(&self, traced: Traced<'_>) -> Vec<u64> {
+        let TraceEvent::RaftChangeGivenUp { range, .. } = traced.event else {
+            return Vec::new();
+        };
+        let at_the_leader = traced.node.and_then(|on| self.configs.get(&(*range, on)));
+        match at_the_leader {
+            Some((voters, _)) => voters.clone(),
+            None => self.initial_voters(*range),
         }
     }
 

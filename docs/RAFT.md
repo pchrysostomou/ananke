@@ -140,8 +140,9 @@ the number 0 has no store yet and gets no fence. A follower counts for commit an
 quorum if its last answer in this term had no mark or if the fence of the store that it answers
 from is committed; one of which the leader knows neither does not count. A change of the voters
 waits for every open fence, whichever store of the follower it is for, and for a follower that
-does not count, unless that one has been silent for twice the minimum election timeout: a server
-that is gone does not hold up the change that takes it out. So a leader whose follower has just
+does not count, unless that one has been silent for twice the minimum election timeout or answers
+without a store: a server that is gone, or has no store, does not hold up the change that takes
+it out. What such a change waits for is below (D-317). So a leader whose follower has just
 lost a store that voted loses its office if no other majority answers it.
 
 *The word keeps an index* (D-316): the one at which the store's own log ended as the word came. It is
@@ -398,9 +399,10 @@ streamed to it has got further than before. So a server that is slow but answers
 two cases only. Its answers to appends are lost while a stream that started over covers the
 same ground for ten timeouts. Or it takes longer than that to switch to a snapshot that it has
 whole. One that answers and never catches up keeps its change. Silence of a voter in force ends
-no change. With the change go the learners and what the leader knew of them, a stream to one of them
-ends, and a late answer counts for nobody. The configuration in force is what it was, and the
-change's no-op stays in the log. The operator asks again if it wants the change still.
+a change in one case alone (D-317, below). With the change go the learners and what the leader
+knew of them, a stream to one of them ends, and a late answer counts for nobody. The
+configuration in force is what it was, and the change's no-op stays in the log. The operator asks
+again if it wants the change still.
 
 *A server that its configuration leaves out (D-213).* It stands for election all the
 same, until it knows that the group can do without it (thesis §4.2.2). After a change
@@ -451,6 +453,29 @@ starts the catch-up over, but it ends no round. An answer with store number 0 sa
 server has no store. A store that the leader hears for the first time after a 0 takes nothing
 back, and one that it has heard before does. One order is left open (D-231, "Which form of
 rule 3").
+
+*Whose answers a change waits for (D-317).* Where stores that were rebuilt after a loss vote
+again (D-315), the joint entry waits for one thing more. A majority of the voters in force and
+one of the new voters must have taken an entry that the leader appended as it took the change,
+give no mark in their last answer, and have been heard within twice the minimum election timeout.
+The leader counts itself where it is a voter. So a change that adds nobody gets such a no-op too.
+A voter that answers from another store than before, or without one, has to have taken an entry
+that the leader appended after that answer: the fence of its next store, or else one more no-op.
+An answer of the lost store can come after the leader has heard of the loss, and it can cover all
+that the leader had appended until then. For a server that the change adds D-231 has the same.
+An older answer can be older than the loss of the store that gave it, of which the leader has not
+heard. A store behind its committed fence counts for its leader and does not vote before it has
+the word: if the leader restarts between the two, the new voters may have no majority that votes.
+
+A follower that answers without a store holds no change up, whether it goes or stays, and nor does
+a silent one: else each of two servers that are gone would hold up the replacement of the other. The
+majorities above are without it, so they commit the fence of its next store too, in both sets.
+Where the others are no majority of the new voters, the change waits for that voter, and the wait
+has an end: ten maximum election timeouts after the last answer that it gave without the mark, or
+after the acceptance, the leader gives the change up, as for a server that it adds (D-245). Then the
+change that takes that voter out can go in. A voter whose next store takes longer than that to be
+fed ends the change as well, although it answers all the while, which a new server that is being
+fed does not. Nothing is lost by it, and the operator asks again.
 
 **Snapshots (thesis §5, SPEC §3).** A snapshot is an `Engine::checkpoint` of the state
 machine's store at an applied index, with the index, term and configuration at that
