@@ -83,7 +83,8 @@ W. And a store that never had the right half never had one of its right halves e
 
 ## Each part left out
 
-The first four are the shortest courses that the test finds on three servers. For the others it
+The first four are the shortest courses that the test finds on three servers. It plays them on real
+cores too, once with the part left out in the core and once with the whole rule. For the others it
 needs a change of the voters or five servers, and the promise has time in it, which the model has
 not.
 
@@ -98,10 +99,13 @@ not.
   store, and the next one is told and votes for C in term 2. It is lost too. The third takes A's
   word, which was for the second or stands on its fence, and confirms a read of A, though C leads
   term 2.
-- *the fence in the store's own log, beside a change of the voters.* Three voters. C is away, D
-  takes its place, and C does not know. B loses its store, its fence is committed with D, and B2 is
-  told with an empty log. C stands by the old voters, and B2 votes for it: C leads without what was
-  committed. D is elected in the same term by the new ones.
+- *the fence in the store's own log, beside a change of the voters.* A leads term 1 with C's vote,
+  and B stands in term 2, which nobody has heard yet. A puts D in C's place, and C has taken the
+  first half of that change when it loses its store. The fence of its next one is committed by A and
+  D, the new voters, and C2 is told with an empty log. It votes for B, which goes by the old voters:
+  B leads term 2 without what was committed. In this row the test still keeps a told store from
+  voting in the term of its word, which the rule that is built has from the fence. So the row leaves
+  out one part, and is not that rule with one line less.
 - *the bound answer, on five servers.* Of five, X1 votes for N1, and the answer is slow. N1 is lost,
   N2 is told. X1 is lost, its next store is told, and more is committed. N2 stands in the same term,
   and X1's old answer counts for it.
@@ -129,7 +133,9 @@ not.
 servers with two terms (31,321,768). Its change of the voters waits for less than the code's (D-231,
 D-317), so it tries every order that the code allows and more, and what holds there holds in the
 code. It leaves out time, snapshots, splits, merges, placeholders that become replicas, and more
-than two losses.
+than two losses. *The real cores* play the shortest courses without the mark, without the fence,
+with the word before the commit, with the word for another store, and with a marked store that
+votes. Five more are played by hand in `sim/cores/tests/votes_again.rs`.
 
 On random schedules of real cores and nodes: D-315, D-316 and D-317, each with its runs. The proof
 alone: any number of servers, terms, losses and changes.

@@ -55122,6 +55122,62 @@ do the two do?
 without a majority, and nobody with the new list hears it. That follows from the rule; no run shows it. No command
 replaces a store yet.
 
+## D-321 — A model tries every order around a store that votes again, and real cores play its shortest faults
+
+**Decided 2027-01-01**, for the program that runs real nodes (D-292). It changes no line of the product.
+
+**Question.** A store that was built after a loss votes again (D-315, D-316). Why that is safe stood in a proof outside
+this repository, and beside it a model that ran as a trial. Who changes the rule later finds neither. What stays here,
+and what says that it is about the code?
+
+**Decided.** Three things, and each rests on the one before.
+
+1. *The document.* `docs/VOTES_AFTER_A_LOSS.md` has the rule by itself, the proof for the rule as it is built, what goes
+   wrong without each part, and what is held by reading alone. The proof covers any number of servers, terms, losses and
+   changes. It says too that a placeholder votes where its engine never held the range and no re-seed built it (D-251):
+   it is then the first store with an empty log.
+2. *The model.* `crates/ananke-raft/tests/votes_after_a_loss.rs` tries every order of events of a small group. It has
+   one thread and no clock, and nothing in it is random. The whole rule holds in every order, and without any one of
+   nine parts the test finds what goes wrong. The number of states is asserted, so that a search that leaves something
+   out is seen.
+3. *The tie.* `votes_after_a_loss/cores.rs` plays the shortest courses on real cores, once with the part left out in the
+   core and once with nothing left out. After each act but the last, the terms, the leaders and the entries of the cores
+   are compared with the model's. Five parts are played there; five courses are in `sim/cores/tests/votes_again.rs`
+   already, by hand.
+
+**What the model leaves out.** Time, snapshots, splits, merges, placeholders that become replicas, and more than two
+losses. Its change of the voters waits for nothing but the commit of the last configuration, where the code waits for
+more (D-231, D-317). So it tries every order that the code allows and more. It has no switch for D-317.
+
+**Measured** (run 53042197499; the whole rule, one thread, the sweep profile):
+
+| Group | States | Time | Memory |
+|---|---|---|---|
+| 3 servers, 3 terms, 3 entries, 2 losses | 2,971,334 | 13.4 s (152 s without optimization) | 118 MB |
+| the same with 4 entries | 14,749,006 | 104.5 s | 781 MB |
+| 4 servers, a change of the voters, 2 terms, 1 loss | 12,575,677 | 54.8 s | 457 MB |
+| 5 servers, 2 terms, 3 entries, 2 losses | 31,321,768 | 234.6 s | 1,757 MB |
+
+The last three run from 1,000 seeds on. The first runs at the gate, and not at CI's 100 seeds, whose shard builds
+without optimization: the gate runs it on the same head. The whole binary took 16 s at 20 seeds and 327 s at 1,000 in
+the sweep profile, and 27 s at 100 and 269 s at 20 without optimization (run 53048226333, before the cores were in it;
+with them 20 s at 20 seeds).
+
+**Shown red** (run 53049482276, beside a green control). In the model: a marked store that votes, the fence asked where
+the rule leaves it out, and a reduction that never loses a store. In the core: a marked store that votes, a rebuilt
+store that counts at once, and a word that is taken for another store. In the driver: a store that is not lost.
+
+**Two things that the runs showed.**
+- *The word for another store breaks one act earlier on the cores than in the model.* The leader asks whether the store
+  that it names holds the fence, and the store that takes the word does not look into its own log. So the third store
+  takes it with an empty log. With the number in the word it cannot.
+- *The trial's model had counted 12,575,511 and 31,320,603 states* where this one counts 12,575,677 and 31,321,768. From
+  four servers on a state can count twice, where two servers look alike to the hash that orders them and are not. With
+  all orders of such servers tried, the count is 12,574,881 and 31,313,257 under two hashes, and without that it changes
+  with the hash (run 53048226333). That the trial's numbers differ for this reason was not run.
+
+**Not decided here.** What the core does where a number is drawn twice. The proof takes it that none is.
+
 ---
 
-_Next entry: D-319. Add one before implementing anything not covered above._
+_Next entry: D-322. Add one before implementing anything not covered above._
