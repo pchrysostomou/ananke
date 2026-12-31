@@ -54637,6 +54637,70 @@ founding makes it where nothing may be written. The end says what could not be m
 10). Nothing is encrypted, and whoever reaches the port can give an order (`insecure_network`). A disk that is really
 full has its code in a unit test, and no test by processes.
 
+---
+
+## D-311 — A node keeps where the others are, asks them at each start, and finds out who answers at a wrong address
+
+**Decided 2026-12-31** as the first half of step 10 of the program that runs real nodes (D-292).
+
+**Question.** A node knows the others by their numbers (D-308), so one may get another address. Until now that worked
+only while the others ran: `NODE` kept the addresses of the founding, and nothing asked at a start. And where another
+node had taken an address over, packets went on going to the wrong one. How does a node find the others?
+
+**Decided.**
+- *The place is kept.* `at` in the line of each other node in `NODE` is where the last packet of its store on file came
+  from, and `run` is the start that it was of. A packet of an earlier start moves neither, also where only `NODE` knows
+  of the later one. In memory the place is used at once, since it says nothing about who somebody is.
+- *One task writes `NODE`* while the server runs (`identity::keep`), beside it in `identity::run`. It writes what is
+  new, once a second at most, and nothing where nothing is new. The node goes by a new `NODE` only once that is on the
+  disk (`Named::wrote`), which is what a list that is joined will need. A write that fails ends the node with the words
+  and the exit code of a write that fails at a start.
+- *A member asks the two others* (`Ask`, for store 0) at its start, at the place in `NODE` and at the address of its
+  file, each second until each has answered. The server does not wait for it. An `Ask` moves the place of who sends it,
+  as any packet does. Each question has a number of its own, which its repeats keep. So an answer that counts was given
+  after that question was first asked.
+- *The wrong one.* A `Found` from the place of a node is answered with an `Ask`, and the `Here` says who is there. The
+  place is that one's from then on. The other is where the file has it. Where the file names this very place, nothing is
+  sent to it until it is heard, and the node goes on asking there. The log says it once, as a warning: "node 3 was
+  thought to be at ADDRESS, and node 2 answers there" (`NodeElsewhere`).
+- *An older copy.* A start that cannot follow the last one known has a lower number, or the same and another random
+  number. A packet of it moves no place. It is late, or that node runs on an older copy of its disk and has forgotten
+  what it said (ananke#460). So the node asks there, and if that start answers, the log says it once, as a warning:
+  "node 3 at ADDRESS runs on an older copy of its disk" (`NodeOlder`). D-308 says that such a node, if it has moved as
+  well, is found once the others start again. This amends it: it is not found before its starts have caught up.
+- *A client can name its cluster*: `ananke-client --cluster NUMBER`, the number as `init` and a node's log print it. Its
+  first packet has it, and no answer changes it.
+
+**Turned down.**
+- To take the place from the `Found` itself: it can be a late one.
+- To look for a node on an older copy where it is now: it would take part with what it has forgotten.
+- To write at each packet: a place changes with a start, and a write a second is enough, since the start asks at both
+  addresses.
+- To let a node pass on where a third one is: two nodes that moved and know only old addresses of each other do not find
+  each other. `docs/RUNNING.md` says what to do.
+
+**How it is tested.**
+- A unit test for each rule, beside the node that leaves it out. Planted faults each turn the test red that is meant for
+  it, beside a green control (runs 52953850006 and 52981180675).
+- In the simulator (`names::moved`) all three move, with crashes, cut links, a late second delivery and a client, on
+  1,000 seeds, and nobody is said to run on an older copy. The same course runs with `PlaceNotKept`,
+  `LatePacketMovesAt`, `AskMovesNothing` and `WrongOneStays`, and each is caught on every seed that it has (run
+  52979754687).
+- A write of `NODE` that fails while the server runs: in the simulator the node ends and its socket says nothing any
+  more (`names::stuck`), and as a process it ends with code 21 and names `NODE`. A socket that speaks on and an error
+  without its words are planted and red (run 52972401624).
+- By processes node 2 takes the address of node 3, which is away. Node 1 says so as a warning, writes where node 2 is,
+  and goes on with it after a restart. And node 3 runs on a copy that was made before its last start, which the two
+  others say. Planted without either warning and without the kept place it is red (run 52979754687).
+- The digests of the 185 families are what they were (run 52955245232).
+- The two new rows of the night are weighed on two machines (run 52972427153), and machines 1 to 26 are divided again.
+
+*No check got weaker.* The founding's test by processes compares what stands on the disks before and after an `init`
+that does nothing. It takes its first picture now once the two members have written down that they heard each other,
+since that is no work of `init`.
+
+---
+
 ## D-312 — A vote, its answer and the word that a loss is settled name the store that they are for
 
 **Decided 2026-12-31** as the first part of step 10 of the program that runs real nodes (D-292). It prepares #457.
@@ -54696,6 +54760,68 @@ it. *A check in the core* would need the number there, which every restore and i
   of the list above it asks (run 52975252604; its row is weighed in run 52976070038).
 
 *No check got weaker,* and no rule of voting changes: a store that a re-seed rebuilt still votes for nobody (#457).
+
+---
+
+## D-313 — A random sweep runs three nodes with the settings of the program's file (D-292, D-295 to D-310)
+
+**Decided 2026-12-31** as the second half of step 5 of the program that runs real nodes (D-292).
+
+**What was missing.** Every random sweep ran settings of the simulator's own: elections after 100 to 200 ms, reads by a
+lease, a copy at each threshold. None had run those of `ananke-server node`, nor a node that starts as its do.
+
+**Decision.** `sim/own.rs`, three nodes and four clients. The seed draws what the file may say, each number at its
+default, at its least or between, and `Settings::server_config` makes the configuration, never a copy of it. The three
+have the same file, and no number above its default is run. A node starts by its file `NODE`, and the clients are the
+program's. Every time is counted in election timeouts of the file.
+- *Faults:* a node is killed, stands still with its clock or without, or is cut off; a link is cut one way; packets are
+  late, lost or doubled.
+- *Checks:* linearizability of each key; the checks of the trace that the other sweeps ask; no write takes effect of
+  which a client was told that it is not done; a log that is above four times its bounds, with something to cut, is cut
+  in time; after the last fault each client has an answer within 40 timeouts, and then the three replicas are level
+  within 20. The longest of 1,000 seeds were 24.0 and 10.2 (run 52965633728).
+- *Each seed has an aim,* since faults that are drawn alone reach two things too seldom. On every third seed a node is
+  away until the two others have cut their logs past what it has, and not for a drawn time; one bound of the log is at
+  its least there. On another third the node that leads stands still until another has taken a write, and then a client
+  on its side of a split asks it for that key. The last third has only what is drawn. The run waits for what the trace
+  says, for 20 timeouts at the most.
+
+**Why the aims.** Without them a copy was installed on 9 of 1,000 seeds (run 52957133456), and on 254 with them. Another
+node took a write behind a leader that stood still 476 times, and after that one operation was sent to the old leader,
+one in all (run 52965399626): a client that has found the new leader does not ask the old one. So one client is now on
+the old leader's side, and an old leader was asked on 333 of 1,000 seeds.
+
+**In time has no number of milliseconds.** The first form of that check allowed one timeout, a guess, and 5 of 1,000
+seeds were red on the right code, after 105 to 160 ms (run 52965633728). Their traces say why (run 52972696601): the
+node had up to 66 entries to apply, each behind a sync of the disk, and the record behind which it cuts waits behind
+them, as D-301 has it. So the check is the one of `sim/copies.rs`, by what the node did, and both sweeps read one rule
+(`copies::Did`). One number is left: the server looks at its logs in each tick, so it has two ticks of the file to ask
+for that record, 20 ms at the least. A log was due on 251 of 1,000 seeds and was cut in time each time. After a copy,
+and after a node stood still, it is due once the server goes on, and after a crash once it has grown anew. A trace made
+by hand asks for each of the three, and for each of them a planted fault is red at its words (run 52983965703).
+
+**The known-broken ways** that the sweep has to catch, on the same 200 seeds in every tier (run 52974106584). Only the
+seeds that came to the thing count, and only a run that is red with the words of the check that is meant for it.
+- `SendBeforePersist`, by the check of the commit's majority: on 199 of 200.
+- `CutsAndHasNothingToSend`, whose replicas do not end level: on 46 of the 46 where a node was away past a cut.
+- `FollowerNeverCompacts`, whose log is not cut: on 88 of the 88 where a log was due.
+- *Reads by a lease,* by linearizability: on 15 of the 67 where an old leader was asked. This is why the program answers
+  no read by a lease (D-296). Of the first 20 seeds none catches it, so 200 are run also where a tier has fewer.
+
+Four faults were planted in the code for the checks that none of these trips (runs 52972696601 and 52974106584): a
+commit that a follower hears of only with an entry, a second election that nobody may win, a client that calls an open
+write not done, and a leader that waits without end for a follower that is behind. Each is red at its check's words.
+
+**Not asked for here.** `CountOlderTermForCommit` was caught on 2 of 200 seeds, too few for a floor (D-061), and other
+sweeps catch it. `ReadTakesTheRoundUnderWay` was caught on 3 of the 67. The program's client asks first who leads, which
+takes the round. It stays with D-297's own tests. The number of waiting reads is not checked: four clients never come
+near 4,096, and D-295 tests that bound.
+
+**Floors.** Elections, reads by a round, cuts, logs that were due, copies taken and installed, flushes and both aims are
+asked for at every number of seeds. A seed that fails leaves its trace in `out/`. The five rows of the night are weighed
+on two machines (run 52976045086), and machines 1 to 26 are divided again.
+
+**Turned down.** Damage to a disk and a lost store: a piece of their own, with #495.
 
 ---
 

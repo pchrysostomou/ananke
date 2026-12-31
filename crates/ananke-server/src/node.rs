@@ -180,7 +180,11 @@ async fn node(env: RealEnv, path: &Path, file: NodeFile) -> Ended {
         return ended;
     }
     match identity::run(env, config, node, Variant::Correct, Some(sock)).await {
-        Err(error) => (exit_of(&error), error.to_string()),
+        // D-311: `NODE` could not be written while the server ran, which ends the node as at its start.
+        Err(error) => match error.get_ref().and_then(|why| why.downcast_ref()) {
+            Some(why) => ended(why, &file, None),
+            None => (exit_of(&error), error.to_string()),
+        },
         // The server gives an error for each of its ends (D-294), so nobody is meant to read this.
         Ok(()) => (Exit::Other, "the server ended without an error".to_owned()),
     }

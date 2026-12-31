@@ -100,6 +100,12 @@ ananke/
 
 _Update this section at the end of every session._
 
+**2026-12-31, release 0.4.0 is out (D-290).** The tag `v0.4.0` is on 40c1a003, and `ananke`,
+`ananke-env`, `ananke-storage`, `ananke-raft` and `ananke-shard` are on crates.io. RELEASES.md
+has the notes, with what is known to be open, and the tests of `ananke-storage` have the store
+that this release wrote. With the tag, the crates and the devlog Phase 3 is done as D-011
+wants it.
+
 **2026-12-30, the nodes of the program know who they are (D-305, D-306, D-308 to D-310).**
 A node on an empty disk waits. Before, it founded anew, and an acknowledged write could be
 lost (#43). A person types `ananke-server init` at the smallest of the three, one list
@@ -117,23 +123,17 @@ machine or in a trusted network, and not for real data. docs/RUNNING.md starts t
 hand, kills the one that leads and reads the key back, and
 `crates/ananke-server/tests/cluster.rs` does so in each CI run. A node refuses reads above a
 bound (D-295). Two faults that the work had shown were mended before it: one could lose
-acknowledged writes (D-303), the other gave a sound store up (D-304). The tag `v0.4.0`
-belongs on the merge that has both, 40c1a003. Each log has a bound now, and a leader copies a
-range only for a server that needs it (D-301).
-
-**2026-12-29, release 0.4.0 is prepared, and its tag and its publishing are the maintainer's
-(D-290).** The workspace is at 0.4.0, RELEASES.md has the notes, and the tests of
-`ananke-storage` have the store that this release wrote. D-291 corrects the notes. On its
-merge come the tag `v0.4.0` and `cargo publish --workspace`.
+acknowledged writes (D-303), the other gave a sound store up (D-304). Release 0.4.0 has both
+mends. Not in it: each log has a bound, and a leader copies a range only for a server that
+needs it (D-301).
 
 **2026-12-29, the program that runs real nodes is begun (D-292).** Its plan and where it stands
 are in #459, together with the repairs of #43, #356, #435 and #457. What a release needs from
 0.5.0 on is in docs/RELEASE_CHECKLIST.md. Phase 4 (SPEC §5) comes after the program.
 
-**2026-12-29, Phase 3 is done, and its tag and its release are the maintainer's.** D-289 goes
-through what Stage E and the phase had to show, clause by clause, and
-docs/devlog/03-phase-3.md tells the story. Since the end of Stage D (tag
-`phase-3-stage-d`, D-258):
+**2026-12-29, the last stage of Phase 3 is in.** D-289 goes through what Stage E and the phase
+had to show, clause by clause, and docs/devlog/03-phase-3.md tells the story. Since the end of
+Stage D (tag `phase-3-stage-d`, D-258):
 
 - Two neighbouring ranges become one when an operator asks for it (D-256, D-259 to D-261,
   D-267). Every replica of the right one has to be frozen first. If one stays away, the
