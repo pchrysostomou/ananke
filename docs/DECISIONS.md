@@ -55137,8 +55137,8 @@ good. How does a node know?
 - *Its own replicas.* One waits until its word is on the disk, and then until it has applied the index that the word
   keeps: a split below that index still makes a right half with a mark.
 - *What never came to it* it does not know (D-225). So a node whose engine was rebuilt asks both others for their
-  `NodeSummary` every two seconds and counts each range there that it lacks. With three nodes every range is on each.
-  A gap between the spans of its own open stores counts as a range too.
+  `NodeSummary` every two seconds and counts each range there that it lacks. With three nodes every range is on each. A
+  gap between the spans of its own open stores counts as a range too.
 - *The asked node gives no value* while a log of its own holds a split that it has yet to apply, committed or not, or a
   right half has its store and no core yet. The rebalancer asks under another number and gets what it got.
 - *Not known* is what the node says until one of the others has answered since its start, once the question of the last
@@ -55147,15 +55147,12 @@ good. How does a node know?
 
 **Why that is enough.** `replace 2` goes on only while nodes 1 and 3 say 0 and neither has heard the old node 2 for ten
 seconds. The danger is a split that nodes 1 and 2 have committed without node 3 and whose entry is thrown away. Node 3
-then gets the right half by an install, with a mark. By reading:
-1. Without node 3 a split needs the old node 2, since a store whose fence is not committed counts for no commit (D-315).
-   So node 1 has had the entry for ten seconds or longer.
+then gets the right half by an install, with a mark. By reading: 1. Without node 3 a split needs the old node 2, since a
+store whose fence is not committed counts for no commit (D-315). So node 1 has had the entry for ten seconds or longer.
 2. A 0 of node 3 rests on a question of the last five seconds. Node 2 is silent, so node 1 has answered, and after it
-   took the entry.
-3. If node 1 had applied the split by then, it named the right half, and node 3 counts that until it has it with its
-   word. If not, it gave no value.
-4. A later split needs node 3, which makes the right half from its own log, behind the index of its word and without a
-   mark (D-316). An install waits for a split that the log holds (D-262).
+took the entry. 3. If node 1 had applied the split by then, it named the right half, and node 3 counts that until it has
+it with its word. If not, it gave no value. 4. A later split needs node 3, which makes the right half from its own log,
+behind the index of its word and without a mark (D-316). An install waits for a split that the log holds (D-262).
 
 **Turned down.** *An answer that counts for ten seconds,* as at first: its question can be older than the silence of
 node 2. *Looking for a split up to the commit index:* the asked node can hold a committed one and not know that it is.
@@ -55164,20 +55161,22 @@ node 2. *Looking for a split up to the commit index:* the asked node can hold a 
 these ranges is on it or lies in the span of one there that has yet to apply its split, and no replica there waits.
 - *Right on 1,000 seeds of six courses* (run 53049632631, as what follows up to the plants). *Without a client* the
   number is 0 after 2.0 seconds with one user range, 2.0 to 6.0 with eight and 6.0 to 14.0 with 24.
-- *Cut off from both others* a settled node says 0 for 3.0 to 4.9 seconds more. Without the count at the fifth second
-  it is more than five on 13 of 20 seeds, and it never ends where an answer does not get old.
+- *Cut off from both others* a settled node says 0 for 3.0 to 4.9 seconds more. Without the count at the fifth second it
+  is more than five on 13 of 20 seeds, and it never ends where an answer does not get old.
 - *An install* takes the 0 back on 28 of 60 seeds. Without that, 20 of the 60 say 0 and lack the right half.
 - *The broken ways:* a node that counts its own marks alone is caught on 13 of 20 seeds, and one that says 0 where it
   does not know on 60 of 60.
 - *Plants,* each red at its words: the asked node, `Here`, and when the log speaks (run 53048337702); what it says, and
-  a span without its store (run 53049632631); the rule on gaps, and a word that is not on the disk yet
-  (run 53053609496).
+  a span without its store (run 53049632631); the rule on gaps, and a word that is not on the disk yet (run
+  53053609496).
 - *The digests* of 185 families are what they were (run 53050309690). In the courses of D-316 a rebuilt node asks now,
   and their figures move (run 53050308792); where it does not ask, they are those of before (run 53053609496). The six
   rows are weighed on two machines (run 53050309239).
 
 **Left out.** No run shows the four steps as a whole. That a replica waits for the index of its word is shown by a unit
-test alone. The check lets a replica of node 3 pass that is behind. More than 24 user ranges are not measured.
+test alone. The check lets a replica of node 3 pass that is behind. More than 24 user ranges are not measured. A 0
+speaks of its own moment: where node 3 is cut off later, and node 1 splits a range with an old node 2 that came back
+beside it, the right half has a mark on node 3 all the same (#520).
 
 ---
 
