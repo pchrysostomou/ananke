@@ -4544,12 +4544,13 @@ impl Raft {
                     // Stale: a request gets our term back so the sender steps down;
                     // a response is ignored (moirae rule 6).
                     match message {
-                        Message::RequestVote { .. } => {
+                        Message::RequestVote { asker, .. } => {
                             self.send(
                                 from,
                                 Message::RequestVoteResponse {
                                     term: self.term,
                                     granted: false,
+                                    asker,
                                 },
                             );
                         }

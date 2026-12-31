@@ -1489,3 +1489,82 @@ fn a_late_answer_of_a_lost_store_is_not_taken_for_the_next_ones() {
     assert!(group.has_changed_to(1, &[1, 2, 4]), "{}", group.show());
     group.verdict().unwrap();
 }
+
+/// Server 3 loses its store twice, and the word for the first rebuilt store comes to the second. Two of the draws of
+/// `seed` say who leads and how many writes there were, and two how long the word is late and whether the second
+/// store has answered before it comes. Gives whether that store took it.
+fn a_word_comes_to_the_next_store(seed: u64, variants: Variants) -> Result<(), String> {
+    let mut draws = seed.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut draw = |below: u64| {
+        draws = (draws ^ (draws >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        (draws >> 33) % below
+    };
+    let all = [1, 2, 3];
+    let mut group = Group::new(&all, &[], variants);
+    group.names = true;
+    all.iter().for_each(|&id| group.restart(id));
+    let leader = 1 + draw(2);
+    group.elect(leader, &all);
+    for write in 0..=draw(4) {
+        group.propose(leader, &format!("w{write}"));
+        group.settle(&all);
+    }
+    group.lose(3);
+    let word = |message: &Message| matches!(message, Message::SettledAppend { .. });
+    let mut held = Vec::new();
+    while held.is_empty() {
+        group.clock += TICK * HEARTBEAT;
+        group.tick(leader, HEARTBEAT);
+        group.settle_where(|_, _, message| !word(message));
+        held = group.hold(leader, 3);
+        assert!(group.events.len() < 10_000, "seed {seed}: no word goes out");
+    }
+    assert_eq!(group.words(), 0, "seed {seed}: the word is held");
+    group.lose(3);
+    for _ in 0..draw(3) {
+        group.beat(leader, &[1, 2]);
+    }
+    if draw(2) == 1 {
+        // The second store answers, and the leader's fence behind this loss is under way.
+        group.tick(leader, HEARTBEAT);
+        group.settle_where(|from, to, _| (from, to) == (leader, 3));
+    }
+    for (from, to, message) in held {
+        group.deliver(from, to, message);
+    }
+    if group.words() > 0 || group.core(3).settled() {
+        return Err(format!(
+            "the store took the word that was for the store before it, and its own loss is not settled \
+             (fences {})",
+            group.fences()
+        ));
+    }
+    for _ in 0..4 {
+        group.beat(leader, &all);
+    }
+    if !group.core(3).settled() || (group.fences(), group.words()) != (2, 1) {
+        let (fences, words) = (group.fences(), group.words());
+        return Err(format!(
+            "the second store is not told of its own loss: fences {fences}, words {words}"
+        ));
+    }
+    group.verdict()
+}
+
+/// The word that a loss is settled is for one store (D-312): on no seed does the next store of the same server take
+/// it, and that one is told once its own loss is settled. The store of `WordForAnotherStoreTaken` takes it on every
+/// seed.
+#[test]
+fn a_late_word_for_a_store_that_is_gone_is_not_taken_by_the_next_one() {
+    let takes = Variants::of(&[Variant::WordForAnotherStoreTaken]);
+    for seed in 0..1_000 {
+        let right = a_word_comes_to_the_next_store(seed, Variants::default());
+        assert_eq!(right, Ok(()), "seed {seed}");
+        let broken = a_word_comes_to_the_next_store(seed, takes);
+        let why = broken.expect_err("the variant takes no late word");
+        assert!(
+            why.starts_with("the store took the word that was for the store before it"),
+            "seed {seed}: {why}"
+        );
+    }
+}

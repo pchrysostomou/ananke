@@ -1285,7 +1285,7 @@ async fn incarnation<E: Environment>(
                 message => {
                     // D-312: a message can be for the store that was here before.
                     let mine = || node.store.incarnation();
-                    let Some(message) = message.heard_by(node.core.config(), mine) else {
+                    let Some(message) = message.heard_by(core.config(), mine) else {
                         continue;
                     };
                     received = Some(at);

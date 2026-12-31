@@ -1164,21 +1164,32 @@ pub fn studio(payload: &[u8]) -> Json {
             last_index,
             last_term,
             transfer,
+            asker,
             ..
         } => {
             fields.push(("lastIndex", int(*last_index)));
             fields.push(("lastTerm", int(*last_term)));
             fields.push(("transfer", Json::Bool(*transfer)));
+            fields.extend(asker.map(|asker| ("asker", int(asker.0))));
         }
         Message::TimeoutNow { .. } => {}
-        Message::PreVoteResponse { granted, .. } | Message::RequestVoteResponse { granted, .. } => {
+        Message::PreVoteResponse { granted, .. } => {
             fields.push(("granted", Json::Bool(*granted)));
+        }
+        Message::RequestVoteResponse { granted, asker, .. } => {
+            fields.push(("granted", Json::Bool(*granted)));
+            fields.extend(asker.map(|asker| ("asker", int(asker.0))));
         }
         Message::AppendEntries {
             prev_index,
             entries,
             commit,
-            settled,
+            ..
+        }
+        | Message::SettledAppend {
+            prev_index,
+            entries,
+            commit,
             ..
         } => {
             fields.push(("prevIndex", int(*prev_index)));
@@ -1190,8 +1201,16 @@ pub fn studio(payload: &[u8]) -> Json {
             fields.push(("commit", int(*commit)));
             // Carried only when set, as `refused` and `reseeded` are below.
             // D-212: a re-seeded follower counts behind a fence.
-            if *settled {
-                fields.push(("settled", Json::Bool(true)));
+            match &frame.message {
+                Message::AppendEntries { settled: true, .. } => {
+                    fields.push(("settled", Json::Bool(true)));
+                }
+                // D-312
+                Message::SettledAppend { store, .. } => {
+                    fields.push(("settled", Json::Bool(true)));
+                    fields.push(("store", int(store.0)));
+                }
+                _ => {}
             }
         }
         Message::AppendEntriesResponse {
@@ -1286,11 +1305,13 @@ mod tests {
                 last_index: 7,
                 last_term: 2,
                 transfer: true,
+                asker: None,
             },
             Message::TimeoutNow { term: 3 },
             Message::RequestVoteResponse {
                 term: 3,
                 granted: false,
+                asker: None,
             },
             Message::AppendEntries {
                 term: 3,
