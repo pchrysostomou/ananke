@@ -5,7 +5,7 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-use ananke_env::{Clock, Environment, File, FileSystem, OpenOptions, TraceEvent};
+use ananke_env::{Clock, Environment, File, FileSystem, OpenOptions, TraceEvent, error_while};
 use ananke_raft::format::{NUMBERED_FORMAT, Verdict, check_format, record_numbered_format};
 use ananke_raft::store::{Marker, before_the_engine, mark_store, mark_store_joining, marker_bytes};
 use ananke_storage::{Engine, EngineConfig, WriteBatch};
@@ -365,13 +365,16 @@ impl<E: Environment> Disk<E> {
                 return Err(Failure::NotMine);
             }
         }
-        self.make(store).await.map_err(failure)
+        let made = self.make(store).await;
+        made.map_err(|error| failure(error_while("making the store's engine", error)))
     }
 
     async fn make(&self, store: u64) -> io::Result<()> {
         let (env, dir) = (&self.env, &self.engine.dir);
         match check_format(env, dir).await? {
-            Verdict::Fresh(fresh) => record_numbered_format(env, fresh).await?,
+            Verdict::Fresh(fresh) => record_numbered_format(env, fresh)
+                .await
+                .map_err(|error| error_while("recording the store's format", error))?,
             Verdict::Recorded { checked, .. } if checked.version() == NUMBERED_FORMAT => {}
             Verdict::Recorded { .. } | Verdict::Damaged => {
                 return Err(io::Error::other(
