@@ -6301,14 +6301,7 @@ pub(crate) async fn run_at<E: Environment>(
                 // PROPOSED(D-118): the inbox carries the `net` task's receipt stamp.
                 let received = env.decision();
                 for tagged in decoded.messages {
-                    if !tagged.range.is_system()
-                        && matches!(
-                            tagged.frame.message,
-                            Message::AppendEntries { .. }
-                                | Message::InstallSnapshot { .. }
-                                | Message::TimeoutNow { .. }
-                        )
-                    {
+                    if !tagged.range.is_system() && tagged.frame.message.is_a_leaders() {
                         lock(&quiet).heard(tagged.range, env.clock().now());
                     }
                     // Issue #96. `Raft::on_message`'s arm for `InstallSnapshot` and

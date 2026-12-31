@@ -376,6 +376,23 @@ impl Message {
         }
     }
 
+    /// Whether only the leader of a term sends this, so that a replica that gets it has heard a leader.
+    #[must_use]
+    pub fn is_a_leaders(&self) -> bool {
+        match self {
+            Message::AppendEntries { .. }
+            | Message::SettledAppend { .. }
+            | Message::InstallSnapshot { .. }
+            | Message::TimeoutNow { .. } => true,
+            Message::PreVote { .. }
+            | Message::PreVoteResponse { .. }
+            | Message::RequestVote { .. }
+            | Message::RequestVoteResponse { .. }
+            | Message::AppendEntriesResponse { .. }
+            | Message::InstallSnapshotResponse { .. } => false,
+        }
+    }
+
     /// The message's kind, as the studio labels it.
     #[must_use]
     pub fn kind(&self) -> &'static str {
@@ -475,9 +492,10 @@ impl Message {
 
     /// What the core hears of this message on a server that runs on the store `mine`: nothing of an answer to a
     /// request for a vote that another store sent, and an append without its word where the word is for another
-    /// store. The server asks at the step, since the core does not know the number of its store, and since a
-    /// message can wait while another store takes the place of the one that it came to. `mine` is looked up only
-    /// for a message that says something of a store.
+    /// store. The server asks where it takes the message out of its inbox, since the core does not know the number
+    /// of its store, and since a message can wait there while another store takes the place of the one that it came
+    /// to. A message that waits after that, behind a persist or a held range, goes with its core when the store
+    /// changes. `mine` is looked up only for a message that says something of a store.
     ///
     /// Where the messages name stores ([`RaftConfig::names_stores`]), one without a number says nothing of this
     /// store: such an answer is dropped, and such a word is not taken. Where they do not, each message without a

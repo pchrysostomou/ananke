@@ -212,8 +212,8 @@ fn a_one_group_server_counts_only_a_yes_for_its_own_store() {
     let another: Names = |asker| asker.map(|Incarnation(store)| Incarnation(store.wrapping_add(1)));
     for (whose, names) in [("another store", another), ("no store", |_| None)] {
         let (askers, led) = run(names);
-        assert!(askers.len() > 4, "it goes on asking: {askers:?}");
         assert!(!led, "a yes for {whose} made it the leader");
+        assert!(askers.len() > 4, "it goes on asking: {askers:?}");
     }
 }
 
