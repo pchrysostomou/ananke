@@ -12,12 +12,15 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::time::Duration;
 
-use ananke_env::RealEnv;
+use ananke_env::{Clock, Environment, RealEnv};
 use ananke_raft::apply::{Command as Asked, Outcome};
 use ananke_raft::client::Reply;
 use ananke_raft::store::mark_store_lost;
 use ananke_shard::RangeId;
+use ananke_shard::identity::file::{self, NodeFile};
+use ananke_shard::identity::{Peer, Run, Variant};
 use ananke_shard::system::META_RANGE;
 use support::{
     KEYS, OPENED, Running, WAITS, addresses, ask, end_of, holds, moves, read, runs, start, typed,
@@ -93,6 +96,42 @@ impl Node {
             text = text.replace(&old, &format!("{id} = \"{at}\""));
         }
         write(&path, text);
+    }
+}
+
+impl Node {
+    /// What this node's `NODE` says.
+    // D-318
+    fn is(&self) -> NodeFile {
+        let text = read(&self.dir.join("data/NODE"));
+        let file::Read::Whole(node) = file::read(text.as_bytes(), Variant::Correct) else {
+            panic!("no whole NODE: {text}");
+        };
+        node
+    }
+
+    /// The counts and stores of the three that its `NODE` has.
+    // D-318
+    fn list(&self) -> Vec<(u64, u64)> {
+        let node = self.is();
+        let one = |peer: &Peer| (peer.count, peer.store);
+        node.peers.values().map(one).collect()
+    }
+
+    /// The directory of this node, which does not run, at another place beside it.
+    // D-318
+    fn copied_to(&self, name: &str) -> Self {
+        self.shell(".", &format!("cp -R . '../{name}'"));
+        let dir = self.dir.with_file_name(name);
+        let (text, place) = (read(&dir.join("node.toml")), dir.join("data"));
+        let there = text.replace(
+            &format!("data = {:?}", self.dir.join("data")),
+            &format!("data = {place:?}"),
+        );
+        assert_ne!(there, text, "the copy has its own data directory");
+        write(&dir.join("node.toml"), there);
+        let (running, addr) = (None, self.addr);
+        Self { running, dir, addr }
     }
 }
 
@@ -562,6 +601,51 @@ fn a_node_on_an_older_copy_of_its_directory_is_named_by_the_others() {
         let line = log.lines().find(|line| line.contains(&says));
         assert!(line.is_some_and(|line| line.contains(" WARN ")), "{line:?}");
     }
+}
+
+/// By the list of the two others node 3 has a second store. This test writes that by its own hand, since no program
+/// makes such a store yet. The first one is at another place, and somebody starts it there again and again: each
+/// start is told, ends and says what to do. Neither its own list changes by that nor what the two others keep, and
+/// the two go on.
+// D-318
+#[test]
+fn a_store_that_was_replaced_ends_at_each_start_and_the_two_others_go_on() {
+    let mut cluster = Cluster::new("");
+    cluster.put("before", 3);
+    for node in &mut cluster.nodes {
+        node.running = None;
+    }
+    let old = cluster.nodes[2].copied_to("old");
+    for node in &mut cluster.nodes[..2] {
+        let mut next = node.is();
+        let third = next.peers.get_mut(&3).expect("node 3 is on the list");
+        (third.count, third.store, third.run) = (2, 0x5ec0_4d57_0e3f_a111, Run::default());
+        let text = String::from_utf8(next.encode()).expect("a text");
+        write(&node.dir.join("data/NODE"), text);
+        node.running = Some(start(&node.dir));
+    }
+    cluster.put("while", 3);
+    let keep = |cluster: &Cluster| [0, 1].map(|id| cluster.nodes[id].is());
+    wait("the two have written each other's start down", || {
+        let [one, two] = keep(&cluster);
+        one.peers[&2].run == two.run && two.peers[&1].run == one.run
+    });
+    let (list, kept) = (old.list(), keep(&cluster));
+    let words = "another disk has taken the place of this one as node 3 (count 2). This disk holds nothing the \
+                 cluster needs. Do not start it again";
+    for _ in 0..2 {
+        let code = end_of("the old store", &mut start(&old.dir));
+        let log = old.log();
+        let last = log.lines().last().unwrap_or_default();
+        assert_eq!(code, Some(16), "{last}");
+        assert!(last.contains(words), "{last}");
+        assert_eq!(old.list(), list, "the list of the old store");
+    }
+    // What is new to a node is on its disk within a second.
+    RealEnv::run(|env| async move { env.clock().sleep(Duration::from_secs(2)).await });
+    assert_eq!(keep(&cluster), kept, "what the two others keep");
+    cluster.put("after", 3);
+    cluster.read_all(&[1, 2]);
 }
 
 /// ananke#43: node 1 may not make a file in its data directory any more while it runs. Node 2 starts again, which

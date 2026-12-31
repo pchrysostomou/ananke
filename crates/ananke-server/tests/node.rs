@@ -428,6 +428,16 @@ fn a_store_that_is_not_the_nodes_own_is_told_and_not_touched() {
     };
     let restores = with(|node| node.standing = Standing::Joining(Order::Restore));
     restores.ends_untouched(15, &["begun to restore this node", "cannot restore"]);
+    // D-318
+    let replaces = with(|node| node.standing = Standing::Joining(Order::Replace));
+    let says = [
+        "a `replace` of node 1 has begun",
+        "cannot finish",
+        "one that has begun it",
+    ];
+    replaces.ends_untouched(18, &says);
+    let adds = with(|node| node.standing = Standing::Joining(Order::Add));
+    adds.ends_untouched(18, &["a `add` of node 1 has begun", "cannot finish"]);
     let second = with(|node| node.node = 2);
     second.ends_untouched(
         15,
