@@ -54681,7 +54681,7 @@ node had taken an address over, packets went on going to the wrong one. How does
 
 **How it is tested.**
 - A unit test for each rule, beside the node that leaves it out. Planted faults each turn the test red that is meant for
-  it, beside a green control (runs 52953850006 and 52979730694).
+  it, beside a green control (runs 52953850006 and 52981180675).
 - In the simulator (`names::moved`) all three move, with crashes, cut links, a late second delivery and a client, on
   1,000 seeds, and nobody is said to run on an older copy. The same course runs with `PlaceNotKept`,
   `LatePacketMovesAt`, `AskMovesNothing` and `WrongOneStays`, and each is caught on every seed that it has (run
