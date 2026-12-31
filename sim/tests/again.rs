@@ -100,7 +100,8 @@ fn reached(runs: &[Resized]) -> BTreeMap<&'static str, (usize, usize)> {
 /// What the runs of a course have to come to: how often for a hundred seeds, and on how many of them.
 ///
 /// The three beginnings go by the seed's number. Each other floor is at most half of what 1,000 seeds came to (run
-/// 53017549772), and so low that a hundred seeds that are drawn miss it in fewer than one of 10,000 cases.
+/// 53017549772), but for the seeds on which a rebuilt store led: 50 of a hundred, where half is 49.8 with the splits and
+/// 49.4 with the merges. Each is so low that a hundred seeds that are drawn miss it in fewer than one of 10,000 cases.
 type Floors = [(&'static str, usize, usize)];
 
 /// The right halves are on the rebuilt nodes. Before the word means that the parent's store had none yet, and an older
