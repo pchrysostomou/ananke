@@ -131,7 +131,7 @@ impl Identity {
 /// between the two binds is lost.
 ///
 /// Beside the server runs the one task that writes `NODE` from here on, and it asks the others where they
-/// are ([`keep`]). The node ends with the first of the two that ends.
+/// are (`identity::keep`). The node ends with the first of the two that ends, and its socket with it.
 ///
 /// # Errors
 ///
@@ -172,10 +172,12 @@ pub async fn run<E: Environment>(
         config,
         Some(sock.clone())
     ));
-    match race(&env, server, keeps).await {
+    let ended = match race(&env, server, keeps).await {
         Either::Left(ended) => ended,
         Either::Right(why) => Err(io::Error::other(why)),
-    }
+    };
+    sock.ends();
+    ended
 }
 
 /// Which rules a node goes by. The first is right. Each of the others leaves one out, for a test

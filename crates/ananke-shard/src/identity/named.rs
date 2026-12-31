@@ -169,6 +169,9 @@ pub struct Book {
     /// The questions that wait for an answer.
     asked: BTreeMap<(SocketAddr, ()), Instant>,
     question: u64,
+    /// Whether the node has ended ([`Named::ends`]).
+    // D-311
+    ended: bool,
 }
 
 /// Whether what `last` keeps of `key` is older than `after`, or is not there: then it is now.
@@ -216,6 +219,7 @@ impl Book {
             found: BTreeMap::new(),
             asked: BTreeMap::new(),
             question,
+            ended: false,
         }
     }
 
@@ -235,7 +239,7 @@ impl Book {
 
     /// What `NODE` is to say where that is something else than it says by now: the place of each of the
     /// others that was heard, and its start. Nobody goes by it before it is on the disk
-    /// ([`Named::wrote`]). The places alone are in use at once, since an address says nothing about who
+    /// (`Named::wrote`). The places alone are in use at once, since an address says nothing about who
     /// somebody is.
     // D-311
     #[must_use]
@@ -607,6 +611,15 @@ impl<E: Environment> Named<E> {
         }
     }
 
+    /// The node has ended. Some tasks of its server live on where its process does (D-294), and from here on
+    /// they send nothing and take nothing.
+    // D-311
+    pub(super) fn ends(&self) {
+        if let Speaks::Node(book) = &self.speaks {
+            lock(book).ended = true;
+        }
+    }
+
     /// Asks where the others are that have not answered yet ([`Book::questions`]).
     // D-311
     pub(super) async fn asks(&self) {
@@ -630,7 +643,13 @@ impl<E: Environment> Named<E> {
     /// The socket's.
     pub async fn say(&self, at: SocketAddr, kind: Kind, to: u64, body: &[u8]) -> io::Result<()> {
         let head = match &self.speaks {
-            Speaks::Node(book) => lock(book).head(kind, to),
+            Speaks::Node(book) => {
+                let book = lock(book);
+                if book.ended {
+                    return Err(gone());
+                }
+                book.head(kind, to)
+            }
             Speaks::Client(cluster) => client_head(kind, cluster),
             Speaks::Plain => return Ok(()),
         };
@@ -680,6 +699,7 @@ impl<E: Environment> Named<E> {
                     }
                     return Ok(taken(at, Some(head), body));
                 }
+                Speaks::Node(book) if lock(book).ended => return Err(gone()),
                 Speaks::Node(book) => book,
             };
             let (head, body) = match Head::read(&packet) {
@@ -740,6 +760,11 @@ impl<E: Environment> Named<E> {
 #[cfg(test)]
 #[path = "named_tests.rs"]
 mod tests;
+
+/// What the tasks of a node that has ended get of its socket.
+fn gone() -> io::Error {
+    io::Error::other("the node has ended")
+}
 
 /// A client's head. It knows no store, and takes the cluster's number from the first answer.
 fn client_head(kind: Kind, cluster: &AtomicU64) -> Head {

@@ -8,6 +8,7 @@ mod three;
 
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -18,7 +19,10 @@ use ananke_raft::client::Reply;
 use ananke_raft::store::mark_store_lost;
 use ananke_shard::RangeId;
 use ananke_shard::system::META_RANGE;
-use support::{KEYS, OPENED, Running, WAITS, ask, end_of, holds, moves, runs, start, typed, wait};
+use support::{
+    KEYS, OPENED, Running, WAITS, addresses, ask, end_of, holds, moves, read, runs, start, typed,
+    wait, write,
+};
 use three::{Ground, Node, three};
 
 /// The exit codes of `ananke-client`: it is done, the key has no value, it has not happened and will not,
@@ -69,6 +73,21 @@ impl Node {
         let data = self.dir.join("data");
         let done = Command::new("sh").args(["-c", &line]).arg(data).status();
         assert!(done.expect("a shell").success(), "chmod {mode} {files}");
+    }
+}
+
+impl Node {
+    /// Gives nodes other addresses in this node's own file.
+    // D-311
+    fn has_in_its_file(&self, places: &[(usize, SocketAddr)]) {
+        let path = self.dir.join("node.toml");
+        let mut text = read(&path);
+        for (id, at) in places {
+            let line = |line: &&str| line.starts_with(&format!("{id} = "));
+            let old = text.lines().find(line).expect("its line").to_owned();
+            text = text.replace(&old, &format!("{id} = \"{at}\""));
+        }
+        write(&path, text);
     }
 }
 
@@ -454,4 +473,70 @@ fn a_client_with_the_nodes_of_two_clusters_is_told_and_does_nothing() {
         });
         assert_eq!(code, NO_VALUE, "a write that was not done is there");
     }
+}
+
+/// ananke#43: node 3 is away, and node 2 comes back at its address, which only the files of these two say. Node 1
+/// goes on with node 2, says who answers there, and keeps it: after its own restart it finds node 2 again. Then
+/// node 3 is back at a third address, and goes on with node 2 alone.
+// D-311
+#[test]
+fn a_node_that_moved_is_found_and_who_is_not_there_any_more_is_named() {
+    let mut cluster = Cluster::new("");
+    cluster.put("before", 3);
+    let (free, _ports) = addresses();
+    let [old, there] = [1, 2].map(|at| cluster.nodes[at].addr);
+    let new = free[0];
+    for (at, places) in [(1, &[(2, there), (3, new)][..]), (2, &[(3, new)])] {
+        let node = &mut cluster.nodes[at];
+        node.running = None;
+        node.has_in_its_file(places);
+        node.addr = places[0].1;
+    }
+    cluster.nodes[1].running = Some(start(&cluster.nodes[1].dir));
+    cluster.put("moved", 3);
+    let says = format!("node 3 was thought to be at {there}, and node 2 answers there");
+    wait("node 1 says who is there", || {
+        cluster.nodes[0].says(&says) == 1
+    });
+    let log = cluster.nodes[0].log();
+    let line = log.lines().find(|line| line.contains(&says));
+    assert!(line.is_some_and(|line| line.contains(" WARN ")), "{line:?}");
+    let kept = cluster.nodes[0].dir.join("data/NODE");
+    wait("node 1 keeps where node 2 is", || {
+        !read(&kept).contains(&old.to_string())
+    });
+
+    let node = &mut cluster.nodes[0];
+    node.running = None;
+    node.running = Some(start(&node.dir));
+    cluster.put("again", 3);
+
+    cluster.nodes[2].running = Some(start(&cluster.nodes[2].dir));
+    cluster.read_all(&[1, 2, 3]);
+    cluster.nodes[0].running = None;
+    cluster.put("without node 1", 3);
+}
+
+/// ananke#43: node 1 may not make a file in its data directory any more while it runs. Node 2 starts again, which
+/// node 1 has to write down, so it ends as at a write that fails at a start, and says what it could not write.
+// D-311
+#[test]
+fn a_node_that_cannot_write_its_node_file_while_it_runs_ends_and_says_so() {
+    let mut cluster = Cluster::new("");
+    cluster.put("before", 3);
+    cluster.nodes[0].chmod("500", ".");
+    let node = &mut cluster.nodes[1];
+    node.running = None;
+    node.running = Some(start(&node.dir));
+    let node = &mut cluster.nodes[0];
+    let code = end_of("node 1", node.running.as_mut().expect("it runs"));
+    node.chmod("700", ".");
+    let log = node.log();
+    let last = log.lines().last().unwrap_or_default();
+    assert_eq!(code, Some(21), "{last}");
+    let says = "data cannot be used: writing NODE: Permission denied";
+    assert!(last.contains(says), "{last}");
+    node.running = Some(start(&node.dir));
+    cluster.put("after", 3);
+    cluster.read_all(&[1, 2, 3]);
 }

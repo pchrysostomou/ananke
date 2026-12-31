@@ -6,6 +6,8 @@
 use std::collections::BTreeSet;
 
 use ananke_env::TraceEvent;
+use ananke_raft::apply::Outcome;
+use ananke_raft::client::Reply;
 use ananke_raft::store::{KeyPrefix, PURPOSE_CONFIG, PURPOSE_META};
 use ananke_shard::identity::Variant;
 use ananke_shard::invariants::all_for_moves;
@@ -172,31 +174,68 @@ fn a_collection_and_a_lookup_end_where_nodes_have_names() {
     assert_eq!(caught, all, "the broken node ends neither");
 }
 
-/// Each of the three gets another address, one after the other, and no file but its own has it. After a loss
-/// of all power they find each other by what `NODE` kept.
+/// The three get other addresses, with crashes, cut links and a client, and no file has all of them. After a loss
+/// of all power each finds the others by what `NODE` kept. A node that leaves one of the rules out is caught.
 // D-311
 #[test]
 fn three_nodes_that_moved_find_each_other_after_a_loss_of_all_power() {
+    // What a run shows of the four rules: the place is kept, also against a late packet, a question says where
+    // its sender is, and who is not there any more is named, once.
+    let course = |seed, rules| {
+        let ran = names::moved(seed, rules);
+        let rules = [
+            ran.heard.len() == 6,
+            ran.soon == BTreeSet::from([2, 3]),
+            ran.wrong == [(3, 2)],
+        ];
+        (rules, ran)
+    };
+    let last = Outcome::Value(Some(Bytes::from_static(b"while")));
+    let last = Some(Reply::Outcome(last));
     let (failed, all, first) = failing(seeds(), |seed| {
-        let heard = names::moved(seed, Variant::Correct);
-        if heard.len() == 6 {
+        let (rules, ran) = course(seed, Variant::Correct);
+        if rules == [true; 3] && ran.read == last {
             return Ok(());
         }
-        Err(format!(
-            "seed {seed}: only these pairs were heard: {heard:?}"
-        ))
+        Err(format!("seed {seed}: {ran:?}"))
     });
     assert_eq!(
         failed, 0,
         "the right node, {failed} of {all} seeds: {first}"
     );
-    let (caught, all, first) = failing(seeds().min(BROKEN), |seed| {
-        let heard = names::moved(seed, Variant::PlaceNotKept);
-        if heard.is_empty() {
-            return Err(format!("seed {seed}: nobody was heard"));
+    for (broken, rule) in [
+        (Variant::PlaceNotKept, 0),
+        (Variant::LatePacketMovesAt, 0),
+        (Variant::AskMovesNothing, 1),
+        (Variant::WrongOneStays, 2),
+    ] {
+        let (caught, all, first) = failing(seeds().min(BROKEN), |seed| {
+            let (rules, ran) = course(seed, broken);
+            if rules[rule] {
+                return Ok(());
+            }
+            Err(format!("seed {seed}: {ran:?}"))
+        });
+        println!("{broken:?}: on {caught} of {all} seeds: {first}");
+        assert_eq!(caught, all, "{broken:?} is caught");
+    }
+}
+
+/// A node that cannot write its `NODE` while it runs ends with the reason, and says nothing any more, also not to
+/// whoever asks it who it is.
+// D-311
+#[test]
+fn a_node_that_cannot_write_its_node_file_ends_and_says_no_more() {
+    let (failed, all, first) = failing(seeds(), |seed| {
+        let (why, sent) = names::stuck(seed);
+        let once = why.len() == 1 && why[0].contains("writing NODE");
+        if once && sent == 0 {
+            return Ok(());
         }
-        Ok(())
+        Err(format!("seed {seed}: it sent {sent} packets after {why:?}"))
     });
-    println!("the places are not kept: nobody heard on {caught} of {all} seeds: {first}");
-    assert_eq!(caught, all, "the broken node finds nobody");
+    assert_eq!(
+        failed, 0,
+        "the right node, {failed} of {all} seeds: {first}"
+    );
 }
