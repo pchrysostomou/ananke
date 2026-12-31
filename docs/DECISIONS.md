@@ -54639,4 +54639,53 @@ full has its code in a unit test, and no test by processes.
 
 ---
 
-_Next entry: D-311. Add one before implementing anything not covered above._
+## D-313 — A random sweep runs three nodes with the settings of the program's file (D-292, D-295 to D-310)
+
+**Decided 2026-12-31** as the second half of step 5 of the program that runs real nodes (D-292).
+
+**What was missing.** Every random sweep ran settings of the simulator's own: elections after 100 to 200 ms, reads by a
+lease, a copy at each threshold. `ananke-server node` runs others, and starts its nodes in another way. No random sweep
+had run that together.
+
+**Decision.** `sim/own.rs`, three nodes and four clients. The seed draws what the file may say, each number at its
+default, at its least or between, and `Settings::server_config` makes the configuration, never a copy of it. A node
+starts by its file `NODE`, and the clients are the program's. Every time is counted in election timeouts of the file.
+- *Faults:* a node is killed, stands still with its clock or without, or is cut off; a link is cut one way; packets are
+  late, lost or doubled.
+- *Checks:* linearizability of each key; the checks of the trace that the other sweeps ask; no write takes effect of
+  which a client was told that it is not done; no log stays above four times its bounds, with something to cut, for
+  longer than one timeout; after the last fault each client has an answer within 40 timeouts, and then the three
+  replicas are level within 20. The longest of 1,000 seeds were 24.0 and 10.2 ([52965633728](https://github.com/pchrysostomou/ananke/actions/runs/52965633728)).
+- *Each seed has an aim,* since faults that are drawn alone reach two things too seldom. On every third seed a node is
+  away until the two others have cut their logs past what it has, and not for a drawn time; one bound of the log is at
+  its least there. On another third the node that leads stands still until another has taken a write, and then a client
+  on its side of a split asks it for that key. The last third has only what is drawn. The run waits for what the trace
+  says, for 20 timeouts at the most.
+
+**Why the aims.** The first form had no aim. A copy was installed on 9 of 1,000 seeds ([52957133456](https://github.com/pchrysostomou/ananke/actions/runs/52957133456)), and on 254
+with the aim. The leader's machine stood still 737 times while the others' words did not reach it. Another node was
+elected 729 times, and took a write 476 times. After that one operation was sent to the old leader, one in all
+([52965399626](https://github.com/pchrysostomou/ananke/actions/runs/52965399626)): a client that has found the new leader does not ask the old one. So one client is now on the old
+leader's side, and an old leader was asked on 333 seeds of 1,000.
+
+**The known-broken ways** that the sweep has to catch, on 200 seeds each ([52965633728](https://github.com/pchrysostomou/ananke/actions/runs/52965633728)). Only the seeds that came to
+the thing count, and only a run that is red with the words of the check that is meant for it.
+- `SendBeforePersist`, by the check of the commit's majority: on 199 of 200.
+- `CutsAndHasNothingToSend`, whose replicas do not end level: on 46 of the 46 where a node was away past a cut.
+- *Reads by a lease,* by linearizability: on 15 of the 67 where an old leader was asked. This is why the program answers
+  no read by a lease (D-296).
+
+**Not asked for here.** `CountOlderTermForCommit` was caught on 2 of 200 seeds, too few for a floor (D-061), and other
+sweeps catch it. `ReadTakesTheRoundUnderWay` was caught on 3 of the 67. It needs a read that comes while the answers to
+an earlier round are late. The program's client sends a read at once only to a leader that it has heard within a second.
+Otherwise it asks first who leads, and that question takes the round. The variant stays with D-297's own tests.
+A check of the number of waiting reads was taken out: four clients never come near 4,096. D-295 tests that bound.
+
+**Floors.** Elections, reads by a round, cuts, copies taken and installed, flushes and both aims are asked for at every
+number of seeds. A seed that fails leaves its trace in `out/`.
+
+**Turned down.** Damage to a disk and a lost store: a piece of their own, with #495.
+
+---
+
+_Next entry: D-314. Add one before implementing anything not covered above._
