@@ -337,7 +337,7 @@ struct Logs {
 
 /// What one core did, in the order of the trace. Of each thing: when it was decided.
 #[derive(Clone, Debug, Default)]
-struct Did {
+pub(crate) struct Did {
     /// And when the persist behind which it was traced had ended.
     steps: Vec<(Instant, Instant)>,
     cuts: Vec<(Instant, Instant)>,
@@ -348,10 +348,37 @@ struct Did {
 }
 
 impl Did {
-    /// Whether the log that was due at `since` was cut in time ([`Logs::not_cut`]), or the trace
-    /// does not say so.
-    fn cut_in_time(&self, since: Instant) -> bool {
-        let asked = since + SOON;
+    /// Takes note of what `record` says of this core.
+    pub(crate) fn note(&mut self, record: &TraceRecord) {
+        let step = (record.decided, record.at);
+        match record.event {
+            TraceEvent::RaftApply { index, .. } => {
+                self.applies.push((record.decided, index));
+                return;
+            }
+            TraceEvent::RaftCommit { index, .. } => self.commits.push((record.decided, index)),
+            TraceEvent::RaftCompacted { .. } | TraceEvent::RaftSnapshot { taken: false, .. } => {
+                self.cuts.push(step);
+            }
+            TraceEvent::RaftTerm { .. }
+            | TraceEvent::RaftVote { .. }
+            | TraceEvent::RaftAppend { .. }
+            | TraceEvent::RaftTruncate { .. } => {}
+            _ => return,
+        }
+        self.steps.push(step);
+    }
+
+    /// Whether the log that was due at `since` was cut in time, or the trace does not say so.
+    ///
+    /// The server asks for a record within `soon`. The record is a job of the `apply` task behind
+    /// what was committed by then. So it is on the disk once the first entry that was committed later
+    /// begins to be applied, and the core has the word of it. It steps that word first when the one
+    /// persist ends that can be out then (SHARD.md §4), and cuts the log in that step. How long all
+    /// this takes is the disk's affair, and so is what comes in meanwhile: the check has no number
+    /// for it.
+    pub(crate) fn cut_in_time(&self, since: Instant, soon: Duration) -> bool {
+        let asked = since + soon;
         let by_then = self.commits.iter().filter(|&&(at, _)| at <= asked);
         let committed = by_then.map(|&(_, index)| index).max().unwrap_or(0);
         let mut applies = self.applies.iter();
@@ -373,7 +400,6 @@ impl Logs {
     fn of(records: &[TraceRecord]) -> Self {
         let mut logs = Self::default();
         for record in records {
-            let step = (record.decided, record.at);
             let (server, range, cut, last) = match record.event {
                 TraceEvent::NodeCrashed { .. } => {
                     logs.one_is_away = true;
@@ -387,15 +413,13 @@ impl Logs {
                     ..
                 } => {
                     logs.applied.insert((server, range), index);
-                    let did = logs.did.entry((server, range)).or_default();
-                    did.applies.push((record.decided, index));
+                    logs.did.entry((server, range)).or_default().note(record);
                     logs.look(range, record.at);
                     continue;
                 }
                 TraceEvent::RaftTerm { server, range, .. }
                 | TraceEvent::RaftVote { server, range, .. } => {
-                    let did = logs.did.entry((server, range)).or_default();
-                    did.steps.push(step);
+                    logs.did.entry((server, range)).or_default().note(record);
                     continue;
                 }
                 TraceEvent::RaftAppend {
@@ -450,9 +474,7 @@ impl Logs {
                     index,
                     ..
                 } if range >= FIRST_RANGE => {
-                    let did = logs.did.entry((server, range)).or_default();
-                    did.steps.push(step);
-                    did.commits.push((record.decided, index));
+                    logs.did.entry((server, range)).or_default().note(record);
                     let committed = logs.committed.entry(range).or_default();
                     *committed = index.max(*committed);
                     continue;
@@ -466,10 +488,8 @@ impl Logs {
             log.0 = log.0.max(cut);
             log.1 = last.unwrap_or(log.1).max(log.0);
             logs.most = logs.most.max(log.1 - log.0);
-            let did = logs.did.entry((server, range)).or_default();
-            did.steps.push(step);
+            logs.did.entry((server, range)).or_default().note(record);
             if cut > 0 {
-                did.cuts.push(step);
                 // What is over the bound behind a cut needs a record of its own.
                 logs.due.remove(&(server, range));
             }
@@ -506,15 +526,11 @@ impl Logs {
         }
     }
 
-    /// The logs that were due and were not cut in time.
-    ///
-    /// The server asks for a record [`SOON`]. The record is a job of the `apply` task behind what
-    /// was committed by then. So it is on the disk once the first entry that was committed later begins
-    /// to be applied, and the core has the word of it. It steps that word first when the one persist
-    /// ends that can be out then (SHARD.md §4), and cuts the log in that step. How long all this
-    /// takes is the disk's affair, and so is what comes in meanwhile: the check has no number for it.
+    /// The logs that were due and were not cut in time ([`Did::cut_in_time`]). A server asks for its
+    /// record within [`SOON`].
     fn not_cut(&self) -> Vec<(u64, u64)> {
-        let late = |&&(key, since): &&((u64, u64), Instant)| !self.did[&key].cut_in_time(since);
+        let late =
+            |&&(key, since): &&((u64, u64), Instant)| !self.did[&key].cut_in_time(since, SOON);
         self.were_due
             .iter()
             .filter(late)

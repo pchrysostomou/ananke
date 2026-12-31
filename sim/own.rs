@@ -35,6 +35,7 @@ use ananke_shard::system::FIRST_USER_RANGE;
 use bytes::Bytes;
 use moirae_sched::Pcg32;
 
+use crate::copies::Did;
 use crate::identity::{FOUNDING, found_by, founder};
 use crate::{lin, tally};
 
@@ -567,7 +568,11 @@ pub struct Report {
     /// How long after that the three replicas of every range were level, with no client asking.
     pub level: Option<Duration>,
     /// The longest that a log stayed above four times its bounds with something to cut, on a node that ran.
+    /// It is a figure and no check: how long a cut takes is the disk's affair.
     pub over: Duration,
+    /// The logs that were above four times their bounds and were not cut in time: whose, and of which range.
+    /// What the node did after it says what in time means (D-301).
+    pub late: Vec<(u64, u64)>,
     /// The writes that a client called not done and that took effect.
     pub done_after_all: Vec<(u64, u64)>,
     /// What an exported trace says of the run.
@@ -665,11 +670,14 @@ pub fn run(seed: u64, setup: Setup) -> Report {
             && ranges.all(|(range, index)| (1..=NODES).all(|id| has(id, *range, index)))
     });
     let (run, records) = (stage.sim.run_header(), stage.sim.trace());
-    let logs = Logs::of(&records, &stage.nodes, &file);
+    let tick = Duration::from_nanos(stage.configs[0].raft.tick_nanos);
+    let logs = Logs::of(&records, &stage.nodes, &file, tick);
     let mut reached = stage.reached;
     count(&records, &mut reached);
-    if logs.installs > 0 {
-        reached.insert("copies installed", logs.installs);
+    for (what, times) in [("copies installed", logs.installs), ("logs due", logs.due)] {
+        if times > 0 {
+            reached.insert(what, times);
+        }
     }
     let not_done = std::mem::take(&mut tally(&shared).not_done);
     Report {
@@ -680,6 +688,7 @@ pub fn run(seed: u64, setup: Setup) -> Report {
         answered,
         level,
         over: logs.over,
+        late: logs.late,
         done_after_all: done_after_all(&records, &not_done),
         run,
         records,
@@ -757,6 +766,10 @@ fn done_after_all(records: &[TraceRecord], not_done: &[(NodeId, usize)]) -> Vec<
     called.filter(|op| took.contains(&op)).collect()
 }
 
+/// Within how many ticks a server asks for the record behind which it cuts a log that is above four times its
+/// bounds. It looks at its logs in each tick, and a tick waits for the round that is under way.
+const SOON: u32 = 2;
+
 /// One log, as the trace shows it.
 #[derive(Debug, Default)]
 struct Log {
@@ -767,24 +780,37 @@ struct Log {
     bytes: u64,
     /// Since when it has been above four times its bounds with something to cut.
     over: Option<Instant>,
+    /// Each time since which that was so, and what the core has done, both since the node last began to run.
+    due: Vec<Instant>,
+    did: Did,
 }
 
 /// What a trace says of the logs of the three nodes.
 #[derive(Debug, Default)]
 struct Logs {
+    /// See [`Report::over`].
     over: Duration,
+    /// See [`Report::late`].
+    late: Vec<(u64, u64)>,
+    /// How often a log was due.
+    due: u64,
+    /// How long a server has until it asks for the record behind which it cuts.
+    soon: Duration,
     /// How many copies replaced a log that ended before them.
     installs: u64,
 }
 
 impl Logs {
-    fn of(records: &[TraceRecord], nodes: &[NodeId], file: &Settings) -> Self {
+    fn of(records: &[TraceRecord], nodes: &[NodeId], file: &Settings, tick: Duration) -> Self {
         let most = (
             STREAM_ROOM * file.snapshot_threshold,
             STREAM_ROOM * (file.log_mib << 20),
         );
         let mut sizes = Sizes::of(records);
-        let mut all = Self::default();
+        let mut all = Self {
+            soon: tick * SOON,
+            ..Self::default()
+        };
         let mut logs: BTreeMap<(u64, u64), Log> = BTreeMap::new();
         for record in records {
             let node = match record.event {
@@ -800,10 +826,11 @@ impl Logs {
             let Some(id) = nodes.iter().position(|at| *at == node) else {
                 continue;
             };
-            for ((_, _), log) in logs.iter_mut().filter(|((of, _), _)| *of == id as u64 + 1) {
+            for (key, log) in logs.iter_mut().filter(|((of, _), _)| *of == id as u64 + 1) {
                 if let Some(since) = log.over.take() {
                     all.over = all.over.max(record.at - since);
                 }
+                all.judge(*key, log);
                 match record.event {
                     TraceEvent::NodeCrashed { .. } => {
                         log.held.clear();
@@ -819,7 +846,22 @@ impl Logs {
                 all.over = all.over.max(end - since);
             }
         }
+        for (key, log) in &mut logs {
+            all.judge(*key, log);
+        }
         all
+    }
+
+    /// Judges by what the core has done until now whether `log` was cut in time wherever it was due, and
+    /// begins anew.
+    fn judge(&mut self, key: (u64, u64), log: &mut Log) {
+        let did = std::mem::take(&mut log.did);
+        for since in std::mem::take(&mut log.due) {
+            self.due += 1;
+            if !did.cut_in_time(since, self.soon) {
+                self.late.push(key);
+            }
+        }
     }
 
     fn step(
@@ -881,9 +923,26 @@ impl Logs {
                 self.installs += u64::from(last_index > last.max(log.applied));
                 ((server, range), Some(last_index))
             }
+            TraceEvent::RaftSnapshot {
+                server,
+                range,
+                taken: true,
+                ..
+            } => {
+                // A server that makes a copy cuts nothing and applies nothing. So what is due is due from
+                // now on.
+                let log = logs.entry((server, range)).or_default();
+                self.judge((server, range), log);
+                log.due.extend(log.over.map(|_| record.at));
+                return;
+            }
+            TraceEvent::RaftTerm { server, range, .. }
+            | TraceEvent::RaftVote { server, range, .. }
+            | TraceEvent::RaftCommit { server, range, .. } => ((server, range), None),
             _ => return,
         };
         let log = logs.entry(key).or_default();
+        log.did.note(record);
         if let Some(through) = cut {
             let kept = log.held.split_off(&(through + 1));
             log.bytes = kept.values().sum();
@@ -903,9 +962,13 @@ impl Log {
     fn look(&mut self, now: Instant, most: (u64, u64)) {
         let full = self.held.len() as u64 > most.0 || self.bytes > most.1;
         if full && self.applied > self.cut {
-            self.over.get_or_insert(now);
-        } else {
-            self.over = None;
+            if self.over.is_none() {
+                self.over = Some(now);
+                self.due.push(now);
+            }
+        } else if self.over.take().is_some() {
+            // Another leader took back what had made it so long.
+            self.due.pop();
         }
     }
 }
@@ -999,9 +1062,11 @@ impl Report {
                 "client {client} was told that its write {seq} is not done, and it took effect"
             ));
         }
-        let timeout = Duration::from_millis(self.file.election_timeout_ms);
-        if self.over > timeout {
-            return fail("a log stayed above four times its bounds".to_owned());
+        if let Some((server, range)) = self.late.first() {
+            return fail(format!(
+                "a log stayed above four times its bounds: server {server} did not cut its log of range \
+                 {range} in time"
+            ));
         }
         if self.answered.is_none() {
             return fail("a client has no answer after the last fault".to_owned());

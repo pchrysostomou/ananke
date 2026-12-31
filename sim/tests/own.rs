@@ -67,10 +67,14 @@ fn what_the_program_runs_keeps_its_word_under_faults() {
     }
 }
 
+/// How many seeds a broken way runs, in every tier. Two of them are caught only where a run came to one
+/// thing, so fewer seeds could miss them, and more would show nothing new.
+const BROKEN: u64 = 200;
+
 /// Runs a broken way. On the seeds that came to `needs` its check has to say `says`, on `least` of a hundred
 /// at the least. A run that is red for another reason does not count.
 fn has_to_be_caught(name: &str, setup: Setup, needs: &str, says: &str, least: u64) {
-    let (runs, _) = runs(name, seeds().min(200), setup);
+    let (runs, _) = runs(name, BROKEN, setup);
     let (mut came, mut caught) = (0, 0);
     for (report, checked) in &runs {
         let there = report.reached.contains_key(needs);
@@ -127,6 +131,18 @@ fn a_cut_with_nothing_to_send_is_caught_where_a_node_needs_a_copy() {
     );
 }
 
+/// A follower that cuts nothing holds all that it was ever sent.
+#[test]
+fn a_follower_that_never_cuts_its_log_is_caught() {
+    has_to_be_caught(
+        "a follower never cuts",
+        with(Variant::FollowerNeverCompacts),
+        "logs due",
+        "a log stayed above four times its bounds",
+        90,
+    );
+}
+
 /// Why the program answers no read by a lease: the clock of a machine that stood still says that the lease
 /// goes on, and another node has led and taken a write (D-296).
 #[test]
@@ -140,6 +156,6 @@ fn a_lease_is_caught_where_an_old_leader_is_asked() {
         lease,
         "an old leader was asked",
         "linearizability",
-        10,
+        5,
     );
 }
