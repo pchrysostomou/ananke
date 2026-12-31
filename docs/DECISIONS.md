@@ -54927,7 +54927,10 @@ do the two do?
 - *Seven plants for the course are red at their words, and one was not caught* (runs 53021269059, 53022029183 and
   53031519187). It let a start pass over its first look at the answer. The log shows a second look at the same instant,
   so it delayed nothing. One that looks away for a second is red at the same words.
-- *The digests of 185 families* are the same as before (run 53021871438).
+- *The digests of 185 families* are the same as before (run 53021871438). They were taken before the words of 18 named
+  the node that stands in `NODE`, and that is all that changed since in what a node runs.
+- *The night's row* of the course is weighed again, since the course is longer: 2,545.8 where it was 1,906.1, on two
+  machines (run 53026039325).
 
 **Open.** Where both others have got a new store since, none on file is left to tell the old one. It runs on, alone and
 without a majority, and nobody with the new list hears it. That follows from the rule; no run shows it. No command
