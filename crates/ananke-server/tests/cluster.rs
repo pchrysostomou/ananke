@@ -229,8 +229,8 @@ fn end(mut client: Running) -> (i32, String) {
     (code, out)
 }
 
-/// Asks that the client with the nodes `nodes` says `says` and that nothing was done.
-fn is_not_done(nodes: &str, args: &[&str], says: &str) {
+/// The code with which the client with the nodes `nodes` ends, and what it says of it.
+fn told(nodes: &str, args: &[&str]) -> (Option<i32>, String) {
     let client = Command::new(client())
         .args(["--nodes", nodes, "--timeout", "3"])
         .args(args)
@@ -241,6 +241,12 @@ fn is_not_done(nodes: &str, args: &[&str], says: &str) {
     let mut said = String::new();
     let errors = client.0.stderr.as_mut().expect("a pipe");
     errors.read_to_string(&mut said).expect("a text");
+    (code, said)
+}
+
+/// Asks that the client with the nodes `nodes` says `says` and that nothing was done.
+fn is_not_done(nodes: &str, args: &[&str], says: &str) {
+    let (code, said) = told(nodes, args);
     assert_eq!(code, Some(NOT_DONE), "{args:?}: {said}");
     assert!(said.contains(says), "{args:?}: {says}: {said}");
 }
@@ -338,6 +344,7 @@ fn a_node_that_may_not_read_its_store_gives_nothing_up() {
     let (code, said) = runs(&node.dir, little);
     let last = said.lines().last().unwrap_or_default();
     assert_eq!(code, Some(21), "{last}");
+    assert!(last.contains("the re-seed's fresh engine: "), "{last}");
     assert!(last.contains("File too large"), "{last}");
     let begun = Command::new("sh")
         .args(["-c", "test -s \"$0\"/data/engine-g1/*.wal"])
@@ -410,27 +417,39 @@ fn a_node_that_finds_an_empty_disk_waits_and_has_no_vote() {
 
 /// The file of a client names nodes of two clusters. The one that answers first gives it the number of its
 /// cluster, and the other one does nothing under that number. Neither of them leads, so nobody else answers.
+/// Where one has begun to lead by the end, it can have answered: two are asked anew then, for a new key.
 #[test]
 fn a_client_with_the_nodes_of_two_clusters_is_told_and_does_nothing() {
     let clusters = [Cluster::new(""), Cluster::new("")];
-    let [one, other] = clusters.each_ref().map(|cluster| {
-        let mut follows = None;
-        wait("a node that leads nothing", || {
-            let leads = [META_RANGE, KEYS].map(|range| cluster.leader(range));
-            follows =
-                (1..=3).find(|id| leads.iter().all(|leads| leads.is_some_and(|it| it != *id)));
-            follows.is_some()
-        });
-        cluster.nodes[follows.expect("a node") - 1].addr
-    });
-    let nodes = format!("1={one},2={other}");
+    let leads = |cluster: &Cluster| [META_RANGE, KEYS].map(|range| cluster.leader(range));
+    let follows = |cluster: &Cluster, id: usize| {
+        let leads = leads(cluster);
+        leads.iter().all(|it| it.is_some_and(|it| it != id))
+    };
     let says = "not done: a node belongs to another cluster than the node that answered first";
-    is_not_done(&nodes, &["get", "key"], says);
-    is_not_done(&nodes, &["put", "key", "x"], says);
+    let mut key = String::from("key");
+    wait("two nodes are asked that lead nothing", || {
+        let any = |cluster| (1..=3).find(|id| follows(cluster, *id));
+        let [Some(one), Some(other)] = clusters.each_ref().map(any) else {
+            return false;
+        };
+        let at = [&clusters[0].nodes[one - 1], &clusters[1].nodes[other - 1]].map(|it| it.addr);
+        let nodes = format!("1={},2={}", at[0], at[1]);
+        key.push('+');
+        let ends = [&["get", &key][..], &["put", &key, "x"]].map(|args| told(&nodes, args));
+        if !follows(&clusters[0], one) || !follows(&clusters[1], other) {
+            return false;
+        }
+        for (code, said) in ends {
+            assert_eq!(code, Some(NOT_DONE), "{said}");
+            assert!(said.contains(says), "{said}");
+        }
+        true
+    });
     for cluster in &clusters {
         let mut code = NOT_DONE;
         wait("the key is read", || {
-            code = end(begin(&cluster.named(&[1, 2, 3]), &["get", "key"])).0;
+            code = end(begin(&cluster.named(&[1, 2, 3]), &["get", &key])).0;
             code != NOT_DONE
         });
         assert_eq!(code, NO_VALUE, "a write that was not done is there");

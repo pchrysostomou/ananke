@@ -293,7 +293,7 @@ fn a_real_address_is_the_last_other_node_that_was_heard_there() {
 
 /// A client names the cluster whose member answered it first. A node of another one refuses it each time, and
 /// not the first time alone. Of a cluster that is only being founded it takes no number: that one can still
-/// give way to another.
+/// give way to another. Nor does it take one from what a node says of itself.
 #[test]
 fn a_client_keeps_to_the_cluster_that_answered_first() {
     let mut sim = Sim::new(SimConfig::new(1));
@@ -324,6 +324,13 @@ fn a_client_keeps_to_the_cluster_that_answered_first() {
     env.clone().spawn("client", async move {
         let socket = env.net().bind(place(9)).await.expect("a socket");
         let client = Named::client(env.clone(), socket);
+        let asked = client.say(place(2), Kind::Ask, 0, &ask(7)).await;
+        asked.expect("sent");
+        let says = client.next().await.expect("what node 2 says of itself");
+        assert_eq!(
+            says.head.map(|head| (head.kind, head.cluster)),
+            Some((Kind::Here, 51))
+        );
         for id in [3, 1, 2, 2, 3, 1] {
             client.send(place(id), request(7)).await.expect("sent");
             let (at, answer) = client.recv().await.expect("an answer");

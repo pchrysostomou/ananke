@@ -489,7 +489,9 @@ impl<E: Environment> Named<E> {
                         continue;
                     };
                     // The first answer says which cluster is asked. Another one refuses, and stays another.
-                    if cluster.load(Ordering::Relaxed) == 0 {
+                    // What a node says of itself to whoever asks is no answer to a request.
+                    let answers = head.kind == Kind::Carried;
+                    if answers && cluster.load(Ordering::Relaxed) == 0 {
                         cluster.store(head.cluster, Ordering::Relaxed);
                     }
                     return Ok(taken(at, Some(head), body));

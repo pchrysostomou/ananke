@@ -7278,10 +7278,13 @@ async fn reseed<E: Environment>(
     };
     // D-306: the engine of a store with a number says so in its format's record, before anything
     // else is there. So an older version refuses it and does not take its marker for a loss.
+    // An error on the way to a whole engine says what it was that could not be made (D-310).
+    let fails = |error| error_while("the re-seed's fresh engine", error);
     if store.is_some()
-        && let Verdict::Fresh(dir) = check_format(env, &fresh.dir).await?
+        && let Verdict::Fresh(dir) = check_format(env, &fresh.dir).await.map_err(fails)?
     {
-        record_numbered_format(env, dir).await?;
+        let recorded = record_numbered_format(env, dir).await;
+        recorded.map_err(|error| fails(error_while("recording the store's format", error)))?;
     }
     // The fresh engine is opened through the first range's store, or, on a node that
     // hosts none, through its anchor (`ANCHOR_GROUP`), as the start opens it.
@@ -7306,7 +7309,7 @@ async fn reseed<E: Environment>(
         // A fresh directory that refuses or fails is not something a second re-seed
         // can mend: the node stops, and says which of the two it was.
         Start::Refused(error) | Start::Failed(error) => {
-            return Err(error_while("the re-seed's fresh engine", error));
+            return Err(fails(error));
         }
     };
 
@@ -7327,12 +7330,11 @@ async fn reseed<E: Environment>(
         // other is a sibling prefix in that same engine (§2, §4).
         let (mut store, mut recovered) = match first_opened.take() {
             Some(opened) => opened,
-            None => {
-                opened[0]
-                    .1
-                    .open_sibling(KeyPrefix::group(range.id.get()))
-                    .await?
-            }
+            None => opened[0]
+                .1
+                .open_sibling(KeyPrefix::group(range.id.get()))
+                .await
+                .map_err(fails)?,
         };
         if refused_ranges.iter().any(|refused| refused.id == range.id) {
             // A replica of a system range rebuilt in a fresh engine starts its state
@@ -7360,7 +7362,8 @@ async fn reseed<E: Environment>(
                     let descriptors = meta_state_into(bootstrap, bootstrap_ranges, &mut initial);
                     reseeded_meta = Some(descriptors);
                 }
-                store.engine().write(initial, true).await?;
+                let written = store.engine().write(initial, true).await;
+                written.map_err(fails)?;
             }
             // PROPOSED(D-108): the instrument read from the range layer's set.
             let incarnation = range_variants.new_incarnation(env, range.id.get());
@@ -7371,7 +7374,10 @@ async fn reseed<E: Environment>(
                 // engine's log may leave the replica with no mark at all.
                 // PROPOSED(D-081): the re-seed shape's variant.
                 let synced = !node_variants.contains(NodeVariant::ReseedMarkNotSynced);
-                store.mark_reseeded(incarnation, synced).await?;
+                store
+                    .mark_reseeded(incarnation, synced)
+                    .await
+                    .map_err(fails)?;
                 recovered.quarantined = true;
             }
         }
