@@ -54897,8 +54897,9 @@ do the two do?
 
 **Decided.**
 - *A start that finds `joining replace` or `joining add` ends, with the code 18.* It makes no engine and sends nothing.
-  Before, it went on as a founding: with the list it made an engine that had nothing, and a member's word made it a
-  member. Such a node has forgotten what its number has said, and votes.
+  Its words name the node of `NODE`, since the file can be another node's. Before, it went on as a founding: with the
+  list it made an engine that had nothing, and a member's word made it a member. Such a node has forgotten what its
+  number has said, and votes.
 - *Only who joins by `init` counts as one that founds.* A blank node could have taken any other for a founding that has
   begun.
 - *A node ends, with the code 16, where a member answers its open question with a list that has another store for its
@@ -54912,17 +54913,20 @@ do the two do?
 **Not so.** *A packet that tells the old store,* the kind `Gone`: the answer to its own question has the list already.
 
 **Shown.**
-- *The steps, the wire and the codes* by unit tests, with a plant for each rule (runs 53020574146 and 53020573382). With
-  the refusal taken out, as before this entry, a start on `joining replace` writes `NODE` and makes an engine.
-- *The course `names::replaced`* on 1,000 seeds (run 53022029183): the old store ends at most 0.8 s after the links are
+- *The steps, the wire, the codes and each part of the rule that ends a node* by unit tests, each with a plant (runs
+  53020574146, 53020573382, 53029016678 and 53029016047). The first review found that no test asked whether who answers
+  is a member. None asked for the node's own number or for a lower count either. With the refusal taken out, as before
+  this entry, a start on `joining replace` writes `NODE` and makes an engine.
+- *The course `names::replaced`* on 1,000 seeds (run 53031519187): the old store ends at most 0.8 s after the links are
   whole, and each of three starts after it at most 2.1 ms after it began. No term and no vote of the two others moves
   meanwhile, and no list but its own is written. After its first end a program of before runs on its disk, so an old
-  store that nobody may hear is there as before.
+  store that nobody may hear is there as before. What it sent before that still comes later, at least 100 packets in
+  each seed.
 - *By processes* (run 53021712039): the lists of nodes 1 and 2 get a second store for node 3 by the test's hand. The old
   one, at another place, ends with 16 and its words at both of its starts. The two others keep what they had and go on.
-- *Six plants for the course are red at their words, and one was not caught* (runs 53021269059 and 53022029183). It let
-  a start pass over its first look at the answer. The log shows a second look at the same instant, so it delayed
-  nothing. One that looks away for a second is red at the same words.
+- *Seven plants for the course are red at their words, and one was not caught* (runs 53021269059, 53022029183 and
+  53031519187). It let a start pass over its first look at the answer. The log shows a second look at the same instant,
+  so it delayed nothing. One that looks away for a second is red at the same words.
 - *The digests of 185 families* are the same as before (run 53021871438).
 
 **Open.** Where both others have got a new store since, none on file is left to tell the old one. It runs on, alone and
