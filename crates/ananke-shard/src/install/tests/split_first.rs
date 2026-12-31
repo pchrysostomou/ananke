@@ -226,7 +226,7 @@ fn streamed(case: Case) -> Story {
                             config: None,
                             compact_to: None,
                             settled: false,
-                            votes_again: false,
+                            votes_again: None,
                         };
                         to.persist(&heard_of).await.expect("a persist");
                     }

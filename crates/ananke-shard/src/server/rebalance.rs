@@ -472,6 +472,8 @@ impl<E: Environment> Rebalancer<E> {
                 counts: knows(RangeVariant::RebalancerIgnoresTheCap),
                 drains: knows(RangeVariant::RebalancerIgnoresDrains),
                 quarantine: knows(RangeVariant::RebalancerIgnoresQuarantine),
+                // D-316: a rebuilt node is not emptied where its stores vote again.
+                heals: host.raft.votes_again(),
                 ..Settings::default()
             },
             never_retried: host.range_variants.contains(RangeVariant::MoveNeverRetried),
@@ -577,7 +579,7 @@ impl<E: Environment> Rebalancer<E> {
         };
         memory.moves.correct(&mut tables.ranges, &described);
         let behind = behind(&answers, &tables.ranges);
-        let mut view = View::of(&tables.nodes, &tables.ranges, &answers);
+        let mut view = View::of(&tables.nodes, &tables.ranges, &answers, self.settings.heals);
         let sees = memory.sees(&view, &answers, now);
         memory.settle(&mut view, &answers, now, limit);
         let due = memory

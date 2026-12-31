@@ -428,6 +428,19 @@ fn a_store_that_is_not_the_nodes_own_is_told_and_not_touched() {
     };
     let restores = with(|node| node.standing = Standing::Joining(Order::Restore));
     restores.ends_untouched(15, &["begun to restore this node", "cannot restore"]);
+    // D-318
+    let replaces = with(|node| node.standing = Standing::Joining(Order::Replace));
+    let says = [
+        "a `replace` of node 1 has begun",
+        "cannot finish",
+        "one that has begun it",
+    ];
+    replaces.ends_untouched(18, &says);
+    let adds = with(|node| node.standing = Standing::Joining(Order::Add));
+    adds.ends_untouched(18, &["a `add` of node 1 has begun", "cannot finish"]);
+    // The disk of node 2 with the file of node 1.
+    let others = with(|node| (node.node, node.standing) = (2, Standing::Joining(Order::Replace)));
+    others.ends_untouched(18, &["a `replace` of node 2 has begun"]);
     let second = with(|node| node.node = 2);
     second.ends_untouched(
         15,
@@ -497,6 +510,19 @@ fn an_error_of_the_disk_is_told_as_one() {
     let (code, said) = node.runs(line);
     assert_eq!(code, Some(21), "{said}");
     assert!(said.contains("File too large"), "{said}");
+}
+
+/// The directory of an engine that has no mark and may not be read is named in the words of the refusal.
+// D-314
+#[test]
+fn an_engine_directory_that_may_not_be_read_is_named() {
+    let node = Node::member();
+    let line = "D=\"${1%/*}/data/engine\"; rm \"$D/RAFT-STORE\"; chmod 300 \"$D\"; \
+                \"$0\" node --config \"$1\"; code=$?; chmod 700 \"$D\"; exit $code";
+    let (code, said) = node.runs(line);
+    let last = said.lines().last().unwrap_or_default();
+    assert_eq!(code, Some(21), "{last}");
+    assert!(last.contains(": engine: Permission denied"), "{last}");
 }
 
 /// What a start reads and writes before its store is open, each with an error of the disk: the file of the store's

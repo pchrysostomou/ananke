@@ -12,6 +12,8 @@
 //! seeds of its own ([`Aim`]), where the run waits for what the trace says and not for a drawn time.
 // D-313
 
+pub mod again;
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;

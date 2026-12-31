@@ -10,7 +10,9 @@
 //! In a window each node's replicas and each node's leaders are within 10 % of their means, both
 //! edges included, as it opens and after every record. The means are over the nodes that are
 //! registered, are not removed and have not lost their store: every replica on an engine that a
-//! re-seed built is quarantined, and all of them are to leave it. A removed node has neither
+//! re-seed built is quarantined, and all of them are to leave it. Where such a replica votes again
+//! once it is told (D-316), the node counts again as soon as one has been told and none is left that has
+//! not been. A removed node has neither
 //! replica nor leader. A cluster that has no replica at all, or no leader, has no mean to be near
 //! and is not balanced.
 //!
@@ -69,6 +71,13 @@ struct Node {
     removed: bool,
     /// Whether it lost its store. The engine that it has since, a re-seed built.
     reseeded: bool,
+    /// The ranges whose replica here has been told since that loss that it votes again. Only a host
+    /// whose rebuilt stores vote again traces such a word.
+    // D-316
+    told: Set<u64>,
+    /// The ranges whose replica here says that it stands on a rebuilt store, and has not been told.
+    // D-316
+    silent: Set<u64>,
     /// The ranges that it has an initialised replica of.
     replicas: Set<u64>,
     /// The ranges whose latest office it has, and that office has not ended.
@@ -77,8 +86,10 @@ struct Node {
 }
 
 impl Node {
-    const fn counts(&self) -> bool {
-        self.registered && !self.removed && !self.reseeded
+    fn counts(&self) -> bool {
+        // D-316: without a word this is what it was, a node that lost its store counts no more.
+        let heals = !self.told.is_empty() && self.silent.is_empty();
+        self.registered && !self.removed && (!self.reseeded || heals)
     }
 }
 
@@ -284,7 +295,10 @@ impl Balance {
             }
             TraceEvent::RangeRemoved { range, .. } => {
                 if let Some(on) = on {
-                    self.node(on).replicas.remove(range);
+                    let node = self.node(on);
+                    node.replicas.remove(range);
+                    node.told.remove(range);
+                    node.silent.remove(range);
                     self.stands_down(on, *range);
                 }
             }
@@ -299,9 +313,24 @@ impl Balance {
                 let node = self.node(*server);
                 node.reseeded = true;
                 node.replicas.clear();
+                node.told.clear();
+                node.silent.clear();
                 self.leaves_office(*server);
             }
-            TraceEvent::RaftReseeded { server, .. } => self.node(*server).reseeded = true,
+            TraceEvent::RaftReseeded { server, range } => {
+                let node = self.node(*server);
+                node.reseeded = true;
+                // A start says it again of a replica that has been told.
+                if !node.told.contains(range) {
+                    node.silent.insert(*range);
+                }
+            }
+            // D-316
+            TraceEvent::RaftVotesAgain { server, range, .. } => {
+                let node = self.node(*server);
+                node.told.insert(*range);
+                node.silent.remove(range);
+            }
             TraceEvent::RaftLeader {
                 server,
                 range,

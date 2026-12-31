@@ -9,7 +9,6 @@ use ananke_env::{Network, Socket};
 use ananke_raft::apply::{Command, Outcome, SplitRefusal};
 use ananke_raft::client::{Reply, Request};
 
-use super::super::Variant;
 use super::super::head::{Head, Read};
 use super::*;
 use crate::client::{RangedRequest, RangedResponse};
@@ -52,18 +51,22 @@ fn place(id: u8) -> SocketAddr {
     SocketAddr::from(([10, 0, 0, id], 7000))
 }
 
-/// Node 1, which knows the stores of all three and whose engine is whole or not, says to place 9 who it is.
-/// Its file names `three` by now. Then it hears what comes.
-async fn waits<E: Environment>(env: E, whole: bool, three: [u64; 3]) {
+/// Node 1, which knows the stores of all three. Its file names `three` by now.
+fn identity<E: Environment>(three: [u64; 3], rules: Variant) -> Identity {
     let mut node = Wire::<E>::blank(1, 9);
     (node.cluster, node.store) = (50, 101);
-    let is = Identity {
+    Identity {
         node,
         three,
         places: BTreeMap::from([(1, place(1)), (2, place(2)), (3, place(3))]),
         listen: place(1),
-        rules: Variant::Correct,
-    };
+        rules,
+    }
+}
+
+/// Node 1, whose engine is whole or not, says to place 9 who it is. Then it hears what comes.
+async fn waits<E: Environment>(env: E, whole: bool, three: [u64; 3]) {
+    let is = identity::<E>(three, Variant::Correct);
     let socket = env.net().bind(place(1)).await.expect("a socket");
     let named = Named::node(env.clone(), socket, is.clone());
     let mut wire = Wire::new(env, &named, is);
@@ -156,4 +159,71 @@ fn a_client_at_a_node_that_waits_is_told_that_nothing_was_done() {
     let answer = RangedResponse::decode(body.clone()).expect("an answer");
     let refused = Reply::Outcome(Outcome::Refused(SplitRefusal::NoMemberYet));
     assert_eq!(answer.response.reply, refused);
+}
+
+/// What node 1 makes of six answers of node 2, one for each state that it can be in: whether it is of a cluster
+/// that has members.
+// D-318
+async fn reads<E: Environment>(env: E, rules: Variant, read: Arc<Mutex<Vec<bool>>>) {
+    let is = identity::<E>([1, 2, 3], rules);
+    let socket = env.net().bind(place(1)).await.expect("a socket");
+    let named = Named::node(env.clone(), socket, is.clone());
+    let mut wire = Wire::new(env, &named, is);
+    let joining = |order| Is::Stands(Standing::Joining(order));
+    let states = [Is::Blank, Is::Stands(Standing::Member)];
+    for is in states.into_iter().chain(ORDERS.map(joining)) {
+        let here = head::Here {
+            question: 1,
+            is,
+            reads: 1,
+            given_up: false,
+            founding: 9,
+            unsettled: None,
+            list: [1, 2, 3].map(|node| Listed {
+                node,
+                count: 1,
+                store: 100 + node,
+                heard: None,
+            }),
+        };
+        let head = Head {
+            kind: Kind::Here,
+            cluster: 50,
+            node: 2,
+            store: 102,
+            run: super::super::Run::default(),
+            to: 101,
+            counts: [1; 3],
+        };
+        let taken = Taken {
+            from: place(2),
+            at: place(2),
+            head: Some(head),
+            body: here.encode(),
+        };
+        let event = wire.event(&taken);
+        assert!(event.is_some(), "an answer of a node that is {is:?}");
+        let member =
+            matches!(event, Some(Event::Packet(_, Packet::Here(_, says), _)) if says.member);
+        read.lock().expect("no panic").push(member);
+    }
+}
+
+/// Who joins by any other order than `init` has its cluster from members. Taken for one that founds, it would draw
+/// a blank node into a founding that is none.
+// D-318
+#[test]
+fn only_who_joins_by_init_counts_as_founding() {
+    let of = |rules| {
+        let mut sim = Sim::new(SimConfig::new(1));
+        let one = sim.add_node();
+        let (env, read) = (sim.env(one), Arc::new(Mutex::new(Vec::new())));
+        env.clone().spawn("one", reads(env, rules, read.clone()));
+        sim.run_for(SECOND);
+        read.lock().expect("no panic").clone()
+    };
+    let right = [false, true, false, true, true, true];
+    assert_eq!(of(Variant::Correct), right, "blank, member, and the orders");
+    let before = [false, true, false, false, false, false];
+    assert_eq!(of(Variant::ReplaceFounds), before, "before D-318");
 }

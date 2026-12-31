@@ -3,7 +3,9 @@
 //! same seeds.
 // D-308
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+use std::time::Duration;
 
 use ananke_env::TraceEvent;
 use ananke_raft::apply::Outcome;
@@ -234,10 +236,16 @@ fn a_node_that_cannot_write_its_node_file_ends_and_says_no_more() {
     let (failed, all, first) = failing(seeds(), |seed| {
         let (why, sent) = names::stuck(seed);
         let once = why.len() == 1 && why[0].contains("writing NODE");
-        if once && sent == 0 {
-            return Ok(());
+        if !once || sent != 0 {
+            return Err(format!("seed {seed}: it sent {sent} packets after {why:?}"));
         }
-        Err(format!("seed {seed}: it sent {sent} packets after {why:?}"))
+        // D-314: nor can it mark the engine that it builds for a lost store. The words say what was not made.
+        let why = names::unmarked(seed);
+        let says = "the re-seed's fresh engine: marking it whole: ";
+        if why.len() != 1 || !why[0].starts_with(says) {
+            return Err(format!("seed {seed}: without a mark it ends with {why:?}"));
+        }
+        Ok(())
     });
     assert_eq!(
         failed, 0,
@@ -265,4 +273,181 @@ fn a_node_with_a_rebuilt_store_hears_its_leader_in_packets_that_name_the_store()
         all_for_moves(&ran.records).map_err(|why| format!("seed {seed}: {why}"))
     });
     assert_eq!(failed, 0, "{failed} of {all} seeds: {first}");
+}
+
+/// One of the three has a second store, and the first one runs on. Who has the list with the second one does
+/// not work with who has the old list. The two that stay find each other without the third, also over a crash
+/// at the write of the list, and what was written by the old list is there.
+///
+/// The first store ends by the answer of who has the new list, and so does each start of it that a supervisor
+/// makes. That moves nothing at the others.
+// D-314, D-318
+#[test]
+fn the_two_that_stay_go_on_by_the_new_list_and_never_hear_the_old_store() {
+    /// The question of a start, its answer and one write. A write that waits for the beat takes a second.
+    const JOINED: Duration = Duration::from_millis(500);
+    /// A few of the longest election timeouts.
+    const LED: Duration = Duration::from_secs(5);
+    /// The old store asks once a second. The rest is the way of a question and its answer.
+    // D-318
+    const ENDED: Duration = Duration::from_millis(1500);
+    /// A start asks at once. This is the time to the next start.
+    // D-318
+    const AGAIN: Duration = Duration::from_millis(500);
+    /// Half of the fewest that came on 1,000 seeds.
+    // D-318
+    const LATE: usize = 50;
+    let (starts, longest) = (Mutex::new(BTreeMap::new()), Mutex::new([Duration::ZERO; 4]));
+    let least = Mutex::new(usize::MAX);
+    let (failed, all, first) = failing(seeds(), |seed| {
+        let ran = names::replaced(seed, Variant::Correct);
+        let fails = |what: String| Err(format!("seed {seed}: {what}"));
+        if let Some(against) = ran.against.first() {
+            return fails(against.clone());
+        }
+        if let Some(took) = ran.took.first() {
+            return fails(format!("node 1 goes by the old list's word: {took:?}"));
+        }
+        // D-318
+        if let Some(moved) = ran.moved.first() {
+            return fails(format!(
+                "a start of the old store moves another node: {moved:?}"
+            ));
+        }
+        let (Some(joined), Some(led)) = (ran.joined, ran.led) else {
+            return fails(format!("no new list or no leader: {ran:?}"));
+        };
+        if joined > JOINED || led > LED {
+            return fails(format!("the list after {joined:?}, a leader after {led:?}"));
+        }
+        let value = |value| {
+            let value = Some(Bytes::from_static(value));
+            Some(Reply::Outcome(Outcome::Value(value)))
+        };
+        let answers = [&ran.read, &ran.wrote, &ran.last];
+        let done = Some(Reply::Outcome(Outcome::Done));
+        if answers != [&value(b"while"), &done, &value(b"after")] {
+            return fails(format!("a client hears {answers:?}"));
+        }
+        // Node 1 has heard it before, when it had the list from it.
+        if ran.heard != BTreeSet::from([(2, 3), (3, 1), (3, 2)]) || ran.late == 0 {
+            let (heard, late) = (&ran.heard, ran.late);
+            return fails(format!("the second store: {heard:?}, and {late} came late"));
+        }
+        // D-318
+        let Some(ended) = ran.ended.filter(|ended| *ended <= ENDED) else {
+            return fails(format!(
+                "the old store runs on: it ended after {:?}",
+                ran.ended
+            ));
+        };
+        if ran.keeps != [[1, 1, 1]; 3] {
+            return fails(format!(
+                "three starts of the old store write {:?}",
+                ran.keeps
+            ));
+        }
+        let again = ran.starts.iter().flatten().max().copied();
+        let all = ran.starts.len() == 3 && ran.starts.iter().all(Option::is_some);
+        let Some(again) = again.filter(|again| all && *again <= AGAIN) else {
+            return fails(format!(
+                "a start of the old store runs on: {:?}",
+                ran.starts
+            ));
+        };
+        if ran.beside == 0 {
+            return fails("no old store is left that anybody could hear".to_owned());
+        }
+        if ran.late_of_old < LATE {
+            let late = ran.late_of_old;
+            return fails(format!(
+                "{late} packets from before the old store's end come later"
+            ));
+        }
+        let mut least = least.lock().unwrap();
+        *least = ran.late_of_old.min(*least);
+        *starts.lock().unwrap().entry(ran.found).or_insert(0_u64) += 1;
+        let mut longest = longest.lock().unwrap();
+        let took = [joined, led, ended, again];
+        for (longest, took) in longest.iter_mut().zip(took) {
+            *longest = took.max(*longest);
+        }
+        Ok(())
+    });
+    let (starts, longest) = (starts.into_inner().unwrap(), longest.into_inner().unwrap());
+    println!("node 2 started again with {starts:?}");
+    let least = least.into_inner().unwrap();
+    println!("at least {least} packets of the old store came after its end");
+    println!(
+        "list, leader, the old store's end and that of a later start took {longest:?} at most"
+    );
+    assert_eq!(failed, 0, "{failed} of {all} seeds: {first}");
+    let both = [vec![1, 1, 1], vec![1, 1, 2]];
+    let both = both.iter().all(|counts| starts.contains_key(counts));
+    assert!(both || all < 100, "crashes on both sides: {starts:?}");
+
+    let broken = [
+        (Variant::CountsNotCompared, "hears another store"),
+        (Variant::ListUsedBeforeWritten, "says"),
+        (Variant::LowerCountWins, "writes"),
+        // D-318
+        (Variant::OldStoreStays, "runs on"),
+    ];
+    for (rules, words) in broken {
+        let (caught, all, first) = failing(seeds().min(BROKEN), |seed| {
+            let ran = names::replaced(seed, rules);
+            if rules == Variant::CountsNotCompared && ran.took.is_empty() {
+                return Ok(());
+            }
+            if rules == Variant::OldStoreStays {
+                let stays = ran.ended.is_none() && ran.starts == [None; 3];
+                let caught = Err(format!("seed {seed}: the old store {words}"));
+                return if stays { caught } else { Ok(()) };
+            }
+            match ran.against.iter().find(|against| against.contains(words)) {
+                Some(against) => Err(format!("seed {seed}: {against}")),
+                None => Ok(()),
+            }
+        });
+        println!("{rules:?}: caught in {caught} of {all}: {first}");
+        assert_eq!(caught, all, "{rules:?} is caught in {caught} of {all}");
+    }
+}
+
+/// The second store of a node comes at an address that no other file has, while the others go by the old list.
+/// Both hear it there, also the one that crashes about when it writes that address.
+// D-314
+#[test]
+fn both_others_hear_a_second_store_at_an_address_that_only_its_own_file_has() {
+    let longest = Mutex::new(Duration::ZERO);
+    let course = |rules, seeds| {
+        failing(seeds, |seed| {
+            let took = names::newcomer(seed, rules)
+                .map_err(|node| format!("seed {seed}: node {node} never hears the second store"))?;
+            if rules == Variant::Correct {
+                let mut longest = longest.lock().unwrap();
+                *longest = took.max(*longest);
+            }
+            Ok(())
+        })
+    };
+    let (failed, all, first) = course(Variant::Correct, seeds());
+    println!(
+        "the second store is heard after {:?} at most",
+        longest.lock().unwrap()
+    );
+    assert_eq!(failed, 0, "{failed} of {all} seeds: {first}");
+    // A crash falls between an early answer and the write on six of the first 100 seeds, and on none of the first
+    // 20. The unit test asks for that rule at any number of seeds.
+    for (rules, from) in [
+        (Variant::AnyAnswerEnds, 1),
+        (Variant::AnswersBeforeKept, 100),
+    ] {
+        let (caught, all, first) = course(rules, seeds().min(BROKEN));
+        println!("{rules:?}: caught in {caught} of {all}: {first}");
+        assert!(
+            caught > 0 || all < from,
+            "{rules:?} is caught in {caught} of {all}"
+        );
+    }
 }

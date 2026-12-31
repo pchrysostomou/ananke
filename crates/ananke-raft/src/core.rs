@@ -439,9 +439,15 @@ pub enum Variant {
     // D-315
     ToldStorePromisesNothing,
     /// A follower counts though the leader does not know whether a loss stands open behind its store: a store without a
-    /// fence is taken for one that needs none. The joint entry of a change then does not wait for that loss (D-231).
+    /// fence is taken for one that needs none. The joint entry of a change then does not wait for the first answer of such a
+    /// follower, and the loss that it tells of has to be settled with the new voters in force (D-231).
     // D-315
     UnknownStoreCounts,
+    /// The leader does not ask whether the joint entry of a change can do without the servers that have no store, do not vote
+    /// yet or are silent: it proposes the entry whoever has taken the one before it. The group can then need the vote of a
+    /// server that has none, and stops with all the others up.
+    // D-317: a change goes in once those that vote have taken an entry newer than it.
+    AsksNobodyWhoStays,
 }
 
 impl Variant {
@@ -512,6 +518,7 @@ impl Variant {
         Variant::WordBeforeTheStoreHoldsItsFence,
         Variant::ToldStorePromisesNothing,
         Variant::UnknownStoreCounts,
+        Variant::AsksNobodyWhoStays,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -583,6 +590,7 @@ impl Variant {
             Variant::WordBeforeTheStoreHoldsItsFence => 1 << 59,
             Variant::ToldStorePromisesNothing => 1 << 60,
             Variant::UnknownStoreCounts => 1 << 61,
+            Variant::AsksNobodyWhoStays => 1 << 62,
         }
     }
 }
@@ -1073,9 +1081,11 @@ pub struct Persist {
     // D-212: a re-seeded follower counts behind a fence.
     pub settled: bool,
     /// The word says too that this store holds its fence, so it votes from now on ([`Raft::votes_again`]). Only beside
-    /// `settled`, and kept so that a start can tell it from a word which said less.
+    /// `settled`, and kept so that a start can tell it from a word which said less. It is the index at which the log
+    /// ended when the word came ([`Raft::told_at`]), and a host keeps it with the word.
     // D-315: a store that was built after a loss votes again.
-    pub votes_again: bool,
+    // D-316: the word keeps an index.
+    pub votes_again: Option<Index>,
 }
 
 /// What the core wants done, in order.
@@ -1270,7 +1280,8 @@ impl Guard {
 /// and asks again. The leader itself gives the change up when a server that it adds is silent
 /// for too long ([`SILENT_TIMEOUTS`]). D-032: the catch-up phase is not replicated. All it leaves on the
 /// log is no-ops: the one the leader appends when it accepts the change, the learners'
-/// first round's target (D-196), and one for each catch-up that starts over (D-212);
+/// first round's target (D-196), one for each catch-up that starts over (D-212), and one for
+/// each voter's answer from another store than before (D-317);
 /// the learners, their rounds and the target voters stay here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Change {
@@ -1278,6 +1289,10 @@ struct Change {
     new_voters: Vec<ServerId>,
     /// The learners catching up, each with its round under way.
     learners: BTreeMap<ServerId, Learner>,
+    /// The voters in force that it keeps, but for the leader: the tick at which each last gave an answer without the re-seeded
+    /// mark, and the acceptance for one that has given none since.
+    // D-317: each wait for a voter has an end.
+    kept: BTreeMap<ServerId, u64>,
     /// The addresses for the joint entry: those of the configuration in force, and those
     /// that the host has said since ([`Raft::tell_address`]).
     // D-223: a configuration carries its voters' addresses.
@@ -1287,10 +1302,15 @@ struct Change {
     /// every learner has applied it.
     // D-276: a server that joins a range has applied its last merge.
     merge: u64,
-    /// The index of the no-op that the leader appended as it accepted the change. With the term it
-    /// names the change ([`Raft::change_id`]).
-    // D-276
+    /// The index of the no-op that the leader appended as it accepted the change, or its last one where it appended none.
+    /// With the term it names the change ([`Raft::change_id`]). Who has taken it answered after the request
+    /// ([`Raft::is_taken_by_both`]).
+    // D-276, D-317
     noop: Index,
+    /// For each voter in force that has answered from another store than before since then, the entry that it has to have
+    /// taken instead of the no-op: one that the leader appended after that answer ([`Raft::ask_for_a_newer_entry`]).
+    // D-317: a late answer of a lost store brings no joint entry in.
+    newer: BTreeMap<ServerId, Index>,
 }
 
 impl Change {
@@ -1587,8 +1607,9 @@ pub struct Raft {
     // D-212: a re-seeded follower counts behind a fence.
     settled: bool,
     /// Whether that word said too that this store holds its fence (D-315): from then on it is a store like any other,
-    /// though a re-seed built it.
-    votes_again: bool,
+    /// though a re-seed built it. It holds the index at which the log ended when the word came.
+    // D-316: the word keeps an index.
+    votes_again: Option<Index>,
     commit: Index,
     applied: Index,
     /// Votes or pre-votes granted in the round under way, this server included.
@@ -1775,7 +1796,7 @@ impl Raft {
             take_pending: false,
             quarantined,
             settled: false,
-            votes_again: false,
+            votes_again: None,
             // Everything the snapshot covers is committed and applied by
             // construction (RAFT.md §1).
             commit: snap_index,
@@ -1922,10 +1943,12 @@ impl Raft {
     /// Restores the word that this store holds its committed fence (D-315), on a core that was just restored. The store
     /// can have promised a leader something since then, so it keeps the longest promise as every other one does (D-215).
     /// Where such a store does not vote again, this is [`Raft::settle`].
+    ///
+    /// `told_at` is the index that the store keeps with the word ([`Raft::told_at`]).
     // D-315: a store that was built after a loss votes again.
-    pub fn vote_again(&mut self) {
+    pub fn vote_again(&mut self, told_at: Index) {
         self.settled = self.quarantined;
-        self.votes_again = self.quarantined && self.config.votes_again();
+        self.votes_again = (self.quarantined && self.config.votes_again()).then_some(told_at);
         let forgets = [
             Variant::PromiseForgottenAtStart,
             Variant::ToldStorePromisesNothing,
@@ -1933,7 +1956,7 @@ impl Raft {
         let forgets = forgets
             .into_iter()
             .any(|v| self.config.variants.contains(v));
-        if self.votes_again && self.term > 0 && !forgets {
+        if self.votes_again() && self.term > 0 && !forgets {
             self.promised_until = self.ticks + self.config.election_ticks.0;
         }
     }
@@ -1942,6 +1965,14 @@ impl Raft {
     // D-315
     #[must_use]
     pub fn votes_again(&self) -> bool {
+        self.votes_again.is_some()
+    }
+
+    /// The index at which this store's log ended when it was told that it holds its committed fence. The fence is not
+    /// behind it, so each entry behind it was made after the loss. None on a store that has not been told.
+    // D-316: the word keeps an index.
+    #[must_use]
+    pub fn told_at(&self) -> Option<Index> {
         self.votes_again
     }
 
@@ -1949,7 +1980,7 @@ impl Raft {
     /// does not vote again. [`Raft::quarantined`] says only the first.
     // D-315
     fn silenced(&self) -> bool {
-        self.quarantined && !self.votes_again
+        self.quarantined && !self.votes_again()
     }
 
     /// Whether this server's AppendEntries answers carry the re-seeded mark: it runs on a
@@ -2739,7 +2770,7 @@ impl Raft {
                     .then(|| (self.membership_index, self.membership.clone())),
                 compact_to: self.compacted_to.take(),
                 settled: self.settled_changed,
-                votes_again: self.settled_changed && self.votes_again,
+                votes_again: self.votes_again.filter(|_| self.settled_changed),
             }));
             self.hard_state_changed = false;
             self.config_changed = false;
@@ -3512,7 +3543,8 @@ impl Raft {
         self.append_noop_for(from);
     }
 
-    /// Appends a no-op of this term that an answer of `from` calls for. The other followers
+    /// Appends a no-op of this term that an answer of `from` calls for, or a change, with the
+    /// leader itself as `from` (D-317). The other followers
     /// are asked for it at once, so where one of them is up its commit is one round trip
     /// away. `from` gets it at the end of the step, with what else its answer makes due.
     // D-212: a re-seeded follower counts behind a fence.
@@ -3563,14 +3595,48 @@ impl Raft {
     /// Whether a change has to wait for this follower (D-231): a fence behind it is open, whichever of its stores that one
     /// stands for (D-315), since a late answer of a lost store says nothing of the next one's loss. So it does for a
     /// follower of which the leader does not know yet whether a loss stands open: its next answer says it. One that has
-    /// been silent for two election timeouts holds nothing up any longer, for it may be the server that goes.
+    /// been silent for two election timeouts holds nothing up any longer ([`Raft::is_taken_by_both`] asks what can go on
+    /// without it).
+    ///
+    /// Nor does one that answers without a store, whether it goes or stays (D-317). It counts for nothing, and the majorities
+    /// that have taken the change's entry are without it. So they can commit the fence of its next store too, in both sets.
     fn holds_a_change_up(&self, progress: &Progress) -> bool {
         if !self.fences_each_store() {
             return !self.counts(progress);
         }
         let open = progress.fences.values().any(|&fence| self.commit < fence);
-        let silent = progress.quiet_ticks >= 2 * self.config.election_ticks.0;
-        open || (!self.counts(progress) && !silent)
+        // D-317: the number 0 and the mark, as it goes out or as the core has it.
+        let bare = !progress.unmarked && matches!(progress.incarnation, Some(0 | NO_STORE));
+        open || !(self.counts(progress) || self.is_silent(progress) || bare)
+    }
+
+    /// `from` has just answered from another store than before, and `last` was the end of the log then. What it acknowledges
+    /// from now on counts for the change under way once that covers an entry which the leader has appended since: the fence of
+    /// this step, or else a no-op.
+    ///
+    /// The number says only that one of the two stores is lost, and not which one: numbers have no order (D-042), and an
+    /// answer of the lost one can come behind the next one's, or behind the word that there is none. It can cover all that the
+    /// change waited for, since that store was asked for it. No answer from before the loss covers an entry that is made once
+    /// the leader has heard of the loss.
+    ///
+    /// The catch-up of a learner starts over behind a no-op of its own ([`Raft::is_on_another_store`]).
+    // D-317: a late answer of a lost store brings no joint entry in.
+    fn ask_for_a_newer_entry(&mut self, from: ServerId, last: Index) {
+        if !self.fences_each_store() || self.learner(from).is_some() {
+            return;
+        }
+        let Some(change) = &mut self.change else {
+            return;
+        };
+        change.newer.insert(from, last + 1);
+        if self.last_index() == last {
+            self.append_noop_for(from);
+        }
+    }
+
+    /// Whether this follower has answered nothing for two election timeouts.
+    fn is_silent(&self, progress: &Progress) -> bool {
+        progress.quiet_ticks >= 2 * self.config.election_ticks.0
     }
 
     /// The first rise of `matched` for `from` under the store incarnation the
@@ -3639,7 +3705,10 @@ impl Raft {
         // The install may have built a new store, a re-seed's: what was known of
         // the old one is forgotten before the install's match is recorded.
         // D-042: store incarnations.
-        self.note_incarnation(to, incarnation);
+        let last = self.last_index();
+        if self.note_incarnation(to, incarnation) {
+            self.ask_for_a_newer_entry(to, last);
+        }
         self.heard_of(to);
         let as_built = self.config.variants.contains(Variant::TakesWhileItStreams);
         let Some(progress) = self.progress.get_mut(&to) else {
@@ -4007,7 +4076,8 @@ impl Raft {
     /// as learners first, behind a no-op of this term that the leader appends as it
     /// accepts the change and that is their first round's target (D-196); a change
     /// that only removes proposes the joint entry at once, or once every open fence is
-    /// committed ([`Raft::propose_joint`]). One change is in flight
+    /// committed ([`Raft::propose_joint`]). Where each store has a fence of its own it gets
+    /// such a no-op too, and waits for its voters to take it (D-317). One change is in flight
     /// at a time, the catch-up phase included: a request for different voters while
     /// one is under way, or while the latest configuration entry is uncommitted, is
     /// refused the way a proposal to a non-leader is, until the change completes or the leader
@@ -4090,15 +4160,25 @@ impl Raft {
                     },
                 );
             }
+            let stays = |id: &&ServerId| self.membership.voters.contains(id) && **id != self.id;
+            let kept = target.iter().filter(stays).map(|&id| (id, self.ticks));
+            let kept = kept.collect();
             // D-169: the early joint entry waits for no learner.
             if learners.is_empty() || self.config.joint_before_caught_up {
+                // D-317: the change waits for voters that have taken an entry newer than the request.
+                let waits = self.fences_each_store();
                 self.change = Some(Change {
                     new_voters: target,
                     learners: BTreeMap::new(),
+                    kept,
                     addresses: self.membership.addresses.clone(),
                     merge: 0,
-                    noop: self.last_index(),
+                    noop: self.last_index() + Index::from(waits),
+                    newer: BTreeMap::new(),
                 });
+                if waits {
+                    self.append_noop_for(self.id);
+                }
                 self.propose_joint();
             } else {
                 // D-196: the learners' first round runs to a no-op of this term,
@@ -4130,9 +4210,11 @@ impl Raft {
                 self.change = Some(Change {
                     new_voters: target,
                     learners: tracked,
+                    kept,
                     addresses: self.membership.addresses.clone(),
                     merge: 0,
                     noop,
+                    newer: BTreeMap::new(),
                 });
                 self.append_local(vec![Entry {
                     term: self.term,
@@ -4186,8 +4268,9 @@ impl Raft {
     /// voters or to its range: the leader refuses every other change and every split while it
     /// waits, and it could wait for as long as it leads.
     ///
-    /// Only silence ends a change. A server that answers and never catches up keeps it, and
-    /// so does a voter in force that is silent, whatever the change waits for.
+    /// A new server ends a change by its silence only: one that answers and never catches up keeps
+    /// it. A voter in force ends it where the change needs that one, and it is silent or gives no
+    /// answer without the re-seeded mark ([`Raft::needs_a_silent_voter`]).
     ///
     /// Nothing of the change was in the log but its no-op, so nothing is taken back there and
     /// the configuration in force is what it was. The leader forgets what it knew of the
@@ -4199,9 +4282,11 @@ impl Raft {
         let bound = SILENT_TIMEOUTS * self.config.election_ticks.1;
         let silent = self.change.as_ref().and_then(|change| {
             let mut silent = change.learners.iter();
-            silent.find(|(_, learner)| self.ticks - learner.heard >= bound)
+            let added = silent.find(|(_, learner)| self.ticks - learner.heard >= bound);
+            let added = added.map(|(&server, _)| server);
+            added.or_else(|| self.needs_a_silent_voter(change, bound))
         });
-        let Some((&silent, _)) = silent else {
+        let Some(silent) = silent else {
             return;
         };
         if self
@@ -4232,12 +4317,63 @@ impl Raft {
         });
     }
 
+    /// The first voter that this change keeps and that has given no answer without the re-seeded mark for `bound`, where the
+    /// other new voters are no majority of them. It is silent, or it has no store, or nobody has told its store that its loss is
+    /// settled. The joint entry waits for such a voter ([`Raft::is_taken_by_both`]), and while it waits the leader refuses every
+    /// other change, also the one that replaces that voter.
+    // D-317: each wait for a voter has an end.
+    fn needs_a_silent_voter(&self, change: &Change, bound: u64) -> Option<ServerId> {
+        let silent = |server: &ServerId| {
+            let heard = change.kept.get(server);
+            heard.is_some_and(|&heard| self.ticks - heard >= bound)
+        };
+        let new = &change.new_voters;
+        let others: Vec<ServerId> = new.iter().copied().filter(|id| !silent(id)).collect();
+        if !self.fences_each_store() || Configuration::of(new).has_majority(&others) {
+            return None;
+        }
+        new.iter().copied().find(silent)
+    }
+
+    /// Whether a majority of the voters in force and one of the new voters can commit the joint entry of this change and elect
+    /// a leader with it in their logs. Without both nobody can do either, and the entry is in the way for good. So the leader
+    /// waits with it and goes on with the voters in force. It counts itself where it is a voter, and a follower that
+    /// - has taken the no-op of the change. An older answer can be older than the loss of the store that gave it. One that has
+    ///   answered from another store since has to have taken a newer entry ([`Raft::ask_for_a_newer_entry`]);
+    /// - gives no mark, so that it votes. A store behind its committed fence counts for this leader and does not vote before it
+    ///   has the word, and a later leader has to put a fence of its own behind it;
+    /// - has been heard within two election timeouts. One that is silent may have lost its store since.
+    ///
+    /// A silent voter that the others can do without holds nothing up: of two that are gone each could otherwise hold up the
+    /// replacement of the other.
+    // D-317: a change goes in once those that vote have taken an entry newer than it.
+    fn is_taken_by_both(&self, change: &Change) -> bool {
+        let asks_nobody = Variant::AsksNobodyWhoStays;
+        if !self.fences_each_store() || self.config.variants.contains(asks_nobody) {
+            return true;
+        }
+        let has_taken = |id: &ServerId, progress: &Progress| {
+            let entry = change.newer.get(id).copied().unwrap_or(change.noop);
+            progress.matched >= entry && progress.unmarked && !self.is_silent(progress)
+        };
+        let followers = self.progress.iter().filter(|(id, p)| has_taken(id, p));
+        let mut on: Vec<ServerId> = followers.map(|(&id, _)| id).collect();
+        on.push(self.id);
+        let joint = Configuration {
+            voters: self.membership.voters.clone(),
+            new_voters: Some(change.new_voters.clone()),
+            ..Configuration::default()
+        };
+        joint.has_majority(&on)
+    }
+
     /// Proposes the joint entry of the change under way, unless something holds it back. It
     /// waits for each learner to catch up, for the host's word where each is (D-223) and that each
-    /// has applied the range's last merge ([`Raft::joins_past`]), and for every open fence.
+    /// has applied the range's last merge ([`Raft::joins_past`]), for every open fence, and until a
+    /// majority of both sets of voters has taken the change's no-op ([`Raft::is_taken_by_both`]).
     /// Whichever of them ends last brings the entry in: a learner's answer
     /// ([`Raft::note_learner_round`]), which the host's last word asks for once more
-    /// ([`Raft::tell_address`], [`Raft::tell_merged`]), or the commit of a fence
+    /// ([`Raft::tell_address`], [`Raft::tell_merged`]), a voter's answer, or the commit of a fence
     /// ([`Raft::maybe_commit`]).
     ///
     /// The entry brings the new voters in force, and a fence that is still open then needs a
@@ -4260,6 +4396,7 @@ impl Raft {
                     .progress
                     .values()
                     .any(|progress| self.holds_a_change_up(progress)))
+            && self.is_taken_by_both(change)
         {
             self.append_joint(change.new_voters.clone());
         }
@@ -4384,6 +4521,7 @@ impl Raft {
         if let Some(round) = round {
             self.trace(round);
         }
+        // D-317: whoever answered, since a change can have waited for a voter too.
         self.propose_joint();
     }
 
@@ -4958,12 +5096,13 @@ impl Raft {
         });
         // D-315: a word that says less is not heard where a store votes again (`Message::heard_by`).
         if self.config.votes_again() {
-            self.votes_again = true;
+            self.votes_again = Some(self.last_index());
             self.trace(TraceEvent::RaftVotesAgain {
                 server: self.id.0,
                 range: self.config.range,
                 term: self.term,
                 last_index: self.last_index(),
+                restored: false,
             });
         }
     }
@@ -5174,6 +5313,7 @@ impl Raft {
         // as usual — a rejection's hint is where the rebuilt log ends, and the
         // probe resumes from there rather than from the stale match.
         // D-042: store incarnations.
+        let last = self.last_index();
         let reset = self.note_incarnation(from, incarnation);
         self.heard_of(from);
         // D-212: the store that answers was built by a re-seed, and nobody has told it that
@@ -5184,9 +5324,17 @@ impl Raft {
         if let Some(progress) = self.progress.get_mut(&from) {
             progress.unmarked = !reseeded;
         }
+        let ticks = self.ticks;
         if reseeded {
             self.take_back_catch_up(from);
             self.fence(from);
+        } else if let Some(heard) = self.change.as_mut().and_then(|c| c.kept.get_mut(&from)) {
+            // D-317
+            *heard = ticks;
+        }
+        // D-317: behind the fence of this answer, which is newer than it too.
+        if reset {
+            self.ask_for_a_newer_entry(from, last);
         }
         let Some(progress) = self.progress.get_mut(&from) else {
             return;

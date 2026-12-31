@@ -966,6 +966,24 @@ pub enum TraceEvent {
         /// That of the last one that was known.
         known: u64,
     },
+    /// Another store has a node's number, and this node keeps to the one that it has on file (ananke#43).
+    // D-314
+    NodeTwoStores {
+        /// The node that says so.
+        node: u64,
+        /// The node whose number it is. It can be the one that says so.
+        of: u64,
+        /// The address that told of the other store.
+        at: SocketAddr,
+        /// How many stores that number has had by what was told.
+        count: u64,
+        /// The other store.
+        store: u64,
+        /// How many it has had by what is on file.
+        kept_count: u64,
+        /// The store on file.
+        kept: u64,
+    },
     /// A node drops packets of an address for this reason. It says so once a minute (ananke#43).
     // D-308
     NodeDrops {
@@ -1207,16 +1225,23 @@ pub enum TraceEvent {
     /// A replica on a store that a re-seed built votes again (RAFT.md §1): the word that its loss is settled said too
     /// that this store holds the leader's fence. It is a store like any other from then on. Traced beside
     /// [`TraceEvent::RaftReseedSettled`], and only where such a store votes again.
+    ///
+    /// A start whose store keeps the word says it once more, with `restored`, right after its
+    /// [`TraceEvent::RaftRecovered`], and so does an install into such a store: a crash can come between the word on the
+    /// disk and its first line here.
     // D-315: a store that was built after a loss votes again.
     RaftVotesAgain {
         /// The server.
         server: u64,
         /// The range the replica is of (SHARD.md §8).
         range: u64,
-        /// The term of the leader that said so.
+        /// The term of the leader that said so, or the store's own where the word was restored.
         term: u64,
         /// Where the store's log ended when the word came.
         last_index: u64,
+        /// Whether the word was read from the store, and no leader has just said it.
+        // D-316
+        restored: bool,
     },
     /// A receiver told a sender to start its snapshot stream over (RAFT.md:203-212),
     /// and **why**.
@@ -1584,16 +1609,18 @@ pub enum TraceEvent {
     },
     /// A leader gave up a change that it had accepted and not proposed yet, because a server
     /// that the change was to add had been silent for ten maximum election timeouts
-    /// (RAFT.md §1, thesis §4.2.1). The change is over: no joint entry follows for it, and
-    /// the leader takes another change. The configuration in force is what it was. The leader
-    /// is the record's node.
+    /// (RAFT.md §1, thesis §4.2.1), or a voter that it keeps and cannot do without had given no
+    /// answer without the re-seeded mark for as long (D-317). The change is over: no joint entry
+    /// follows for it, and the leader takes another change. The configuration in force is what
+    /// it was. The leader is the record's node.
     // D-245: a change whose new server is silent is given up.
     RaftChangeGivenUp {
         /// The range.
         range: u64,
         /// The voters that the change asked for.
         voters: Vec<u64>,
-        /// The server that was silent, the first in order where several were.
+        /// The server that was silent, or the voter that had no store or not the word: the first in
+        /// order where several were. One that the change was to add comes before one that it keeps.
         silent: u64,
         /// The leader's term.
         term: u64,

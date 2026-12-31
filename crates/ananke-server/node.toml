@@ -11,12 +11,14 @@
 #   13  the disk is full, or has less than min_free_mib free
 #   14  the data directory belongs to a cluster with another [cluster]
 #   15  what the data directory holds is not this node's store, or no whole one
+#   16  another disk has taken the place of this one: do not start it again
 #   17  a later version has written the data directory
+#   18  an order has begun on this disk that this version cannot finish
 #   20  the address cannot be used
 #   21  the disk gave an error
 #   22  a call to the disk did not return in time
 #   23  anything else
-# After 10 to 17 a new start changes nothing until somebody has done something. After 20 to 23 whatever
+# After 10 to 18 a new start changes nothing until somebody has done something. After 20 to 23 whatever
 # watches over the node may start it again.
 # Any other code, or a signal that nobody sent, is a fault of the program.
 

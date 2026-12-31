@@ -54825,6 +54825,68 @@ on two machines (run 52976045086), and machines 1 to 26 are divided again.
 
 ---
 
+## D-314 — Two nodes hear each other only with the same list of stores, and the newer list wins
+
+**Decided 2026-12-31** as the second half of step 10 of the program that runs real nodes (D-292). `replace` rests on it.
+
+**Question.** A node's `NODE` lists the three with the count and the store of each. The count says how many stores that
+number has had. Once a lost store is replaced, one node can know the new one while another knows the old. The old store
+may run on, and with that node it is a majority. What keeps them apart, and how does the new list spread?
+
+**Decided.**
+- *A packet of the server counts only where the three counts in its head are the receiver's own, and its store is the
+  one on file for its node.* The counts stand by number, whatever the file has first. A client's names no list.
+- *Any other is dropped.* Where a count of the receiver is higher, the sender hears the receiver's list. Where one of
+  the sender's is higher, or its store is not on file, the receiver asks it. Each at most once a second.
+- *The lists are joined node by node, and the higher count wins with its store.* A list is taken only out of the answer
+  to an open question, and only from a member of the cluster. Where an answer that nobody asked for has a newer one, the
+  node asks. A store 0 is never taken, since `NODE` cannot say it.
+- *Two stores under one count* are not to be. The node keeps its own and says so once in its log (`NodeTwoStores`). It
+  does the same where a list has a higher count for the node's own number, and takes nothing of that list.
+- *Written first, used after.* A new list wakes the task that writes `NODE`. Until it is written the old one holds, for
+  a crash would take the new one back and leave what was said by it.
+- *A new store has nothing of the old one's.* It is where the file has it until it is heard, and it gets neither the old
+  one's start nor its place. Where the old store answers there, nothing is sent to the new one until it is heard.
+- *An asking goes on until the answer comes by the asker's own list,* once a second for each address. Who answers by the
+  old list does not have the new store on file, and keeps no place of it. And who is asked from a new address answers
+  only once `NODE` has that address, since a crash would take it back.
+- *A node beyond the three that is not on file is dropped and asked,* where D-308 took its packet.
+- With `identity: None` nothing of this is there. The digests of the 185 families are what they were (run 53009959957).
+
+**Turned down.** To compare the store alone, as before: nodes 1 and 2 have each other on file by either list.
+
+**How it is tested.**
+- *A course of the simulator* (`names::replaced`). Node 3 has a second store, and only that one says so. The first runs
+  on at another address. Node 1 has the new list from the second store, over a slow disk, so it speaks on until the list
+  is written. Then the second store goes away. Node 2 and the first store go by the old list, elect, and a client
+  writes. For a second node 1 hears the two and they do not hear it: no term, no vote, no entry and no commit of theirs
+  moves it. Then the links are whole, and node 2 crashes about when it writes the new list: on 655 of 1,000 seeds before
+  the write, on 345 after it, never within it, since its disk takes no time. It has the new list at most 2.1 ms after it
+  is back, and nodes 1 and 2 a leader without the third after 195 ms. The client reads what was written under the old
+  list and writes once more, old packets come a second time, and the second store comes back and is heard by both. Each
+  packet has the counts that its sender has on its disk, no list goes back, and no store off the list is heard.
+- *Four broken nodes.* On each seed the course catches `CountsNotCompared`, `ListUsedBeforeWritten` and
+  `LowerCountWins`. `ListFromAnyHere` it does not catch, since the lists only grow: a unit test does.
+- *A second course* (`names::newcomer`). The second store comes at an address that only its own file has, the others go
+  by the old list, and one crashes about when it writes it. Each hears the store at most 1.1 s after its start or their
+  own. Where any answer ends the asking (`AnyAnswerEnds`), one never does on 135 of 200 seeds, and where the answer
+  comes before the write (`AnswersBeforeKept`), on 18. It asks for that one from 100 seeds on, a unit test always.
+- Both are green on 1,000 seeds, with `founding` and `disks` on 100 and all tests of the two crates (run 53009891176).
+  Nothing in them replaces a store: the scenario writes the second store's disk.
+- Planted faults were red at their own words, but for one that changed nothing, beside green controls (runs 52985411483,
+  52987991693, 52995137713, 52995069226, 52989578567, 52990601610, 53009751631 and 53009820676).
+- *The night.* The courses took 373.06 s and 113.47 s beside 201.05 s of the reference (run 53014957005). One would have
+  made a shard the heaviest, so all rows of shards 1 to 26 were divided again.
+
+**Open.** What a node took from the old store before it wrote the list counts as said before. The two that stay are then
+needed for each majority until the second store's loss is settled, since its replicas are silent. Nothing here checks
+that. Two stores of a node beyond the three are both heard, in turn, and no log says so. No command adds one yet.
+
+**Beside it.** Two texts are mended, each with a test: where a re-seed's new engine takes no mark, and where an engine's
+directory cannot be read. The test `a_node_warns_each_time_that_it_founds_a_store` went with D-310.
+
+---
+
 ## D-315 — A store that was built after a loss votes again once it holds its own committed fence
 
 **Decided 2026-12-31** for #457, in step 10 of the program that runs real nodes (D-292).
@@ -54887,4 +54949,179 @@ check asked for both sets. Now it forgets the configuration with the store (run 
 
 ---
 
-_Next entry: D-316. Add one before implementing anything not covered above._
+## D-316 — The program's nodes let a rebuilt store vote again, and a right half made after the word has no mark
+
+**Decided 2026-12-31** for #457 and #459, in step 13 of the program that runs real nodes (D-292).
+
+**Question.** Where a host sets it, a store that was built after a loss votes again (D-315). The program's nodes have
+many ranges, which split, merge and are moved. What does such a node keep with the word, which of its new ranges need a
+mark, and does it still have to be emptied?
+
+**Decided,** in the order in which it happens:
+- *The word keeps an index:* the one at which the store's own log ended as the word came, in the same batch. It does not
+  lie before the fence, since the store holds that by then. A start and an install into the store hand both back, and a
+  later word never lowers the index. A word without one is none, and the store gives its mark again.
+- *A right half behind that index has no mark.* What lies behind the fence was made after the loss, so no store of this
+  node had a vote in the range before. Any other one takes the mark, and gets a fence and a word of its own. The word
+  alone does not tell the two apart: a split can be in the log before it and apply after it.
+- *What an install makes on a rebuilt engine* has a mark, as before (D-109). A placeholder there votes for nobody.
+- *A merge changes neither the mark nor the word of its left range.* By reading: it is an entry of that range's log, and
+  what it takes over is what the right range had committed.
+- *The node is not emptied.* It says for good that its engine was rebuilt, and of each replica whether it waits for its
+  word. What it held before it does not know. So the view, which has meta's voters, takes it for a healthy one once it
+  names a replica of each range that it votes on, and none that waits. Until then no replica and no leader goes there,
+  and nothing leaves it: whoever empties it takes away what the balance has just brought, and never rests. A node whose
+  replica never comes back, or is never told, stays so.
+- *The switch.* `identity::run` sets `rebuilt_stores_vote` beside `names_stores`; no other host of many ranges does.
+
+**What it amends.** D-130: the right half takes its parent's mark unless it lies behind the word. D-246: when a node
+whose engine was rebuilt is well. D-241 and D-242: where the rule holds nothing leaves a rebuilt node for its loss, and
+it counts in the means once one of its replicas was told and none waits for its word. That a split which finds its right
+half owes nothing rests on D-225 now, by which no node of the rule comes there, and each run asks for that.
+
+**Turned down.** *A right half without a mark as soon as the parent was told.* It is the broken way of the tests: the
+half of an older split votes though the lost store may have (130 of 1,000 seeds, run 53017549772).
+
+**Three checks were blind.** `no_vote_after_a_loss` knew no right half that votes without a word of its own, and then
+none with a lower number than its parent, though each node takes numbers from a lease of its own. A crash cut a word
+from the trace that the disk had, and the check took the next lead for a lost store's (run 53002679679): a start and an
+install say the word again now (`restored`), and the check asks it for its fence. And the runs took a new right half for
+a voter before its store had said that it has a mark (run 53013276579).
+
+**Shown.** First 1,000 seeds each of three nodes with the program's settings, under its clients (run 53036394870).
+- *One node loses its store,* and then the one that led goes for good. All ranges go on on each seed. The rebuilt store
+  elected the other one on 709 and led on 733. Where it never votes, the user range stands still on each.
+- *Two nodes lose theirs, one after the other, while the user range is split.* Then the third goes for good, and both
+  halves go on on each seed. A rebuilt node made its right half before the word on 320 seeds, from an older entry on 138
+  and behind the word on 356.
+- *The same with two merges* and a split between them. On 174 seeds node 3 took a range in before both had their word.
+- *The program with real processes:* a node whose store was damaged votes again as another one is killed. Without the
+  switch the test fails (run 52998643482).
+- *Plants,* each red at its words beside a green control: the server's side (runs 52994167927 and 53006899887), the
+  checks (runs 53002719177, 53003349024 and 53010504701), the floors (run 53019028335), and the number of a right half
+  and the word of a rebuilt node (run 53029294280).
+- *The digests* of the 185 families whose hosts do not set the switch are what they were (run 53036652520). The five
+  rows of the night are weighed on two machines (run 53026340270).
+
+**Left out.** The program moves no range by itself (`rebalance: None`), so what the balance does with a rebuilt node is
+shown by the policy's own tests and its model. No run of these nodes splits a right half, or takes a store from a node a
+second time after it voted again: by reading the server does right in both. None changes the voters of a range; the
+core's own schedules do (D-315, D-317). No run of `disks` tells a store. The program refuses to merge (D-261), so its
+runs set the wait themselves. By reading, a told leader at a merge that it cannot apply hands over (D-276).
+
+---
+
+## D-317 — A change of the voters waits for voters that vote, and for no server that has no store
+
+**Decided 2026-12-31** for the point that D-315 left open, in step 13 of the program that runs real nodes (D-292).
+
+**Question.** A server that lost its store and answers without one held up the change that takes it out. What must a
+leader know of the voters before that change goes in? From the joint entry on both sets have to commit and to elect
+(thesis §4.3).
+
+**Decided,** only where each store has a fence of its own (D-315):
+- *A server that answers without a store holds nothing up,* whether it goes or stays. An open fence holds the change up
+  as before, and so does a store that does not count yet.
+- *Whom the change counts on.* The joint entry goes in once a majority of the voters in force and one of the new voters
+  have taken an entry that the leader appended as it took the change, give no mark, and have been heard within two
+  minimum election timeouts. The leader counts itself where it is a voter.
+- *What an answer has to have taken.* A voter that answers from another store than before, or without one, has to have
+  taken an entry that the leader appended after that answer: the fence of this step, or else one more no-op.
+- *Each wait for a voter has an end.* Where voters that stay have given no answer without the mark for ten maximum
+  election timeouts and the others are no majority of the new ones, the change is given up, as for a new server that is
+  silent (D-245), with the same trace.
+
+**Why each of them.** An older answer can be older than the loss of the store that gave it, and the leader has not heard
+of it. A store behind its committed fence counts for this leader and does not vote before it has the word: a leader that
+restarts between the two can leave new voters of whom no majority votes. One that is silent may have lost its store
+since. And an answer can be newer than the request and come after the leader has heard that its store is lost. No answer
+from before the loss covers an entry that is made after that word. A server without a store is in neither majority that
+has taken the entry, so they commit the fence of its next store too, in both sets. The half of the voters in force keeps
+an entry out of the log that nobody can commit yet.
+
+**What it amends.** D-315 (its open point), D-231 and D-245 (what a change waits for, and until when), D-196 (a no-op).
+
+**Turned down.**
+- *A fence for the number 0* says nothing of the new voters (run 52997252442).
+- *A server that stays holds the change up until it has a store.* For good, it held up every change.
+- *One entry for all voters of a change.* A late answer covers it. Three courses stopped the group (run 53015320025).
+
+**The limit on losses.** In the new worlds no store is lost where more than a minority of a set of voters would then be
+without a vote. That is asked of each set in force and of the voters of a change under way, since no leader knows of a
+loss that nobody told it. With the sets in force alone 265 of 100,000 groups of three voters and 136 of five stood still
+(run 53029621382), and 222 and 57 where a server that stays without a store held the change up (runs 53008608884 and
+53015320025). The price: a change beside such a server has one loss less to spare until its next store votes again.
+
+**Open.** By reading, a user range of a node whose store was refused answers without one until a copy from its leader is
+installed, and no limit was found for that. This goes for the program's nodes (D-316); no run of them changes voters.
+
+**Shown.**
+- *Random schedules* (`schedules::BARE`), 100,000 in each of two worlds in which a server answers without a store for a
+  while, a change asks for one voter fewer, or a server is silent for longer than a change waits. After each the group
+  goes on, and none is broken. 20,406 joint entries kept such a server and 14,079 took one out, and 1,281 changes were
+  given up for a voter (run 53018745060).
+- *The late answer* is held by directed tests, each beside the same course without it. Random schedules without the
+  limit did not show it (run 53015320025).
+- *The older worlds* (`schedules::AGAIN`) and the other tests of that binary are green in the same run.
+- *The broken way* (`AsksNobodyWhoStays`) stops 76 of 4,000 groups in the same run; `UnknownStoreCounts` fails its test.
+- *Check 13* follows each server that a given-up change was to add, whoever was silent. It takes a give-up for a voter
+  in force from every host, since the trace does not say who has the switch.
+- *Plants,* each red at its words beside a green control: the majorities and what counts for them (runs 53008086963 and
+  53011321230), and the late answer, who stays, the end of the wait, the check and a floor (runs 53020862025,
+  53021441593 and 53026827733).
+- *With the switch off* the digests of the 185 families are what they were (run 53022572534).
+
+---
+
+## D-318 — A store that was replaced ends, and a start ends on an order that this version cannot finish
+
+**Decided 2026-12-31** as the first piece of `replace`, in the program that runs real nodes (D-292).
+
+**Question.** `NODE` can say that a `replace` has begun on a disk. No version writes that yet, but a later one will, and
+somebody can start this one there. And once node 3 has a second store, its first one is told so (D-314) and ran on. What
+do the two do?
+
+**Decided.**
+- *A start that finds `joining replace` or `joining add` ends, with the code 18.* It makes no engine and sends nothing.
+  Its words name the node of `NODE`, since the file can be another node's. Before, it went on as a founding: with the
+  list it made an engine that had nothing, and a member's word made it a member. Such a node has forgotten what its
+  number has said, and votes.
+- *Only who joins by `init` counts as one that founds.* A blank node could have taken any other for a founding that has
+  begun.
+- *A node ends, with the code 16, where a member answers its open question with a list that has another store for its
+  own number under a higher count.* That member speaks by the store that this node has on file for it. An equal count, a
+  packet that nobody asked for and the word of a store that is not on file end nothing. Nor does a node on an older copy
+  of its disk end another: its counts are lower.
+- *Nothing of it is written.* Each start asks anew and ends anew, so a supervisor moves nothing at the others. With the
+  new count on its own disk the old store would hear an equal one the next time, and that ends nothing.
+- *`RUNNING.md` names the codes after which no new start helps,* 11 and 14 to 18, with the line for systemd.
+
+**Not so.** *A packet that tells the old store,* the kind `Gone`: the answer to its own question has the list already.
+
+**Shown.**
+- *The steps, the wire, the codes and each part of the rule that ends a node* by unit tests, each with a plant (runs
+  53020574146, 53020573382, 53029016678 and 53029016047). The first review found that no test asked whether who answers
+  is a member. None asked for the node's own number or for a lower count either. With the refusal taken out, as before
+  this entry, a start on `joining replace` writes `NODE` and makes an engine.
+- *The course `names::replaced`* on 1,000 seeds (run 53031519187): the old store ends at most 0.8 s after the links are
+  whole, and each of three starts after it at most 2.1 ms after it began. No term and no vote of the two others moves
+  meanwhile, and no list but its own is written. After its first end a program of before runs on its disk, so an old
+  store that nobody may hear is there as before. What it sent before that still comes later, at least 100 packets in
+  each seed.
+- *By processes* (run 53021712039): the lists of nodes 1 and 2 get a second store for node 3 by the test's hand. The old
+  one, at another place, ends with 16 and its words at both of its starts. The two others keep what they had and go on.
+- *Seven plants for the course are red at their words, and one was not caught* (runs 53021269059, 53022029183 and
+  53031519187). It let a start pass over its first look at the answer. The log shows a second look at the same instant,
+  so it delayed nothing. One that looks away for a second is red at the same words.
+- *The digests of 185 families* are the same as before (run 53021871438). They were taken before the words of 18 named
+  the node that stands in `NODE`, and that is all that changed since in what a node runs.
+- *The night's row* of the course is weighed again, since the course is longer: 2,545.8 where it was 1,906.1, on two
+  machines (run 53026039325).
+
+**Open.** Where both others have got a new store since, none on file is left to tell the old one. It runs on, alone and
+without a majority, and nobody with the new list hears it. That follows from the rule; no run shows it. No command
+replaces a store yet.
+
+---
+
+_Next entry: D-319. Add one before implementing anything not covered above._

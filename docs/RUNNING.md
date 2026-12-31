@@ -69,6 +69,13 @@ too low (`ulimit -n`), or a disk that has gone read-only while the node ran.
 lost, and the node has given it up. The warning says why. Put the cause right and start the node again: the others fill it, so
 keep them running.
 
+**A node that was filled votes again.** At first it takes what the others write and has no vote, so of three nodes both others
+have to run. Once it has caught up, the leader of each range tells it that it votes again there, and its log says so:
+`RaftVotesAgain`, with the number of the range. Wait for one such line for each range of which its log has said
+`RaftReseeded`, 0, 1 and 2 among them. That goes for a range too that a split makes on the node meanwhile: if the log says
+`RaftReseeded` of it, its own line comes later. If not, it votes at once, and no line says so. Once the last of these lines
+is there, another node may be away. Nobody has to do anything for it.
+
 **If several nodes end so at the same time,** look for one cause that they share. Nothing is lost by that, unless a log has
 `RaftRefused`. Do not empty a directory and do not start a node on a new one: put the cause right first.
 
@@ -94,16 +101,18 @@ says what to look at before anybody types that. A wrong word there can cost the 
 
 **A directory that comes from a copy** is not empty, so the node runs with it. That is not safe. The copy does not know
 what the node has acknowledged since, and writes that were done can be lost
-([#460](https://github.com/pchrysostomou/ananke/issues/460)). Nothing stops such a node yet. If the node has started since
-the copy was made, the others find it out, and each says once, as a warning: "node 3 at ADDRESS runs on an older copy of its
-disk". Stop that node then. At a new address the others do not look for it.
+([#460](https://github.com/pchrysostomou/ananke/issues/460)). Nothing stops such a node yet. If the node has started
+since the copy was made, the others find it out, and each says once, as a warning: "node 3 at ADDRESS runs on an older
+copy of its disk". Stop that node then. At a new address the others do not look for it. And do not start it again and
+again: once the copy has had more starts than the others know of, they believe it. Put the right disk back then, and it
+is that one which they name as the older copy, at its next start.
 
 ## When a node gets another address
 
 Stop the node. In its own file change `listen` and its line in `[cluster.nodes]`, and start it again. It finds the
-others by its file or by its `NODE` and tells them where it is. They need no change for that, and keep the new address
-in their own `NODE`. Change its line in their files too, and start each of them again when it suits. A client's
-`--nodes` needs the new address as well.
+others by its file or by its `NODE` and tells them where it is, once a second until each has the new address in its own
+`NODE`. They need no change for that. Change its line in their files too, and start each of them again when it suits. A
+client's `--nodes` needs the new address as well.
 
 If all three get another address, change them one after the other, or change all three files first. Two nodes that moved
 do not find each other if each knows only the old address of the other, from its file and its `NODE`: the third one does
@@ -113,10 +122,29 @@ A line "node 3 was thought to be at ADDRESS, and node 2 answers there" says that
 wrong address of node 3. It comes at each start until node 3 is heard. If node 3 runs and it comes again, set the file
 right.
 
+## When the lists of two nodes differ
+
+Each `NODE` lists the stores of the three nodes, and how many stores each of them has had. That is 1 for each from the
+founding on, and no command gives a node a second store yet
+([#459](https://github.com/pchrysostomou/ananke/issues/459)). Two nodes hear each other only with the same list. Where
+two lists differ, the log says so, most of it only with `log = "debug"`:
+
+- **A node waits for a list.** The others drop what it sends. Their log has `NodeDrops` with `another-list` for it, once
+  a minute. The node asks them for their list. All that it needs is that they reach each other.
+- **It takes a newer one.** Its log has `NodeWritten` with the new `counts`. From then on it goes by that list, and
+  those that have the same one hear it.
+- **An old store comes back,** after its node got a new one. Whoever has the newer list drops what it sends, as above.
+  It asks them, hears that another store has its number, and ends with the exit code 16 (below). So does each later
+  start. Nothing of it is written on its own disk, so a start that reaches neither of the two others runs on, alone and
+  without a majority. It also runs on where both others have got a new store since: it takes the word of a store on its
+  own list alone, and none of these is left. The warning is all that tells of it then, so stop it.
+
 ## When a node does not start
 
-The last line says why, and the exit code says it too: the sample file lists them all. After the four codes here a new start
-changes nothing until a person has done something. None of them is a reason to empty a directory or to delete one.
+The last line says why, and the exit code says it too: the sample file lists them all. After the six codes here a new start
+changes nothing until a person has done something. None of them is a reason to empty a directory or to delete one. A
+service that starts the node again by itself can leave these out, in systemd by
+`RestartPreventExitStatus=11 14 15 16 17 18`.
 
 - **11, the directory is not there.** Mostly its disk is not mounted. The node never makes the directory itself, or it would
   wait on the empty place below the mount. This code also comes where a disk was mounted or taken away while the node waited:
@@ -125,4 +153,8 @@ changes nothing until a person has done something. None of them is a reason to e
   range. Put the file right. Another address alone is no other cluster.
 - **15, the directory is not this node's,** or not whole. Mostly `id` or `data` in the file is wrong. A directory without the
   file `NODE` comes from a version before this one, and no way leads from there to here.
+- **16, another disk has taken the place of this one.** The cluster needs nothing of this disk any more. Do not start it
+  again. A service that does so all the same moves nothing at the others: each start asks them and ends.
 - **17, a later version has written the directory.** Start that version.
+- **18, an order has begun here that this version cannot finish,** a `replace` or an `add`. Start the version that has
+  begun it. This one makes and sends nothing.
