@@ -375,7 +375,7 @@ pub fn moved(seed: u64, rules: Variant) -> Moved {
     let mut cluster = cluster(seed, rules);
     let [one, two, three] = [1, 2, 3].map(|id| cluster.node(id).0);
     let put = |value| Command::Put {
-        key: Bytes::from_static(b"k"),
+        key: Bytes::from_static(b"k0"),
         value: Bytes::from_static(value),
     };
     let done = Reply::Outcome(Outcome::Done);
@@ -467,7 +467,7 @@ pub fn moved(seed: u64, rules: Variant) -> Moved {
     let heard = heard(&sim.trace_from(mark), place);
     let read = (heard.len() == 6).then(|| {
         let leads = raft::leader_of_range(&cluster.sim, FIRST_RANGE);
-        let key = Bytes::from_static(b"k");
+        let key = Bytes::from_static(b"k0");
         cluster.call_at(FIRST_RANGE, Command::Get { key }, server_addr(place(leads)))
     });
     let soon = soon.into_iter().filter(|(_, of)| *of == 1);
@@ -498,7 +498,7 @@ fn heard(records: &[TraceRecord], place: impl Fn(u64) -> u64) -> BTreeSet<(u64, 
 pub fn stuck(seed: u64) -> (Vec<String>, usize) {
     let mut cluster = cluster(seed, Variant::Correct);
     let one = cluster.node(1).0;
-    cluster.write_first_range(&Bytes::from_static(b"k"), 1);
+    cluster.write_first_range(&Bytes::from_static(b"k0"), 1);
     let disk = cluster.sim.env(one).fs().clone();
     disk.refuse_next(Refused::Create, |path| path.ends_with("NODE.new"));
     let mark = cluster.sim.trace_len();
