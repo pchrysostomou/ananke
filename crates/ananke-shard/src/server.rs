@@ -4233,9 +4233,13 @@ impl<E: Environment> ServerApplier<E> {
     /// and one that begins later finds here what this apply made. `SplitIgnoresHeldRightHalf`
     /// takes no such hold and does not ask.
     ///
-    /// Nothing else is owed where R was here. Such a parent is quarantined and never leads
-    /// (D-035), so its leader, on another node, answers the client and tells the meta range of
-    /// both halves, and R's leader told it of R when it took office (`took_office`).
+    /// Nothing else is owed where R was here, since no node of the rule comes to it (D-225). A node
+    /// that lost its store has P by a snapshot. From then on P's descriptor claims R's span on this
+    /// node, and that keeps R out until this split applies. That such a parent never leads is no
+    /// reason any more: one that was told votes again and can lead (D-316). The node before D-225
+    /// brings P back by its log and does come to it. There P's leader is on another node. It answers
+    /// the client and tells the meta range of both halves, and R's leader told it of R when it took
+    /// office (`took_office`).
     ///
     /// **A right half that this node has left is not made again** (SHARD.md §7, D-211). Where
     /// neither R nor a part of it is here the apply asks R's mark, under the same hold, which a
