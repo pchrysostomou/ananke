@@ -127,13 +127,17 @@ two lists differ, the log says so, most of it only with `log = "debug"`:
 - **It takes a newer one.** Its log has `NodeWritten` with the new `counts`. From then on it goes by that list, and
   those that have the same one hear it.
 - **An old store comes back,** after its node got a new one. Whoever has the newer list drops what it sends, as above.
-  It keeps its own list, and its log has a warning at the level `info` too: "node 3 has another store by what ADDRESS
-  says". It does not end by itself yet, so stop it.
+  It asks them, hears that another store has its number, and ends with the exit code 16 (below). So does each later
+  start. Nothing of it is written on its own disk, so a start that reaches neither of the two others runs on, alone and
+  without a majority. It also runs on where both others have got a new store since: it takes the word of a store on its
+  own list alone, and none of these is left. The warning is all that tells of it then, so stop it.
 
 ## When a node does not start
 
-The last line says why, and the exit code says it too: the sample file lists them all. After the four codes here a new start
-changes nothing until a person has done something. None of them is a reason to empty a directory or to delete one.
+The last line says why, and the exit code says it too: the sample file lists them all. After the six codes here a new start
+changes nothing until a person has done something. None of them is a reason to empty a directory or to delete one. A
+service that starts the node again by itself can leave these out, in systemd by
+`RestartPreventExitStatus=11 14 15 16 17 18`.
 
 - **11, the directory is not there.** Mostly its disk is not mounted. The node never makes the directory itself, or it would
   wait on the empty place below the mount. This code also comes where a disk was mounted or taken away while the node waited:
@@ -142,4 +146,8 @@ changes nothing until a person has done something. None of them is a reason to e
   range. Put the file right. Another address alone is no other cluster.
 - **15, the directory is not this node's,** or not whole. Mostly `id` or `data` in the file is wrong. A directory without the
   file `NODE` comes from a version before this one, and no way leads from there to here.
+- **16, another disk has taken the place of this one.** The cluster needs nothing of this disk any more. Do not start it
+  again. A service that does so all the same moves nothing at the others: each start asks them and ends.
 - **17, a later version has written the directory.** Start that version.
+- **18, an order has begun here that this version cannot finish,** a `replace` or an `add`. Start the version that has
+  begun it. This one makes and sends nothing.
