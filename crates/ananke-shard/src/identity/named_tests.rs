@@ -960,6 +960,23 @@ fn a_joined_list_is_used_once_it_is_on_the_disk() {
     assert_eq!(broken, Some(old), "the broken node goes back");
 }
 
+/// `NODE` cannot say a store 0, and a node that cannot write it ends. So a list never brings one.
+// D-314
+#[test]
+fn a_store_zero_is_never_joined() {
+    let mut book = with_three(Variant::Correct, 1, 103);
+    let question = book.asks_at(place(2), Instant::ZERO).expect("asked");
+    let list = answers(&with_three(Variant::Correct, 2, 0), question);
+    let mut head = from(2, Kind::Here, 101);
+    head.counts[2] = 2;
+    book.judge(place(2), &head, &list, Instant::ZERO);
+    let three = book.unwritten().map(|node| node.peers[&3].store);
+    assert!(
+        three.is_none_or(|store| store == 103),
+        "NODE would get {three:?}"
+    );
+}
+
 /// Another store has this node's own number under a higher count. That is told once, and nothing is taken.
 // D-314
 #[test]

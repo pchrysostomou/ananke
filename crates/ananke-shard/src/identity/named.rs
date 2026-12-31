@@ -427,7 +427,8 @@ impl Book {
                 .node
                 .peers
                 .get(&other.node)
-                .filter(|_| other.count > 0)
+                // `NODE` cannot say a store 0.
+                .filter(|_| other.count > 0 && other.store != 0)
             else {
                 continue;
             };
