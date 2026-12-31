@@ -18,6 +18,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use ananke_raft::store::{Marker, joining_mark};
 
 use super::super::head::{FORM, Kind, Listed};
+use super::super::lists;
 use super::super::step::EngineDir;
 use super::*;
 
@@ -122,9 +123,6 @@ struct Scene {
     counts: u8,
     /// Whether an order can have the word that the lost disk is gone. In this model it never is.
     word: bool,
-    /// Whether a member takes a list also from a store that has lost its place by that very list, as
-    /// `Book::joins` does today (D-314).
-    from_any: bool,
     rules: Variant,
 }
 
@@ -541,25 +539,25 @@ impl World {
             if by == at || !other.serves() {
                 continue;
             }
-            let theirs = other.disk.list;
-            let place = usize::from(other.node) - 1;
-            if theirs[own].0 > disk.list[own].0 {
-                // D-318: nothing of such a list is taken, and this node ends if the other is on file.
-                if disk.list[place].1 == other.disk.store {
-                    let mut world = self.clone();
-                    world.machines[at].ended = true;
-                    worlds.push((Happens::IsToldBy(at, by), world));
-                }
-                continue;
+            let brings = lists::brings(
+                machine.node.into(),
+                &places(&file(machine.node, &disk)),
+                &Places::new(),
+                &head(other.node, &other.disk),
+                &here(&other.disk),
+                scene.rules,
+            );
+            if brings.ends.is_some() {
+                let mut world = self.clone();
+                world.machines[at].ended = true;
+                worlds.push((Happens::IsToldBy(at, by), world));
             }
-            let mut list = disk.list;
-            for (mine, theirs) in list.iter_mut().zip(theirs) {
-                if theirs.0 > mine.0 {
-                    *mine = theirs;
+            if !brings.newer.is_empty() {
+                let mut list = disk.list;
+                for (node, (count, store)) in &brings.newer {
+                    list[usize::try_from(*node).expect("small") - 1] =
+                        (small(*count), small(*store));
                 }
-            }
-            let out = list[place].1 != other.disk.store;
-            if list != disk.list && (!out || scene.from_any) {
                 let mut world = self.clone();
                 world.writes(scene, at, Disk { list, ..disk });
                 worlds.push((Happens::JoinsTheListOf(at, by), world));
@@ -745,7 +743,6 @@ fn scene(nodes: &'static [u8], orders: u8, wipes: u8, counts: u8) -> Scene {
         wipes,
         counts,
         word: false,
-        from_any: false,
         rules: Variant::Correct,
     }
 }
@@ -825,6 +822,7 @@ fn each_rule_of_a_replace_is_needed() {
         (Variant::UnsettledTakes, scene(ONE, 1, 1, 2), two),
         (Variant::AsksOne, scene(ONE, 1, 1, 2), two),
         (Variant::OldStoreAnswers, scene(TWO_ORDERS, 1, 0, 3), two),
+        (Variant::ListFromAnyStore, scene(TWO_ORDERS, 1, 0, 3), two),
     ] {
         let seen = explore(&Scene { rules, ..scene });
         println!("{rules:?}: {seen:?}");
@@ -833,17 +831,4 @@ fn each_rule_of_a_replace_is_needed() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-}
-
-/// **Open, and not of this piece.** `Book::joins` takes a list from any member that answers, also from one whose
-/// place another store has by the taker's own list (D-314). By such a list a `Take` that a node has refused
-/// comes to it all the same.
-#[test]
-fn a_list_from_a_store_that_is_out_brings_what_the_node_has_refused() {
-    let seen = explore(&Scene {
-        from_any: true,
-        ..scene(TWO_ORDERS, 1, 0, 3)
-    });
-    println!("lists from any member: {seen:?}");
-    assert_eq!(seen.fault, Some("two stores of one list are not settled"));
 }

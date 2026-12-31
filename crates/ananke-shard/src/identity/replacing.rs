@@ -32,43 +32,12 @@ use std::collections::BTreeMap;
 
 use super::founding::{Packet, To};
 use super::head::{Head, Here, Is, No, Refused, Take};
+use super::lists::{Places, joined, places, stands, told};
 use super::step::{Action, Configured, End, EngineSays, Own};
 use super::{NodeFile, Order, Peer, Run, Standing, Variant};
 
 /// For how many seconds nobody may have heard the old store before the first write.
 const QUIET: u32 = 10;
-
-/// The three as a list has them: how many stores each number has had, and the last of them.
-pub type Places = BTreeMap<u64, (u64, u64)>;
-
-/// The list of `node`.
-fn places(node: &NodeFile) -> Places {
-    let peers = node.peers.iter();
-    peers
-        .map(|(id, peer)| (*id, (peer.count, peer.store)))
-        .collect()
-}
-
-/// The list in an answer, less those that have no store on it.
-fn told(here: &Here) -> Places {
-    let listed = here.list.iter().filter(|one| one.count > 0);
-    let listed = listed.filter(|one| one.store != 0);
-    listed
-        .map(|one| (one.node, (u64::from(one.count), one.store)))
-        .collect()
-}
-
-/// The two lists node by node, by the higher count.
-fn joined(one: &Places, other: &Places) -> Places {
-    let mut all = one.clone();
-    for (id, place) in other {
-        let known = all.entry(*id).or_insert(*place);
-        if place.0 > known.0 {
-            *known = *place;
-        }
-    }
-    all
-}
 
 /// What a node does with a [`Take`].
 #[derive(Clone, Debug, PartialEq, Eq)]

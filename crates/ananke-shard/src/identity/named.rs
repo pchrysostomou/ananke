@@ -60,7 +60,7 @@ use ananke_raft::types::ServerId;
 use bytes::Bytes;
 
 use super::head::{self, HEAD_LEN, Head, Here, Is, Kind, Listed, Read, ask, asked};
-use super::{Identity, NodeFile, Peer, Run, Standing, Told, Variant};
+use super::{Identity, NodeFile, Peer, Run, Standing, Told, Variant, lists};
 use crate::client::{RANGED_RESPONSE_TAG, RangedRequest, RangedResponse};
 use crate::server::lock;
 
@@ -425,51 +425,23 @@ impl Book {
         listed.or(beyond) == Some(head.store)
     }
 
-    /// Joins the list of the member that sent `head`, node by node by the higher count. One that says that another
-    /// store has this node's own number is not taken: where the store on file for its sender says so, this node
-    /// has been replaced (D-318). Two stores under one count are never made, so nothing changes there.
-    // D-314
+    /// Joins the list of the member that sent `head`, as [`lists::brings`] says.
+    // D-314, D-318, D-319
     fn joins(&mut self, at: SocketAddr, head: &Head, here: &Here) {
-        let (own, lower) = (self.is.node.node, self.is.rules == Variant::LowerCountWins);
-        let mut newer = Vec::new();
-        for other in &here.list {
-            let Some(peer) = self
-                .is
-                .node
-                .peers
-                .get(&other.node)
-                // `NODE` cannot say a store 0.
-                .filter(|_| other.count > 0 && other.store != 0)
-            else {
-                continue;
-            };
-            let (told, keeps) = (
-                (u64::from(other.count), other.store),
-                (peer.count, peer.store),
-            );
-            let replaced = other.node == own && told.0 > keeps.0;
-            if replaced || told.0 == keeps.0 && told.1 != keeps.1 {
-                self.tells_two(TwoStores {
-                    of: other.node,
-                    at,
-                    told,
-                    keeps,
-                });
-            }
-            if replaced {
-                // D-318: a stranger's word is not enough, and no equal count is.
-                let on_file = self.listed(head.node).map(|(_, store)| store) == Some(head.store);
-                let ends = on_file && told.1 != keeps.1;
-                if ends && self.is.rules != Variant::OldStoreStays {
-                    (self.replaced, self.woken) = (Some(told.0), true);
-                }
-                return;
-            }
-            if other.node != own && (told.0 > keeps.0 || lower && told.0 < keeps.0) {
-                newer.push((other.node, told));
-            }
+        let (own, file) = (self.is.node.node, lists::places(&self.is.node));
+        let brings = lists::brings(own, &file, &self.joined, head, here, self.is.rules);
+        for (of, told, keeps) in brings.two {
+            self.tells_two(TwoStores {
+                of,
+                at,
+                told,
+                keeps,
+            });
         }
-        for (id, told) in newer {
+        if brings.ends.is_some() {
+            (self.replaced, self.woken) = (brings.ends, true);
+        }
+        for (id, told) in brings.newer {
             let known = self.joined.get(&id).map_or(0, |(count, _)| *count);
             if told.0 > known {
                 self.joined.insert(id, told);

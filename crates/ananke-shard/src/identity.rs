@@ -24,6 +24,7 @@ pub mod file;
 pub mod founding;
 pub mod head;
 mod keep;
+pub mod lists;
 pub mod named;
 pub mod replacing;
 pub mod step;
@@ -284,6 +285,9 @@ pub enum Variant {
     /// Known-buggy: a node runs on whose number has another store by now, as before D-318.
     // D-318
     OldStoreStays,
+    /// Known-buggy: a node takes the list of a member also where another store has that one's place by now.
+    // D-319
+    ListFromAnyStore,
     /// Known-buggy: a new store has its place once one of the two others has it on its list.
     // D-319
     RunsAfterOneAnswer,
