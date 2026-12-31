@@ -25,6 +25,8 @@ story of each phase in its [devlog](docs/devlog).
 
 ## 0.4.0: many ranges on one cluster
 
+_31 December 2026, the tag `v0.4.0`, on crates.io._
+
 This release ends Phase 3. Up to 0.3.0 the key-value store was one Raft group. Now the keyspace is cut into ranges, each
 with a Raft group of its own, and a node holds many of them on one socket, one ticker and one storage engine. It is a
 library: no program in it starts such a node yet, and such a node has run in the simulator only.
