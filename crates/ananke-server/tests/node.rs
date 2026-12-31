@@ -545,6 +545,15 @@ fn an_error_of_the_disk_while_the_store_starts_is_told_as_one() {
     let node = Node::member();
     node.moves("data/engine/RAFT-FORMAT", true);
     ends(&node, "", "reading the store's format: Is a directory");
+    // The format is the first file of a new engine, and a founding makes one where `NODE` has the list.
+    let node = Node::new();
+    node.founded(|node| node.standing = Standing::Joining(Order::Init));
+    node.moves("data/engine", true);
+    ends(
+        &node,
+        "chmod 500 \"${1%/*}/data/engine\";",
+        "making the store's engine: recording the store's format: Permission denied",
+    );
 }
 
 /// A pipe that nobody reads from stands for a disk that hangs: opening it to write does not return.

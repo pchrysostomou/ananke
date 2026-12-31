@@ -116,7 +116,8 @@ The last line says why, and the exit code says it too: the sample file lists the
 changes nothing until a person has done something. None of them is a reason to empty a directory or to delete one.
 
 - **11, the directory is not there.** Mostly its disk is not mounted. The node never makes the directory itself, or it would
-  wait on the empty place below the mount.
+  wait on the empty place below the mount. This code also comes where a disk was mounted or taken away while the node waited:
+  with the node's own disk in its place a new start is enough.
 - **14, the file has another `[cluster]`** than the one with which this cluster was founded: other numbers, or another first
   range. Put the file right. Another address alone is no other cluster.
 - **15, the directory is not this node's,** or not whole. Mostly `id` or `data` in the file is wrong. A directory without the

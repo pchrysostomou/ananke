@@ -54592,7 +54592,7 @@ a person say that a cluster begins, and what does a client hear from a node with
   each minute, and leaves nothing there but the empty file `LOCK`. It looks again before its first write, so a disk that
   comes meanwhile is not written to. Every other state ends the start with a code and words, and is left as it is: 11 no
   directory, 12 taken, 13 no room, 14 founded with another `[cluster]`, 15 not this node's or not whole, 17 written by a
-  later version. No text tells a person to empty or to delete anything.
+  later version. No text tells a person to empty a directory, or to delete anything but `ballast` (13).
 - *`[cluster]` in `NODE`* is the three numbers and the first ranges, and no address, so a node may move to another one.
 - *One socket* serves the waiting node and then its server, so no packet is lost between the two.
 - *The ballast* is made once this process has become a member. A waiting node makes none.
@@ -54628,9 +54628,9 @@ a person say that a cluster begins, and what does a client hear from a node with
 - *D-309's scenario* waits, where it cuts a first member off, until no packet from before the cut is under way. On one
   socket that member still speaks, and on 2 of 1,000 seeds its word came later (runs 52840645600, 52845963185).
 
-*No check got weaker.* Tests that founded by a mere start give the order now. A start writes `NODE` first, so a
-directory without the right to write no longer reaches a new engine. That test cuts the engine off by the length of its
-files.
+*No check got weaker.* Tests that founded by a mere start give the order now. A start writes `NODE` first, so two tests
+of a disk's error reach a new engine on another way. One cuts it off by the length of its files, and in the other a
+founding makes it where nothing may be written. The end says what could not be made, as before.
 
 **What this does not do.** A node whose disk is lost stays out: its number gets no new store yet (#457, step 11 of
 #459). A directory from an older copy is not noticed (#460). Nobody can tell a client yet which cluster is meant (step

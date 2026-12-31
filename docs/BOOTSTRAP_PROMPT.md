@@ -104,7 +104,7 @@ _Update this section at the end of every session._
 A node on an empty disk waits. Before, it founded anew, and an acknowledged write could be
 lost (#43). A person types `ananke-server init` at the smallest of the three, one list
 names the three stores, and before a node is a member it votes for nobody, holds no range
-and answers no client. Each packet says from which cluster, node and store it comes and
+and serves no client. Each packet says from which cluster, node and store it comes and
 for which it is, and a node drops what is not for it. What a node finds in its directory
 decides what its start does, and each other state has an exit code and words for it. A
 node whose disk is lost does not come back under its number yet. That is next in #459,
