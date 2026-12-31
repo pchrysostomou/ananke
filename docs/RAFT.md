@@ -445,18 +445,21 @@ again (D-315), the joint entry waits for one thing more. A majority of the voter
 one of the new voters must have taken an entry that the leader appended as it took the change,
 give no mark in their last answer, and have been heard within twice the minimum election timeout.
 The leader counts itself where it is a voter. So a change that adds nobody gets such a no-op too.
+A voter that answers from another store than before, or without one, has to have taken an entry
+that the leader appended after that answer: the fence of its next store, or else one more no-op.
+An answer of the lost store can come after the leader has heard of the loss, and it can cover all
+that the leader had appended until then. For a server that the change adds D-231 has the same.
 An older answer can be older than the loss of the store that gave it, of which the leader has not
 heard. A store behind its committed fence counts for its leader and does not vote before it has
 the word: if the leader restarts between the two, the new voters may have no majority that votes.
 
-A follower that answers without a store holds the change up only if the new voters have it, until
-it has a store that counts: with the joint entry in the log the fence of that store would need a
-majority of the new voters without it. A silent voter that the others can do without holds nothing
-up, or else of two servers that are gone each would hold up the replacement of the other. Where the
-others are no majority of the new voters, the leader gives the change up once that voter has been
-silent for ten maximum election timeouts from the acceptance on, as for a server that it adds
-(D-245), and the change that replaces it can go in. A voter that stays and answers without a store
-for good keeps the change waiting for as long as it answers.
+A follower that answers without a store holds no change up, whether it goes or stays, and nor does
+a silent one: else each of two servers that are gone would hold up the replacement of the other. The
+majorities above are without it, so they commit the fence of its next store too, in both sets.
+Where the others are no majority of the new voters, the change waits for that voter, and the wait
+has an end: ten maximum election timeouts after the last answer that it gave without the mark, or
+after the acceptance, the leader gives the change up, as for a server that it adds (D-245). Then the
+change that takes that voter out can go in.
 
 **Snapshots (thesis §5, SPEC §3).** A snapshot is an `Engine::checkpoint` of the state
 machine's store at an applied index, with the index, term and configuration at that
