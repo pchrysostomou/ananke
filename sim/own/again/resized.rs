@@ -119,7 +119,7 @@ struct Seen {
     generations: BTreeMap<u64, u64>,
     /// The nodes that have lost their engine.
     lost: BTreeSet<u64>,
-    /// The replicas that have a state, by the node and the range.
+    /// The replicas that have started with a state, by the node and the range.
     held: BTreeSet<(u64, u64)>,
     /// Those whose store says that it was built after a loss, and those that were told that they vote again.
     marked: BTreeSet<(u64, u64)>,
@@ -156,8 +156,12 @@ impl Seen {
                     }
                 }
                 TraceEvent::RaftReseeded { range, .. } => {
-                    self.held.insert((on, *range));
                     self.marked.insert((on, *range));
+                }
+                // The mark was read just before this. A range that an install or a split makes is in the
+                // trace some milliseconds before both, and must not be taken for a replica that votes.
+                TraceEvent::RaftRecovered { range, .. } => {
+                    self.held.insert((on, *range));
                 }
                 TraceEvent::RaftVotesAgain { range, .. } => {
                     self.told.insert((on, *range));
@@ -175,7 +179,6 @@ impl Seen {
                     self.found += usize::from(self.held.contains(&(on, *right)));
                 }
                 TraceEvent::RangeCreated { range, cause, .. } => {
-                    self.held.insert((on, *range));
                     if *cause == RangeCause::Split && self.lost.contains(&on) {
                         self.halves.insert((on, *range));
                     }
