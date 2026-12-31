@@ -2143,6 +2143,7 @@ impl<E: Environment> ServerHost<E> {
                 RecoveredAs::Neither
             },
         });
+        restate_word(&self.env, self.id.0, range, &restored);
         // An install onto an initialised replica that changes its descriptor — P's
         // post-split snapshot onto a P that never applied the split — is traced as a
         // `RangeDescriptor` at the snapshot's last index (SHARD.md §5, §8). It follows
@@ -7580,6 +7581,7 @@ fn restate<E: Environment>(
             RecoveredAs::Refused
         },
     });
+    restate_word(env, server, range, core);
     env.trace(TraceEvent::RaftTerm {
         server,
         range: range.get(),
@@ -7587,6 +7589,21 @@ fn restate<E: Environment>(
         role: "follower",
         received: None,
     });
+}
+
+/// Says of a replica whose store keeps the word that it votes again that it does, as a new core takes it from there: at
+/// a start, and after an install into that store. A crash can have cut the first line of it from the trace.
+// D-316
+fn restate_word<E: Environment>(env: &E, server: u64, range: RangeId, core: &Raft) {
+    if let Some(told_at) = core.told_at() {
+        env.trace(TraceEvent::RaftVotesAgain {
+            server,
+            range: range.get(),
+            term: core.term(),
+            last_index: told_at,
+            restored: true,
+        });
+    }
 }
 
 /// Whether an install creates the replica it fills (`RangeCreated { cause: snapshot }`):
@@ -10215,6 +10232,17 @@ mod tests {
                 (false, false, true)
             ]
         );
+        // D-316: the core that the install puts in place says the word that it takes over.
+        let trace = sim.trace();
+        let mut said = trace.iter().filter_map(|record| match record.event {
+            TraceEvent::RaftVotesAgain {
+                last_index,
+                restored,
+                ..
+            } => Some((last_index, restored)),
+            _ => None,
+        });
+        assert_eq!((said.next(), said.next()), (Some((6, true)), None));
         let kept = (Some(6), Some(6));
         let none = (None, None);
         assert_eq!(

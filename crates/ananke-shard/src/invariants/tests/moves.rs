@@ -803,6 +803,7 @@ fn the_time_goes_on_once_the_voters_on_rebuilt_stores_are_told_that_they_vote_ag
         range: 6,
         term: 2,
         last_index: 9,
+        restored: false,
     };
     let mut events = vec![
         (10, OPERATOR, moved(Began)),

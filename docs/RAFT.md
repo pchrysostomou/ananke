@@ -759,7 +759,7 @@ nodes in the scenario that drives it, and a core's events carry the range its
 | `RaftReseeded` | a server starts on a store a re-seed rebuilt (D-035) | — |
 | `RaftFenced` | a leader puts a fence behind a follower's loss: it appends a no-op at `index` in the same step and counts the follower in no majority before that is committed (§1, D-212). Once for a follower in a leader's term, and once more for a server that a change of the voters brings back | `term`, `follower`, `index` |
 | `RaftReseedSettled` | a rebuilt store took its leader's word that its loss is settled, and the word is durable (§1, D-212). At most once for a store | `term`: that leader's |
-| `RaftVotesAgain` | that word said too that the store holds its own committed fence, so it votes from now on (§1, D-315) | `term`: that leader's, `last_index` |
+| `RaftVotesAgain` | that word said too that the store holds its own committed fence, so it votes from now on (§1, D-315). A start whose store keeps the word, and an install into one, say it again (D-316) | `term`: that leader's, or the store's own where `restored`, `last_index` |
 | `RaftAdopted` | a server adopted a completed install at its start (D-041) | — |
 | `RaftProgressReset` | a leader forgot a follower's progress on a new store incarnation (D-042) | `follower`, `incarnation` |
 | `RaftSnapshotStreams` | a leader opened a snapshot stream (D-043) | `to`, `streams` |

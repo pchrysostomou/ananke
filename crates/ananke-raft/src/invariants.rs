@@ -2233,9 +2233,13 @@ where
                 server,
                 range,
                 last_index,
+                restored,
                 ..
             } => {
-                voices.again.insert((*server, *range), *last_index);
+                let told_at = voices.again.entry((*server, *range)).or_default();
+                // D-316: what a start reads from its disk makes no word older than its leader said it.
+                let least = if *restored { *told_at } else { 0 };
+                *told_at = least.max(*last_index);
             }
             TraceEvent::RaftReseeded { server, range } => voices.states((*server, *range)),
             TraceEvent::RangeSplit { right, .. } => {
@@ -2374,6 +2378,11 @@ where
 /// loss is none for the next one, so the server's [`TraceEvent::RaftRefused`] ends what was known of both. That such a
 /// store is silent before the word is asked by [`no_vote_after_a_loss`].
 ///
+/// A start that restores the word from its disk is asked the same (D-316), so one that makes a word up is caught. The
+/// term of the leader that said it is not on the disk. So the fence may be of any term up to the store's own, and lies
+/// no further than the index that the store keeps with the word. Where the trace has the word itself, the index is that
+/// one's.
+///
 /// # Errors
 ///
 /// The first store that votes again too early, with what was missing.
@@ -2390,11 +2399,20 @@ where
     let mut fences: BTreeMap<Replica, Vec<(u64, u64, u64)>> = BTreeMap::new();
     let mut logs: BTreeMap<Replica, Log> = BTreeMap::new();
     let mut commits: BTreeMap<(u64, u64, u64), u64> = BTreeMap::new();
+    // D-316: the index of the word that a leader said to each replica, until its store goes.
+    let mut words: BTreeMap<Replica, u64> = BTreeMap::new();
     for traced in events {
-        match traced.into().event {
+        let traced = traced.into();
+        match traced.event {
             TraceEvent::RaftRefused { server, .. } => {
                 fences.retain(|&(replica, _), _| replica != *server);
                 logs.retain(|&(replica, _), _| replica != *server);
+                words.retain(|&(replica, _), _| replica != *server);
+            }
+            TraceEvent::RangeRemoved { range, .. } => {
+                if let Some(node) = traced.node {
+                    words.remove(&(node, *range));
+                }
             }
             TraceEvent::RaftFenced {
                 server,
@@ -2447,11 +2465,27 @@ where
                 server,
                 range,
                 term,
-                ..
+                last_index,
+                restored,
             } => {
                 let of = (*server, *range);
                 let raised = fences.get(&of).into_iter().flatten();
-                let raised: Vec<_> = raised.filter(|(_, at, _)| at == term).collect();
+                let its = |&&(_, at, index): &&(u64, u64, u64)| match restored {
+                    true => at <= *term && index <= *last_index,
+                    false => at == *term,
+                };
+                let raised: Vec<_> = raised.filter(its).collect();
+                let word = words
+                    .get(&of)
+                    .filter(|word| *restored && *word != last_index);
+                if let Some(word) = word {
+                    return Err(format!(
+                        "a lost store: server {server} says that the word of group {range} on its disk was said at index {last_index}, and its leader said it at {word}"
+                    ));
+                }
+                if !restored {
+                    words.insert(of, *last_index);
+                }
                 let committed = |&(leader, at, index): &(u64, u64, u64)| {
                     let known = commits.get(&(leader, *range, at));
                     known.is_some_and(|&known| known >= index)
@@ -2469,8 +2503,13 @@ where
                 } else {
                     continue;
                 };
+                let by = if *restored {
+                    " by the word on its disk"
+                } else {
+                    ""
+                };
                 return Err(format!(
-                    "a lost store: server {server} votes again in term {term} of group {range}, and {missing}"
+                    "a lost store: server {server} votes again in term {term} of group {range}{by}, and {missing}"
                 ));
             }
             _ => {}

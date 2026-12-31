@@ -50,6 +50,7 @@ fn again(range: u64) -> TraceEvent {
         range,
         term: 3,
         last_index: 5,
+        restored: false,
     }
 }
 
@@ -216,6 +217,7 @@ fn a_right_half_votes_without_a_word_where_the_split_lies_behind_its_parents() {
         range,
         term: 4,
         last_index,
+        restored: false,
     };
     let split = |range, right, index| TraceEvent::RangeSplit {
         range,
@@ -299,4 +301,52 @@ fn a_right_half_votes_without_a_word_where_the_split_lies_behind_its_parents() {
         let words = "gave server 3 its vote in term 4 of group 9";
         assert!(why.contains(words), "{why}: {events:?}");
     }
+}
+
+/// A start that reads the word from its disk is asked for the fence as its leader is. The disk does not say the leader's
+/// term, so a fence of an earlier one will do, and it lies no further than the index that the store keeps.
+// D-316
+#[test]
+fn a_start_that_makes_a_word_up_is_caught() {
+    let reads = |term, last_index| TraceEvent::RaftVotesAgain {
+        server: 2,
+        range: 7,
+        term,
+        last_index,
+        restored: true,
+    };
+    let behind = [lost(), fenced(3), holds(5, 3), committed(1, 5)];
+    let then =
+        |more: &[TraceEvent]| votes_again_behind_a_fence([&behind[..], more].concat().iter());
+    // The crash cut the word itself, or it is in the trace.
+    then(&[reads(3, 5), reads(6, 5)]).unwrap();
+    then(&[again(7), reads(6, 5)]).unwrap();
+    let none = "by the word on its disk, and no fence stands behind its loss";
+    let wrong = [
+        (
+            vec![lost(), holds(5, 3), committed(1, 5), reads(3, 5)],
+            none,
+        ),
+        ([&behind[..], &[reads(2, 5)]].concat(), none),
+        ([&behind[..], &[reads(3, 4)]].concat(), none),
+        ([&behind[..], &[lost(), reads(3, 5)]].concat(), none),
+        (
+            vec![lost(), fenced(3), holds(5, 3), committed(1, 4), reads(3, 5)],
+            "and its fence is not committed",
+        ),
+        (
+            vec![lost(), fenced(3), committed(1, 5), reads(3, 5)],
+            "and the store does not hold its fence",
+        ),
+        (
+            [&behind[..], &[again(7), reads(3, 6)]].concat(),
+            "was said at index 6, and its leader said it at 5",
+        ),
+    ];
+    for (trace, words) in wrong {
+        let why = votes_again_behind_a_fence(&trace).expect_err(words);
+        assert!(why.ends_with(words), "{why}, and not {words}: {trace:?}");
+    }
+    // The store votes from that line on, and its right halves by the greater of the two indexes.
+    no_vote_after_a_loss(&[lost(), reads(3, 5), yes(false)]).unwrap();
 }

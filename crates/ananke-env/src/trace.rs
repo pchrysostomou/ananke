@@ -1207,16 +1207,23 @@ pub enum TraceEvent {
     /// A replica on a store that a re-seed built votes again (RAFT.md §1): the word that its loss is settled said too
     /// that this store holds the leader's fence. It is a store like any other from then on. Traced beside
     /// [`TraceEvent::RaftReseedSettled`], and only where such a store votes again.
+    ///
+    /// A start whose store keeps the word says it once more, with `restored`, right after its
+    /// [`TraceEvent::RaftRecovered`], and so does an install into such a store: a crash can come between the word on the
+    /// disk and its first line here.
     // D-315: a store that was built after a loss votes again.
     RaftVotesAgain {
         /// The server.
         server: u64,
         /// The range the replica is of (SHARD.md §8).
         range: u64,
-        /// The term of the leader that said so.
+        /// The term of the leader that said so, or the store's own where the word was restored.
         term: u64,
         /// Where the store's log ended when the word came.
         last_index: u64,
+        /// Whether the word was read from the store, and no leader has just said it.
+        // D-316
+        restored: bool,
     },
     /// A receiver told a sender to start its snapshot stream over (RAFT.md:203-212),
     /// and **why**.

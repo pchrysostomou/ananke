@@ -1160,6 +1160,16 @@ async fn incarnation<E: Environment>(
             RecoveredAs::Neither
         },
     });
+    // D-316: the word that this store keeps, which a crash can have cut from the trace.
+    if let Some(told_at) = core.told_at() {
+        env.trace(TraceEvent::RaftVotesAgain {
+            server,
+            range: SINGLE_GROUP,
+            term: core.term(),
+            last_index: told_at,
+            restored: true,
+        });
+    }
     env.trace(TraceEvent::RaftTerm {
         server,
         range: SINGLE_GROUP,

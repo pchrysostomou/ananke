@@ -2379,7 +2379,7 @@ fn a_rebuilt_store_of_a_one_group_server_votes_after_a_start_and_after_an_instal
     let mut leader = last_leader(&sim);
     let victim = (1..=3).find(|&id| id != leader).expect("a follower");
     let told = |sim: &Sim| {
-        let gives = |r: &&TraceRecord| matches!(r.event, TraceEvent::RaftVotesAgain { server, .. } if server == victim);
+        let gives = |r: &&TraceRecord| matches!(r.event, TraceEvent::RaftVotesAgain { server, restored: false, .. } if server == victim);
         sim.trace().iter().filter(gives).count()
     };
     puts(&mut sim, client, leader, 0, 40);
@@ -2426,9 +2426,15 @@ fn a_rebuilt_store_of_a_one_group_server_votes_after_a_start_and_after_an_instal
         sim.crash(node_of(gone));
         sim.crash(node_of(victim));
         sim.restart(node_of(victim));
+        let from = sim.trace().len();
         spawn_server(&sim, node_of(victim), config(victim));
         sim.run_for(Duration::from_secs(2));
         leader = last_leader(&sim);
+        let reads = |r: &TraceRecord| matches!(r.event, TraceEvent::RaftVotesAgain { server, restored: true, .. } if server == victim);
+        assert!(
+            sim.trace()[from..].iter().any(reads),
+            "the start does not say the word after {after}"
+        );
         assert_ne!(
             leader, gone,
             "nobody is elected after {after}: the store has no vote"
@@ -2785,4 +2791,82 @@ fn a_real_leader_stops_the_stream_of_a_change_that_it_gives_up() {
         deleted(&held_records).is_none_or(|at| at > ended + resend),
         "the leader that waits on still reads it"
     );
+}
+
+/// A crash can come between the word on the disk and its line in the trace. Then the store votes after its next start, and
+/// nothing in the trace has told it that it may, unless the start says the word that it read.
+// D-316
+#[test]
+fn a_start_says_the_word_that_a_crash_cut_from_the_trace() {
+    struct Ran {
+        victim: u64,
+        trace: Vec<TraceRecord>,
+        /// The first record after the crash.
+        after: usize,
+    }
+    // One seed, over and over. The rebuilt server crashes at `at` and starts again, and the leader goes for good.
+    let run = |at: Option<Instant>| {
+        let mut sim = Sim::new(SimConfig::new(5));
+        let servers: Vec<NodeId> = (0..3).map(|_| sim.add_node()).collect();
+        let node_of = |id: u64| servers[usize::try_from(id - 1).unwrap()];
+        let config = |id| {
+            let mut config = node_config(id, &[1, 2, 3]);
+            config.raft.names_stores = true;
+            config.raft.rebuilt_stores_vote = true;
+            config
+        };
+        for id in 1..=3 {
+            spawn_server(&sim, node_of(id), config(id));
+        }
+        sim.run_for(Duration::from_millis(500));
+        let leader = last_leader(&sim);
+        let victim = (1..=3).find(|&id| id != leader).expect("a follower");
+        sim.crash(node_of(victim));
+        sim.restart(node_of(victim));
+        on_node(&mut sim, node_of(victim), |env| {
+            Box::pin(async move {
+                let lost = mark_store_lost(&env, Path::new(DIR), "its disk lost writes");
+                lost.await.unwrap();
+            })
+        });
+        spawn_server(&sim, node_of(victim), config(victim));
+        let left = at.map(|at| at.duration_since(sim.now()));
+        sim.run_for(left.unwrap_or(Duration::from_secs(1)));
+        let after = sim.trace().len();
+        if at.is_some() {
+            sim.crash(node_of(leader));
+            sim.crash(node_of(victim));
+            sim.restart(node_of(victim));
+            spawn_server(&sim, node_of(victim), config(victim));
+            sim.run_for(Duration::from_secs(2));
+        }
+        let trace = sim.trace();
+        Ran {
+            victim,
+            trace,
+            after,
+        }
+    };
+    let says = |ran: &Ran, read: bool| {
+        let word = |r: &&TraceRecord| matches!(r.event, TraceEvent::RaftVotesAgain { server, restored, .. } if server == ran.victim && restored == read);
+        ran.trace.iter().find(word).cloned()
+    };
+    let whole = run(None);
+    let said = says(&whole, false).expect("the store is told").at;
+    // The leader is gone, so whoever is elected has the vote of the rebuilt store. It has it by a word that is not there.
+    let mut earlier = (1..=200).map(|n| run(Some(said - Duration::from_micros(10) * n)));
+    let led = |r: &TraceRecord| matches!(r.event, TraceEvent::RaftLeader { .. });
+    let cut =
+        earlier.find(|ran| says(ran, false).is_none() && ran.trace[ran.after..].iter().any(led));
+    let cut = cut.expect("no crash came between the word on the disk and its line");
+    let events: Vec<TraceEvent> = cut.trace.iter().map(|r| r.event.clone()).collect();
+    invariants::no_vote_after_a_loss(&events).unwrap();
+    invariants::votes_again_behind_a_fence(&events).unwrap();
+    invariants::settled_once(&events).unwrap();
+    // The index is the one that the leader's word would have named.
+    let index = |record: Option<TraceRecord>| match record.map(|record| record.event) {
+        Some(TraceEvent::RaftVotesAgain { last_index, .. }) => Some(last_index),
+        _ => None,
+    };
+    assert_eq!(index(says(&cut, true)), index(says(&whole, false)));
 }

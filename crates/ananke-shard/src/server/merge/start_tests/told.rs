@@ -56,17 +56,51 @@ fn a_start_gives_the_vote_back_to_a_store_that_was_told() {
             matches!(event, TraceEvent::RaftLeader { range, .. } if *range == L.get())
         };
         let trace = sim.trace();
+        // What the start of node 1 says right after it has said where L stands.
+        let mut of_1 = trace[down..]
+            .iter()
+            .filter(|record| record.node == Some(nodes[0]));
+        let stands = |record: &&TraceRecord| {
+            let event = &record.event;
+            matches!(event, TraceEvent::RaftRecovered { range, .. } if *range == L.get())
+        };
+        let word = match of_1.by_ref().find(stands).and(of_1.next()) {
+            Some(TraceRecord {
+                event:
+                    TraceEvent::RaftVotesAgain {
+                        server: 1,
+                        range,
+                        last_index,
+                        restored: true,
+                        ..
+                    },
+                ..
+            }) if *range == L.get() => Some(*last_index),
+            _ => None,
+        };
+        let events = trace[down..].iter().map(|record| &record.event);
+        let asked = ananke_raft::invariants::votes_again_behind_a_fence(events);
         (
-            trace[..down].iter().any(leads),
-            trace[down..].iter().any(leads),
+            (
+                trace[..down].iter().any(leads),
+                trace[down..].iter().any(leads),
+            ),
+            word,
+            asked,
         )
     };
-    let told = led(true);
+    let (told, word, asked) = led(true);
     assert_eq!(
         told,
         (true, true),
         "L's leaders beside a store that was told"
     );
-    let untold = led(false);
+    assert_eq!(word, Some(1), "the word that the start read");
+    // This test made the word up, and no leader has raised a fence for it.
+    let why = asked.expect_err("a word that nobody said");
+    let words = "by the word on its disk, and no fence stands behind its loss";
+    assert!(why.ends_with(words), "{why}");
+    let (untold, word, asked) = led(false);
     assert_eq!(untold, (true, false), "L's leaders beside one that was not");
+    assert_eq!((word, asked), (None, Ok(())));
 }

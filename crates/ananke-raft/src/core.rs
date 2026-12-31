@@ -4977,6 +4977,7 @@ impl Raft {
                 range: self.config.range,
                 term: self.term,
                 last_index: self.last_index(),
+                restored: false,
             });
         }
     }

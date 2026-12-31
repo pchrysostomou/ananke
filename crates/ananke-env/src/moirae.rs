@@ -1524,6 +1524,7 @@ fn convert(
             range,
             term,
             last_index,
+            restored,
         } => log(
             "ananke.raft.votes-again",
             Some(Json::obj(vec![
@@ -1531,6 +1532,7 @@ fn convert(
                 ("range", int(*range)),
                 ("term", int(*term)),
                 ("last_index", int(*last_index)),
+                ("restored", Json::Bool(*restored)),
             ])),
         ),
         // D-043: snapshot versions and the streams pinned to them.

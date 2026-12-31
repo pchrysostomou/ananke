@@ -635,6 +635,7 @@ fn a_node_whose_rebuilt_stores_vote_again_counts_from_the_word_of_the_last() {
         range,
         term: 2,
         last_index: 9,
+        restored: false,
     };
     let lost = || TraceEvent::RaftRefused {
         server: 4,
@@ -864,6 +865,7 @@ fn the_check_agrees_with_the_second_reading_on_any_records() {
                         range,
                         term,
                         last_index,
+                        restored: false,
                     };
                     (word, None)
                 }
