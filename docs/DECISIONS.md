@@ -54843,7 +54843,8 @@ may run on, and with that node it is a majority. What keeps them apart, and how 
   node asks. A store 0 is never taken, since `NODE` cannot say it.
 - *Two stores under one count* are not to be. The node keeps its own and says so once in its log (`NodeTwoStores`). It
   does the same where a list has a higher count for the node's own number, and takes nothing of that list.
-- *Written first, used after.* A new list wakes the task that writes `NODE`. Until it is written the old one holds.
+- *Written first, used after.* A new list wakes the task that writes `NODE`. Until it is written the old one holds, for
+  a crash would take the new one back and leave what was said by it.
 - *A new store has nothing of the old one's.* It is where the file has it until it is heard, and it gets neither the old
   one's start nor its place. Where the old store answers there, nothing is sent to the new one until it is heard.
 - *An asking goes on until the answer comes by the asker's own list,* once a second for each address. Who answers by the
@@ -54866,21 +54867,20 @@ may run on, and with that node it is a majority. What keeps them apart, and how 
   packet has the counts that its sender has on its disk, no list goes back, and no store off the list is heard.
 - *Four broken nodes.* On each seed the course catches `CountsNotCompared`, `ListUsedBeforeWritten` and
   `LowerCountWins`. `ListFromAnyHere` it does not catch, since the lists only grow: a unit test does.
-- *A second course* (`names::newcomer`). The second store comes at an address that only its own file has, the two others
-  go by the old list, and one of them crashes about when it writes that address. Each hears the second store 1.1 s after
-  that store's start, or its own, at most. Where any answer ends the asking (`AnyAnswerEnds`), one of them never does on
-  135 of 200 seeds, and where the answer comes before the write (`AnswersBeforeKept`), on 18.
+- *A second course* (`names::newcomer`). The second store comes at an address that only its own file has, the others go
+  by the old list, and one crashes about when it writes it. Each hears the store at most 1.1 s after its start or their
+  own. Where any answer ends the asking (`AnyAnswerEnds`), one never does on 135 of 200 seeds, and where the answer
+  comes before the write (`AnswersBeforeKept`), on 18. It asks for that one from 100 seeds on, a unit test always.
 - Both are green on 1,000 seeds, with `founding` and `disks` on 100 and all tests of the two crates (run 53009891176).
   Nothing in them replaces a store: the scenario writes the second store's disk.
 - Planted faults were red at their own words, but for one that changed nothing, beside green controls (runs 52985411483,
   52987991693, 52995137713, 52995069226, 52989578567, 52990601610, 53009751631 and 53009820676).
-- *The night.* The first course took 530.29 s beside 287.09 s of the reference (run 53000522321): weight 1897.4. All
-  rows of shards 1 to 26 were divided again, since one would have been the heaviest.
+- *The night.* The courses took 373.06 s and 113.47 s beside 201.05 s of the reference (run 53014957005). One would have
+  made a shard the heaviest, so all rows of shards 1 to 26 were divided again.
 
 **Open.** What a node took from the old store before it wrote the list counts as said before. The two that stay are then
 needed for each majority until the second store's loss is settled, since its replicas are silent. Nothing here checks
-that silence. Two stores of a node beyond the three are both heard, in turn, and no log says so. No command adds one
-yet.
+that. Two stores of a node beyond the three are both heard, in turn, and no log says so. No command adds one yet.
 
 **Beside it.** Two texts are mended, each with a test: where a re-seed's new engine takes no mark, and where an engine's
 directory cannot be read. The test `a_node_warns_each_time_that_it_founds_a_store` went with D-310.

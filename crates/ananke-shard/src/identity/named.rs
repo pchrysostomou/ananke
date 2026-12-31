@@ -179,7 +179,7 @@ pub struct Book {
     /// Where the last packet of each of the others came from, and of which start of it.
     // D-311
     news: BTreeMap<u64, (SocketAddr, Run)>,
-    /// The others that this node asks where they are: each at a start, until it has answered.
+    /// The others that this node asks where they are: each at a start, until it has answered by the same list.
     asks: BTreeSet<u64>,
     /// Those that were thought to be where another node has answered, with the place and that one.
     elsewhere: Vec<(u64, SocketAddr, u64)>,
@@ -515,8 +515,8 @@ impl Book {
     }
 
     /// Where this node asks now who is there, once a second at most, and under which number: for each of the
-    /// others that has not answered yet at the place where it was last, and at the one of the configuration,
-    /// and wherever a packet came from that gives a doubt.
+    /// others that has not answered yet by the same list, at the place where it was last and at the one of the
+    /// configuration, and wherever a packet came from that gives a doubt.
     // D-311
     pub fn questions(&mut self, now: Instant) -> Vec<(SocketAddr, u64)> {
         let mut all = std::mem::take(&mut self.doubts);
@@ -1012,7 +1012,7 @@ impl<E: Environment> Named<E> {
         }
     }
 
-    /// Asks where the others are that have not answered yet ([`Book::questions`]).
+    /// Asks where the others are that have not answered yet by the same list ([`Book::questions`]).
     // D-311
     pub(super) async fn asks(&self) {
         let Speaks::Node(book) = &self.speaks else {
