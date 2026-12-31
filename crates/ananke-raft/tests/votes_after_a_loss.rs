@@ -1,5 +1,5 @@
-//! When a store that was built after a loss votes again (D-315): a model that tries every order of
-//! events of a small group. `docs/VOTES_AFTER_A_LOSS.md` has the rule and its proof.
+//! When a store that was built after a loss votes again (D-315): a model that searches the orders
+//! of events of a small group. `docs/VOTES_AFTER_A_LOSS.md` has the rule and its proof.
 //!
 //! **A state** is what each server holds: the number of its store, its term, its vote, whether it
 //! stands or leads, whether it carries the mark, and its log, an entry as the term that appended it.
@@ -1038,7 +1038,7 @@ impl Model {
         s
     }
 
-    /// Tries every order from `start`, the shorter ones first, until one is wrong or none is left.
+    /// Tries the orders from `start`, the shorter ones first, until one is wrong or none is left.
     fn search(&self, start: &State) -> Found {
         let (mut level, mut next, mut list) = (Vec::new(), Vec::new(), Vec::new());
         self.pack(start, &mut level);
@@ -1148,7 +1148,7 @@ impl Model {
 struct Found {
     states: usize,
     depth: usize,
-    /// What is wrong at the end of the course, and nothing where every order was tried.
+    /// What is wrong at the end of the course, and nothing where none was left.
     wrong: Option<Wrong>,
     course: Vec<Act>,
 }
@@ -1223,7 +1223,7 @@ fn seeds() -> u64 {
     seeds.map_or(20, |seeds| seeds.parse().expect("ANANKE_SEEDS is a number"))
 }
 
-/// The whole rule on a group: every order is tried and none is wrong. There are this many states: a
+/// The whole rule on a group: no order that is tried is wrong. There are this many states: a
 /// search that leaves something out comes to another number.
 fn holds(model: Model, states: usize) {
     let found = model.report(&[]);

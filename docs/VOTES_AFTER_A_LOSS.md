@@ -51,7 +51,8 @@ one of T' itself, which is an entry of N'.
 *A for T'.* Suppose N lacks entries that lower terms committed. Take as E the one **committed first
 in time**, by L in T. If E's configuration were neither N's nor its neighbour, N would lack a
 configuration that was committed earlier, or have one that only a log with E can have. So the
-majority that E was counted on and N's votes share a server X. It counted with store a and voted with store v.
+majority that E was counted on and N's votes share a server X. It counted with store a and voted
+with store v.
 - *a = v.* As in Raft: X had E when it voted, N's log is as new, and its last entry comes from a
   leader that has E.
 - *a > v, the vote came from an earlier store.* L counted a, so a's fence was committed before E: by
@@ -66,10 +67,10 @@ majority that E was counted on and N's votes share a server X. It counted with s
   acknowledged E, so before the loss. This cannot be. So N has E. ∎
 
 *B for T'.* So N has A, and N' led T' before it. By A both have every configuration committed below
-T', so theirs are the same or neighbours, and a server X voted for both. One store votes for one server in a term. If N
-and N' are two stores of one server, or X's votes are from two, take the later store and its fence
-F, committed in a term W < T'. The other candidate stood before the loss, so without F. By A it has
-F. ∎
+T', so theirs are the same or neighbours, and a server X voted for both. One store votes for one
+server in a term. If N and N' are two stores of one server, or X's votes are from two, take the
+later store and its fence F, committed in a term W < T'. The other candidate stood before the loss,
+so without F. By A it has F. ∎
 
 **Reads.** L of term T confirms a read with a majority of answers of its term. Suppose that leaders
 of later terms won before the read, and let N be the one of the lowest such term. By A it has each

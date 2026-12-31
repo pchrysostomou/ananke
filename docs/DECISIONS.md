@@ -55122,7 +55122,7 @@ do the two do?
 without a majority, and nobody with the new list hears it. That follows from the rule; no run shows it. No command
 replaces a store yet.
 
-## D-321 — A model tries every order around a store that votes again, and real cores play its shortest faults
+## D-321 — A model searches the orders around a store that votes again, and real cores play its shortest faults
 
 **Decided 2027-01-01**, for the program that runs real nodes (D-292). It changes no line of the product.
 
@@ -55134,8 +55134,7 @@ and what says that it is about the code?
 
 1. *The document.* `docs/VOTES_AFTER_A_LOSS.md` has the rule by itself, the proof for the rule as it is built, what goes
    wrong without each part, and what is held by reading alone. The proof covers any number of servers, terms, losses and
-   changes. It says too that a placeholder votes where its engine never held the range and no re-seed built it (D-251):
-   it is then the first store with an empty log.
+   changes.
 2. *The model.* `crates/ananke-raft/tests/votes_after_a_loss.rs` searches the orders of events of a small group. It has
    one thread and no clock, and nothing in it is random. The whole rule holds, and without any one of nine parts the
    test finds what goes wrong. The number of states is asserted, so that a search that leaves more out is seen.
@@ -55144,16 +55143,17 @@ and what says that it is about the code?
    are compared with the model's. Five parts are played there; five courses are in `sim/cores/tests/votes_again.rs`
    already, by hand.
 
-**What the model leaves out.** Orders where another one that it tries does no less, by six reductions: a loss, a word and
-an entry wait until somebody can tell, who stands waits until it has won, and what nobody can ask for any more is
-forgotten. The test compares it with a search without them, for eleven rules on seven sizes, two of them below 1,000
-seeds: at most three servers with two terms and three entries, or three terms and two, and four servers with two
-entries. It asks whether something is wrong, not what. The slow answer has a comparison of its own. Beside the test the
-whole rule held without any reduction on three servers (22,075,053 states) and beside the change (76,457,976; runs
-53053139982 and 53054569174). The model has no time, snapshots, splits, merges, placeholders that become replicas or
-third loss, and no start without a loss, which by reading adds nothing: all but the role is on the disk. Its one change
-of the voters waits only for the commit of the last configuration, the code for more (D-231, D-317): so for this change
-and size it allows what the code allows and more. It has no switch for D-317.
+**What the model leaves out.** Time, snapshots, splits, merges, placeholders that become replicas, a third loss, and a
+start without a loss, which by reading adds nothing: all but the role is on the disk. Its one change of the voters waits
+only for the commit of the last configuration, the code for more (D-231, D-317). So for this change and at this size it
+allows what the code allows and more. It has no switch for D-317.
+
+**What the search leaves out.** Orders where another one that it tries does no less: a loss, a word and an entry wait
+until somebody can tell, who stands waits until it has won, and what nobody can ask for any more is forgotten. A test
+compares it with a search that leaves nothing out, for eleven rules on seven sizes (at most 3 servers with 2 terms and 3
+entries or 3 and 2, or 4 servers with 2 and 2; two of the sizes below 1,000 seeds), and from the course of the slow
+answer. It asks whether something is wrong, not what. Without any reduction the whole rule also held at the first size
+below (22,075,053 states) and beside the change (76,457,976), in runs 53053139982 and 53054569174.
 
 **Measured** (run 53054569174; the whole rule, one thread, the sweep profile):
 
@@ -55165,22 +55165,21 @@ and size it allows what the code allows and more. It has no switch for D-317.
 | 5 servers, 2 terms, 3 entries, 2 losses | 32,097,402 | 211.1 s | 1,786 MB |
 
 The last three run from 1,000 seeds on. The first runs at the gate, and not at CI's 100 seeds, whose shard builds
-without optimization: the gate runs it on the same head. The whole binary takes 14 s at 20 seeds and 281 s at 1,000 in
-the sweep profile, and 41 s at 100 seeds without optimization (run 53050526687). Without optimization and at 20 seeds,
-as the night's run of that build has it, it took 269 s before the cores were in it (run 53048226333).
+without optimization. The whole binary takes 17 s at 20 seeds and 256 s at 1,000, and without optimization 71 s at 100
+seeds and 240 s at 20, as the night's run of that build has it (run 53056050732).
 
-**Shown red** (run 53049482276, beside a green control). In the model: a marked store that votes, the fence asked where
-the rule leaves it out, and a reduction that never loses a store. In the core: a marked store that votes, a rebuilt
-store that counts at once, and a word that is taken for another store. In the driver: a store that is not lost.
+**Shown red** beside green controls. In the model: a marked store that votes, the fence asked where the rule leaves it
+out, and four faults of the reduced search: no store lost, no entry before a loss, the slow answer dropped, the fence
+asked where the full search does not. In the driver: a store that is not lost (runs 53056089353 and 53056050732). In the
+core (run 53049482276): a marked store that votes, a rebuilt store that counts at once, a word taken for another store.
 
-**Two things that the runs showed.**
-- *The word for another store breaks one act earlier on the cores than in the model.* The leader asks whether the store
-  that it names holds the fence, and the store that takes the word does not look into its own log. So the third store
-  takes it with an empty log. With the number in the word it cannot.
-- *The trial's model had counted 12,575,511 and 31,320,603 states* where this one counts 12,575,677 and 31,321,768. From
-  four servers on a state can count twice, where two servers look alike to the hash that orders them and are not. With
-  all orders of such servers tried, the count is 12,574,881 and 31,313,257 under two hashes, and without that it changes
-  with the hash (run 53048226333). That the trial's numbers differ for this reason was not run.
+**What the runs showed.**
+- *The word for another store breaks one act earlier on the cores than in the model.* The store that takes it does not
+  look into its own log, so the third one takes it with an empty log. With the number in the word it cannot.
+- *An order was missing.* An entry that was under way when its leader lost its store was never taken after the loss.
+  With it the first size has 3,833,964 states for 2,971,334, and none is wrong. No course of a broken rule changed.
+- *From four servers on the count hangs on the hash that orders them,* since one state can count twice. With all orders
+  of like servers tried it is 14,427,119 and 32,088,891 under two hashes (run 53056050732).
 
 **Not decided here.** What the core does where a number is drawn twice. The proof takes it that none is.
 
