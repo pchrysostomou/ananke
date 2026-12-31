@@ -416,7 +416,7 @@ impl Message {
     /// This append with the word that a loss is settled, for the store `store` alone. Any other message is what
     /// it was.
     // D-312
-    pub(crate) fn to_store(self, store: Incarnation) -> Self {
+    pub(crate) fn for_store(self, store: Incarnation) -> Self {
         match self {
             Message::AppendEntries {
                 term,

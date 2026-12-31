@@ -4328,7 +4328,7 @@ impl Raft {
             .filter(|_| settled && self.config.names_stores)
             .map(Incarnation);
         let named = |message: Message| match store {
-            Some(store) => message.to_store(store),
+            Some(store) => message.for_store(store),
             None => message,
         };
         if progress.installing || self.waits_for_a_copy(progress) {
