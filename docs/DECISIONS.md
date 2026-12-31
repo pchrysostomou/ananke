@@ -54593,10 +54593,8 @@ a person say that a cluster begins, and what does a client hear from a node with
   comes meanwhile is not written to. Every other state ends the start with a code and words, and is left as it is: 11 no
   directory, 12 taken, 13 no room, 14 founded with another `[cluster]`, 15 not this node's or not whole, 17 written by a
   later version. No text tells a person to empty or to delete anything.
-- *`[cluster]` in `NODE`* is the three numbers and the first ranges, and no address. So a node may move to another
-  address, and 14 means what it says.
-- *One socket* serves the waiting node and then its server, so no packet is lost between the two and no other process
-  gets the address.
+- *`[cluster]` in `NODE`* is the three numbers and the first ranges, and no address, so a node may move to another one.
+- *One socket* serves the waiting node and then its server, so no packet is lost between the two.
 - *The ballast* is made once this process has become a member. A waiting node makes none.
 - *`ananke-server init --config FILE`* gives the order to the node of the file and says each second for whom that waits.
   It ends with 0 once the node is a member, also where it was one before, with 1 where the node refuses for good, and
@@ -54609,7 +54607,8 @@ a person say that a cluster begins, and what does a client hear from a node with
   node says that of itself alone, so the client asks the next one and forgets that this one leads. A read, and a write
   that no node has taken, end as *not done* (3). Of the two reasons another cluster stays, since only a person corrects
   an address. A write that was sent stays open until the patience ends and is then *unknown* (4): another node can have
-  it, or a late packet still bring it. It is not sent again.
+  it, or a late packet still bring it. It is not sent again. A node that does not lead and names itself has another
+  node's address in the client's list, so the client asks the next one.
 
 **What the design did not have.**
 - *The client's care.* The design let such a refusal end a write as not done. That would be wrong where the write had
@@ -54624,8 +54623,10 @@ a person say that a cluster begins, and what does a client hear from a node with
   an empty disk waits, has no vote and leaves nothing but its lock there, and a client that asks it alone is told so.
   With its own disk it goes on (runs 52833053464, 52835921538).
 - *Planted faults* are red at their words beside a green control: four of the start (run 52824518648), six of `init`
-  (run 52830972809), eight of the client (runs 52829431173, 52835921538, 52836755389), and nine behind the tests by
-  processes.
+  (run 52830972809), nine of the client (runs 52829431173, 52835921538, 52836755389, 52844565995), four of what a first
+  review found (run 52840460393), and nine behind the tests by processes.
+- *D-309's scenario* waits, where it cuts a first member off, until no packet from before the cut is under way. On one
+  socket that member still speaks, and on 2 of 1,000 seeds its word came later (runs 52840645600, 52845963185).
 
 *No check got weaker.* Tests that founded by a mere start give the order now. A start writes `NODE` first, so a
 directory without the right to write no longer reaches a new engine. That test cuts the engine off by the length of its
