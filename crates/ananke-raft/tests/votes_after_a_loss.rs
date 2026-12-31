@@ -16,7 +16,8 @@
 //! 2. The word is taken just before the first act that needs it, one that leads to a later term. In
 //!    its own term it changes nothing, since the fence is committed and the mark counts as much. A
 //!    rule that lets a store vote there is tried there too.
-//! 3. An entry is appended just before somebody takes it, or before its leader leaves its office.
+//! 3. An entry is appended just before somebody takes it, or before its leader leaves its office: for
+//!    a later term, or because it loses its store.
 //! 4. A server acknowledges all of the leader's log that it has, and never less.
 //! 5. Who stands waits until it has won. Where it fails, whoever voted for it is in a lower term
 //!    without its standing and can do more. So at most two stand in a term, and a state in which one
@@ -24,7 +25,8 @@
 //! 6. A fence whose store is lost or was told is an entry like any other, and of a leader that is
 //!    replaced nobody asks more than which words it can have said.
 //!
-//! `the_reductions_hide_no_fault` compares the search with them and without them.
+//! `the_reductions_hide_no_fault` compares the search with them and without them on small groups, and
+//! asks whether something is wrong, not what.
 
 use std::fmt;
 
@@ -713,13 +715,21 @@ impl Model {
                 push(step, z);
             }
         });
-        if self.lean && a.role == LEADS && s.in_office(a.term as usize) {
-            let (mut z, mut step) = (*s, pre);
-            while z.office[a.term as usize].len < self.entries {
-                z = z.append(a.term as usize, PLAIN);
-                step = step.then(Act::Entry(x, a.term));
-                self.acts(&z, x, step, a.term + 1, push);
-            }
+        self.under_way(s, x, pre, |z, step| self.acts(z, x, step, a.term + 1, push));
+    }
+
+    /// With [`Model::lean`] a leader appends what nobody has taken just before it leaves its office:
+    /// calls `f` with one such entry, with two, and on until its log is full.
+    fn under_way(&self, s: &State, x: usize, pre: Step, mut f: impl FnMut(&State, Step)) {
+        let a = s.server[x];
+        if !self.lean || a.role != LEADS || !s.in_office(a.term as usize) {
+            return;
+        }
+        let (mut z, mut step) = (*s, pre);
+        while z.office[a.term as usize].len < self.entries {
+            z = z.append(a.term as usize, PLAIN);
+            step = step.then(Act::Entry(x, a.term));
+            f(&z, step);
         }
     }
 
@@ -735,12 +745,16 @@ impl Model {
         for x in 0..self.servers {
             self.own(s, x, NOTHING, &mut push);
             if self.may_lose(s, x) {
-                let (step, z) = (NOTHING.then(Act::Lose(x)), self.lose(s, x));
-                if self.lean && self.rule.bound {
-                    self.own(&z, x, step, &mut push);
-                } else {
-                    push(step, z);
-                }
+                let mut lose = |s: &State, pre: Step| {
+                    let (step, z) = (pre.then(Act::Lose(x)), self.lose(s, x));
+                    if self.lean && self.rule.bound {
+                        self.own(&z, x, step, &mut push);
+                    } else {
+                        push(step, z);
+                    }
+                };
+                lose(s, NOTHING);
+                self.under_way(s, x, NOTHING, lose);
             }
         }
         for t in 1..=self.terms as usize {
@@ -843,10 +857,8 @@ impl Model {
 
     /// Orders the servers by what they hold, so that states that differ only in names are one state.
     /// Where two servers look alike here and are not, one state can count twice. That costs time and
-    /// hides nothing. So from four servers on the number of states hangs on the hash as well: beside a
-    /// change it is 12,575,677 here and 12,575,607 with another hash, and 12,574,881 with both where all
-    /// orders of servers that look alike are tried; on five servers 31,321,768, 31,321,798 and
-    /// 31,313,257 (run 53048226333). The servers that a change takes out and in keep their places.
+    /// hides nothing. So from four servers on the number of states hangs on the hash as well: D-321 has
+    /// how much. The servers that a change takes out and in keep their places.
     #[expect(
         clippy::needless_range_loop,
         reason = "a server is its number in every array"
@@ -1235,13 +1247,20 @@ const CHANGE: Model = Model {
     ..THREE
 };
 
+/// Five servers and two terms.
+const FIVE: Model = Model {
+    servers: 5,
+    terms: 2,
+    ..THREE
+};
+
 #[test]
 fn the_rule_holds_on_three_servers() {
-    holds(Model { losses: 1, ..THREE }, 234_586);
-    holds(Model { terms: 2, ..THREE }, 114_844);
-    // CI's shard without optimization takes 152 s for this one, and its gate 13 s on the same head.
+    holds(Model { losses: 1, ..THREE }, 295_779);
+    holds(Model { terms: 2, ..THREE }, 149_986);
+    // CI's shard without optimization takes 256 s for this one, and its gate 21 s on the same head.
     if seeds() != 100 {
-        holds(THREE, 2_971_334);
+        holds(THREE, 3_833_964);
     }
 }
 
@@ -1253,7 +1272,7 @@ fn the_rule_holds_with_four_entries() {
                 entries: 4,
                 ..THREE
             },
-            14_749_006,
+            20_774_487,
         );
     }
 }
@@ -1261,19 +1280,14 @@ fn the_rule_holds_with_four_entries() {
 #[test]
 fn the_rule_holds_beside_a_change_of_the_voters() {
     if at_night() {
-        holds(CHANGE, 12_575_677);
+        holds(CHANGE, 14_427_915);
     }
 }
 
 #[test]
 fn the_rule_holds_on_five_servers() {
     if at_night() {
-        let five = Model {
-            servers: 5,
-            terms: 2,
-            ..THREE
-        };
-        holds(five, 31_321_768);
+        holds(FIVE, 32_097_402);
     }
 }
 
@@ -1395,12 +1409,7 @@ const SLOW_ANSWER: [Act; 19] = [
 /// none. So both rules go on from the same course.
 #[test]
 fn an_answer_for_a_lost_store_makes_a_leader_that_lacks_an_entry() {
-    let five = Model {
-        servers: 5,
-        terms: 2,
-        ..THREE
-    };
-    let found = five.report(&SLOW_ANSWER);
+    let found = FIVE.report(&SLOW_ANSWER);
     assert_eq!((found.wrong, found.states), (None, 7_558));
     let rule = Rule {
         bound: false,
@@ -1409,7 +1418,7 @@ fn an_answer_for_a_lost_store_makes_a_leader_that_lacks_an_entry() {
     let loose = Model {
         rule,
         reads: false,
-        ..five
+        ..FIVE
     };
     assert_eq!(
         loose.report(&SLOW_ANSWER).wrong,
@@ -1417,7 +1426,29 @@ fn an_answer_for_a_lost_store_makes_a_leader_that_lacks_an_entry() {
     );
 }
 
-/// What [`Model::lean`] leaves out hides no fault: with it and without it each rule comes to the same.
+/// Searches from the end of a course with [`Model::lean`] and without it: both come to something
+/// wrong, or neither does.
+fn compare(lean: Model, start: &[Act]) {
+    let all = Model {
+        lean: false,
+        ..lean
+    };
+    let (short, long) = (lean.report(start), all.report(start));
+    assert_eq!(
+        short.wrong.is_some(),
+        long.wrong.is_some(),
+        "hidden: {lean:?}"
+    );
+}
+
+/// What [`Model::lean`] leaves out hides no fault: with it and without it each rule comes to
+/// something wrong, or neither does. That both come to the same fault is not asked.
+///
+/// The sizes show nothing for two of the rules, since neither search comes to a fault there: an
+/// answer that is not bound, and a store that is told without its fence and votes in later terms
+/// alone. So the first is compared from the course of the slow answer, and the second beside the
+/// change of the voters. That one takes four million states and runs from a thousand seeds on: below
+/// that the comparison shows nothing for it.
 #[test]
 fn the_reductions_hide_no_fault() {
     let mut sizes = vec![(3, 2, 2, 1, 0), (3, 2, 2, 2, 0)];
@@ -1486,19 +1517,26 @@ fn the_reductions_hide_no_fault() {
                 reads: true,
                 lean: true,
             };
-            let (short, long) = (
-                lean.report(&[]),
-                Model {
-                    lean: false,
-                    ..lean
-                }
-                .report(&[]),
-            );
-            assert_eq!(
-                short.wrong.is_some(),
-                long.wrong.is_some(),
-                "hidden: {lean:?}"
-            );
+            compare(lean, &[]);
         }
+    }
+    compare(FIVE, &SLOW_ANSWER);
+    let rule = Rule {
+        bound: false,
+        ..WHOLE
+    };
+    let loose = Model {
+        rule,
+        reads: false,
+        ..FIVE
+    };
+    compare(loose, &SLOW_ANSWER);
+    if at_night() {
+        let rule = Rule {
+            holds: false,
+            above: true,
+            ..WHOLE
+        };
+        compare(Model { rule, ..CHANGE }, &[]);
     }
 }
