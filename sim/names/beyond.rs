@@ -241,7 +241,9 @@ pub fn replaced_beside_a_fourth(seed: u64, rules: Variant) -> Option<(u64, Vec<u
     let (at, mut config) = cluster.node(3);
     cluster.sim.crash(at);
     config.listen = server_addr(13);
-    config.servers.insert(ServerId(3), server_addr(13));
+    for (_, there) in config.servers.iter_mut().filter(|(id, _)| id.0 == 3) {
+        *there = server_addr(13);
+    }
     let new = cluster.sim.add_node();
     let env = cluster.sim.env(new);
     let mark = cluster.sim.trace_len();
