@@ -20,9 +20,10 @@ use crate::node::both;
 use crate::order::{self, Asks, DONE, Orders, REFUSED};
 
 /// What the program's help says of the exit codes.
-pub const EXIT_CODES: &str = "Exit codes: 0 the node is settled, so another disk may be replaced now, 1 it \
-                              refuses, 3 it said nothing new for as long as --patience, 10 the file is not \
-                              right, 20 the address of --bind cannot be used";
+pub const EXIT_CODES: &str = "Exit codes: 0 this node is settled, 1 it refuses, 3 it said nothing new for as long \
+                              as --patience, 10 the file is not right, 20 the address of --bind cannot be used. \
+                              This node does not know how the others are: another disk may be replaced once this \
+                              command has ended with 0 at the machine of the node that was replaced last";
 
 /// What the program's help says of `--disk-is-gone`.
 pub const DISK_IS_GONE: &str = "The lost disk is gone for good, and its node takes its place also beside one that \
@@ -59,6 +60,10 @@ struct Replace {
     /// Whether the node has said that it has its place. From then on it answers each question and says nothing by
     /// itself.
     member: bool,
+    /// Whether the node has said what only one with a new disk says: that it takes its place, or that it is not
+    /// settled yet. One that has lost nothing is settled as well and does not know how the others are, so without
+    /// this its 0 is no word for the next disk.
+    on_its_way: bool,
 }
 
 impl Orders for Replace {
@@ -78,6 +83,11 @@ impl Orders for Replace {
 
     fn hears(&mut self, told: &Told, first: bool) -> (Option<u8>, String) {
         let means = self.means(told, first);
+        self.on_its_way |= match *told {
+            Told::Replaces(..) => true,
+            Told::Unsettled(ranges) => ranges.is_some_and(|ranges| ranges > 0),
+            _ => false,
+        };
         match *told {
             Told::Replaces(begun, _) => self.begun |= begun,
             Told::Member(..) | Told::Unsettled(_) => self.member = true,
@@ -120,6 +130,7 @@ impl Replace {
             question,
             begun: false,
             member: false,
+            on_its_way: false,
         }
     }
 
@@ -193,7 +204,14 @@ impl Replace {
                 };
                 let count = match ranges {
                     None => "does not know yet in how many ranges it waits for its word".to_owned(),
-                    Some(0) => "is settled: another disk may be replaced now".to_owned(),
+                    Some(0) if self.on_its_way => {
+                        "is settled: another disk may be replaced now".to_owned()
+                    }
+                    Some(0) => "is settled, and does not know how the others are. Another disk may be replaced \
+                                only once the node that was replaced last says at its own machine that it is \
+                                settled. To ask it, type there: ananke-server replace NUMBER --config FILE, with \
+                                its number and its file"
+                        .to_owned(),
                     Some(1) => "waits for its word in 1 range".to_owned(),
                     Some(ranges) => format!("waits for its word in {ranges} ranges"),
                 };

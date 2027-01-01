@@ -277,10 +277,12 @@ mod tests {
         for word in [
             "--disk-is-gone The lost disk is gone for good",
             "is not settled stand still for good then, and only a backup brings them back",
-            "0 the node is settled, so another disk may be replaced now",
+            "0 this node is settled, 1 it refuses",
+            "once this command has ended with 0 at the machine of the node that was replaced last",
         ] {
             assert!(help.contains(word), "{word}: {help}");
         }
+        assert!(!help.contains("may be replaced now"), "{help}");
     }
 
     #[test]

@@ -327,6 +327,16 @@ fn with_two_disks_gone_nobody_hears_a_wrong_answer() {
     let mut cluster = Cluster::new("");
     cluster.put("before", 3);
     third_has_its_place_and_nothing_in_it(&mut cluster);
+    // Node 1 has lost nothing. It says so, and its word is none for the disk of node 2.
+    let healthy = [
+        "this command has changed nothing",
+        "node 1 is settled, and does not know how the others are",
+        "only once the node that was replaced last says at its own machine that it is settled",
+    ];
+    cluster.nodes[0].replace_and(1, &[], 0, &healthy, |said| {
+        let what = "a healthy node lets another disk go beside one that is not settled";
+        assert!(!said.contains("may be replaced now"), "{what}: {said}");
+    });
     cluster.nodes[1].loses_its_disk("kept");
     nobody_hears_an_answer(&cluster, &[1, 3], "before the order");
     let price = [

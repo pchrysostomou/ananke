@@ -157,8 +157,36 @@ fn a_replacement_is_said_from_its_first_question_to_the_last_range() {
         first = false;
     }
     // The packet that says it once can be lost.
-    let (ends, said) = self::command().hears(&Told::Unsettled(Some(0)), false);
+    let mut command = self::command();
+    command.hears(&Told::Replaces(true, None), true);
+    let (ends, said) = command.hears(&Told::Unsettled(Some(0)), false);
     assert_eq!((ends, said), (Some(DONE), format!("{placed}\n{settled}")));
+}
+
+/// A node that has lost nothing is settled, and does not know how the others are. So its 0 is the word for the next
+/// disk only where this command has seen the node on its way there, and else the command says whose word that is.
+#[test]
+fn only_a_node_that_was_seen_on_its_way_says_that_another_disk_may_go() {
+    let now = "another disk may be replaced now";
+    let whose =
+        "only once the node that was replaced last says at its own machine that it is settled";
+    for (before, on_its_way) in [
+        (None, false),
+        (Some(Told::Unsettled(None)), false),
+        (Some(Told::Member(3, 9)), false),
+        (Some(Told::Unsettled(Some(1))), true),
+        (Some(Told::Replaces(false, None)), true),
+    ] {
+        let mut command = command();
+        if let Some(told) = &before {
+            command.hears(told, true);
+        }
+        let (ends, said) = command.hears(&Told::Unsettled(Some(0)), before.is_none());
+        assert_eq!(ends, Some(DONE), "{said}");
+        let says = (said.contains(now), said.contains(whose));
+        assert_eq!(says, (on_its_way, !on_its_way), "behind {before:?}: {said}");
+        tells_nobody_to_delete(&said);
+    }
 }
 
 /// A node that has its place already, one that answers in another one's place, and one that cannot do it.
