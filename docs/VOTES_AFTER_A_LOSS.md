@@ -185,10 +185,14 @@ which the model has not.
   number durable at once. One that kept the word and lost the tail would break the rule.
 - *A replica that was collected and made again* has a new number and, on a rebuilt engine, the mark.
   The word for the one before does not fit it.
-- *That a range was made after the loss* is in no model. Generations, installs and the meta range are
-  in none of them.
-- *Merges* are in neither the proof nor the model (D-316 has them by reading), but for what they do
-  to a record of the meta range. That a number is never drawn twice is assumed.
+- *That a range was made after the loss* is searched in small worlds alone. The search asks the code
+  for the comparison of keys and generations, for what a replica and a record of the meta range
+  show, for the parts that an install writes down and for the descriptor of a merge. That all else
+  there is as in the code, and which orders it leaves out, is by reading (the head of
+  `crates/ananke-shard/src/made_after/orders.rs`).
+- *Merges* are in neither the proof of A and B nor the model of the votes (D-316 has them by
+  reading). The search for a range that was made after the loss has them. That a number is never
+  drawn twice is assumed.
 
 ## What rests on what
 
@@ -214,6 +218,17 @@ code's (D-231, D-317). For that change and at that size it allows what the code 
 has no time, no snapshots, splits, merges or placeholders that become replicas, and no more than two
 losses. It has no start without a loss either: by reading that adds nothing, since all but the role
 is on the disk.
+
+*The search for a range that was made after the loss* goes through all orders of splits, freezes,
+merges, installs, words and losses of node 3 on three nodes, and takes the one log of each range as
+given. The whole rule holds in four worlds at each tier (up to 528,082 states: three keys, two
+splits, two merges) and in six more at night (up to 21,276,740, where the two merges can be taken
+back too). Without one of its parts an order is found in which a second store votes where an earlier
+one had a vote: 4 events with a replica that has a mark, 5 without the index in the word, 5 without
+the generation, 8 where a part counts that another store wrote down, 12 with a frozen replica, and
+16 with a record of a range that gained keys. Six shortcuts are compared with a search that has none
+of them, for the whole rule and each broken one: on the smallest world at each tier, and on four
+more at night.
 
 *The real cores* play the shortest courses without the mark, without the fence,
 with the word before the commit, with the word for another store, and with a marked store that

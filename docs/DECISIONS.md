@@ -55342,10 +55342,9 @@ a node that was filled again confirms no read any more. It does so again in each
 
 **Decided 2027-01-01.**
 
-**What was wrong.** A node that had lost its store gave a mark to each range that it did not have, for good, also to one
-that was made long after the loss, and its placeholders voted for nobody. So where a second node lost its store, a range
-split off in between stood still, though one node had all its data: in the simulator on each of 1,000 seeds (run
-53167961425).
+**What was wrong.** A node that had lost its store gave a mark to each range that it did not have, also to one that was
+made after the loss, and its placeholders voted for nobody. So where a second node lost its store, a range split off in
+between stood still, though one node had all its data: in the simulator on each of 1,000 seeds (run 53167961425).
 
 **What is done.**
 - *The proof.* A rebuilt node takes a range R that it holds nothing of as any other node does, if a replica X here had
@@ -55385,12 +55384,13 @@ and comes back. Then R has to go on.
 - R stands still on each seed that comes to it with `YoungRangeMarked`, the node before, and on 79 of 150 with
   `LeaderlessRangeUntold`, where only a leader tells. `MarkedReplicaProves` (X has a mark) votes too early on 93 of 150,
   `WordProvesAtOnce` (X has not applied enough) on 2. The courses merge nothing, so none comes to `ProofAtAnyGeneration`
-  (R was merged away before the loss) or `FrozenReplicaProves` (this node until a review found it by reading). So the
-  library asks the node for its vote and the mark of an install: these four and the node before are wrong in both, the
-  right one in neither.
-- Fifteen planted faults are red at words written down before, beside green controls (runs 53187612138, 53188878835,
-  53202393185 and 53204092057). With a note that is never written, or a start that reads none back, R stands still on 52
-  of 100 seeds of *Behind*.
+  (R was merged away before the loss) or `FrozenReplicaProves` (this node until a review). The library asks the node for
+  its vote and the mark of an install: these four and the node before are wrong in both, the right one in neither.
+- Fifteen planted faults are red at words written down before, beside green controls (these runs, 53187612138 and
+  53188878835). Without a written note, or a start that reads it, R stands still on 52 of 100 seeds of *Behind*.
+- A search goes through all orders of splits, freezes, merges, installs, words and losses of node 3 on up to four keys.
+  The rule holds in ten worlds (up to 21,276,740 states), and each part left out is wrong in an order of 4 to 16 events.
+  It has no time, start or collection. How a split and an install apply is copied by reading (run 53213896912).
 
 **What stays open.**
 - On a slow network R's leader loses its office at each timeout in which the snapshot for node 3 did not get on, 37 to
