@@ -44,6 +44,7 @@
 //! | `NodeIs` / `NodeWritten` | `log` `ananke.node.is` / `.written` |
 //! | `NodeWaits` | `log` `ananke.node.waits` |
 //! | `NodeOrdered` / `NodeTold` | `log` `ananke.node.ordered` / `.told` |
+//! | `NodeReplaceWaits` | `log` `ananke.node.replace-waits` |
 //! | `NodeHears` / `NodeDrops` | `log` `ananke.node.hears` / `.drops` |
 //! | `NodeElsewhere` / `NodeOlder` | `log` `ananke.node.elsewhere` / `.older` |
 //! | `NodeTwoStores` | `log` `ananke.node.two-stores` |
@@ -1231,6 +1232,23 @@ fn convert(
                 ("told", Json::str(told)),
                 ("about", int(*about)),
                 ("cluster", drawn(*cluster)),
+            ])),
+        ),
+        TraceEvent::NodeReplaceWaits {
+            node,
+            why,
+            of,
+            ranges,
+        } => log(
+            "ananke.node.replace-waits",
+            Some(Json::obj(vec![
+                ("node", int(*node)),
+                ("why", Json::str(why)),
+                ("of", int(*of)),
+                (
+                    "ranges",
+                    ranges.map_or(Json::Null, |ranges| int(u64::from(ranges))),
+                ),
             ])),
         ),
         TraceEvent::NodeHears {

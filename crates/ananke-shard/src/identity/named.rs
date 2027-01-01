@@ -60,9 +60,14 @@ use ananke_raft::types::ServerId;
 use bytes::Bytes;
 
 use super::head::{self, HEAD_LEN, Head, Here, Is, Kind, Listed, Read, ask, asked};
+use super::ordered::Replaces;
 use super::{Identity, NodeFile, Peer, Run, Standing, Told, Variant, lists};
 use crate::client::{RANGED_RESPONSE_TAG, RangedRequest, RangedResponse};
 use crate::server::lock;
+
+mod taking;
+
+use taking::Taking;
 
 /// How long a node says nothing more of what it drops from one address for one reason.
 const SAID: Duration = Duration::from_secs(60);
@@ -221,6 +226,9 @@ pub struct Book {
     /// The higher counts that others have told of, with their stores, until `NODE` has them.
     // D-314
     joined: BTreeMap<u64, (u64, u64)>,
+    /// The new store that this node takes in the place of a lost one, until `NODE` has it.
+    // D-323
+    taking: Option<Taking>,
     /// Whether one of them is new, so that the task that writes `NODE` is woken.
     woken: bool,
     /// When it last told whoever goes by an older list of its own.
@@ -346,6 +354,7 @@ impl Book {
             asked: BTreeMap::new(),
             question,
             joined: BTreeMap::new(),
+            taking: None,
             woken: false,
             lists: BTreeMap::new(),
             two_stores: Vec::new(),
@@ -414,8 +423,10 @@ impl Book {
             self.news.remove(id);
             self.told.remove(id);
             self.places.remove(id);
-            if let Some(at) = self.is.places.get(id) {
-                self.places.insert(*id, *at);
+            // D-323: one that has asked for its place is where it asked from.
+            let there = peer.at.parse().ok();
+            if let Some(at) = there.or_else(|| self.is.places.get(id).copied()) {
+                self.places.insert(*id, at);
             }
             for (at, known) in self
                 .asked
@@ -460,7 +471,7 @@ impl Book {
     // D-314, D-318, D-319
     fn joins(&mut self, at: SocketAddr, head: &Head, here: &Here) {
         let (own, file) = (self.is.node.node, lists::places(&self.is.node));
-        let brings = lists::brings(own, &file, &self.joined, head, here, self.is.rules);
+        let brings = lists::brings(own, &file, &self.waiting(), head, here, self.is.rules);
         for (of, told, keeps) in brings.two {
             self.tells_two(TwoStores {
                 of,
@@ -868,11 +879,23 @@ impl Book {
             return Verdict::Drop(Why::NoMember);
         }
         match head.kind {
+            // D-323: a new store asks a member for its place, and hears the no itself.
+            Kind::Take if member => return self.takes(at, head, body, now),
+            Kind::Refused if !member => return Verdict::Take(at),
             Kind::Take | Kind::Refused | Kind::Gone => return Verdict::Drop(Why::NotYet),
-            // D-309: a member takes no order, and says where it stands.
+            // D-309: a member takes no order, and says where it stands. D-324: whoever typed `replace` with its number
+            // hears in how many ranges it is not settled, by the question that he has drawn.
             Kind::Order if member => {
-                let told = Told::Member(self.is.node.node, cluster).encode();
-                return Verdict::Answer(Kind::Told, 0, told);
+                let node = self.is.node.node;
+                let asks = Replaces::decode(body).filter(|order| order.node == node);
+                let told = match asks.and_then(|_| Replaces::question(body)) {
+                    Some(question) => {
+                        self.comes(question);
+                        Told::Unsettled(question, self.says(question, now))
+                    }
+                    None => Told::Member(node, cluster),
+                };
+                return Verdict::Answer(Kind::Told, 0, told.encode());
             }
             Kind::Order | Kind::Told => return Verdict::Take(at),
             _ if head.cluster != cluster => return Verdict::Take(at),
@@ -1052,8 +1075,21 @@ impl<E: Environment> Named<E> {
         let Speaks::Node(book) = &self.speaks else {
             return None;
         };
-        let book = lock(book);
-        Some((book.is.node.clone(), book.unwritten()?))
+        let (book, now) = (lock(book), self.env.clock().now());
+        Some((book.is.node.clone(), book.writes(now)?))
+    }
+
+    /// Says to a new store that has asked for its place what has come of it, once that is decided.
+    // D-323
+    pub(super) async fn decided(&self) {
+        let Speaks::Node(book) = &self.speaks else {
+            return;
+        };
+        let says = lock(book).decided(self.env.clock().now());
+        if let Some((at, kind, to, body)) = says {
+            // One that is lost is asked for again a second later.
+            let _ = self.say(at, kind, to, &body).await;
+        }
     }
 
     /// This node's number, and how many stores it has had, once another disk has this one's place.

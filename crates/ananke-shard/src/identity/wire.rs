@@ -5,11 +5,14 @@
 //! |---|---|
 //! | `Ask`, `Here`, `Found`, `Take`, `Refused` | as in [`super::head`] |
 //! | `Order` | the order (1), and the founding that it gives up (8) or 0 |
+//! | `Order`, a `replace` | the order (1), the node that it is for (8), and 1 or 0 (1): a person's word that the lost disk is gone. Behind it the question (8) of whoever wants to hear how far it is |
 //! | `Told` | what the order comes to (1), and two numbers (8 each) that say more, or 0 |
+//! | `Told`, of a `replace` under way | 9 (1), the node that it waits for (8), why (1), 1 once its store is written (1), and that node's unsettled ranges and one more (6), or 0 where it does not know them |
+//! | `Told`, of a member | 10 (1), the question that it answers (8), and its own unsettled ranges and one more (8), or 0 as above |
 //!
 //! A node shows its list only where its engine is whole too, so whoever hears a list hears that the node
 //! *has* it. Bytes behind a body are ignored, and so is an order that this version does not know.
-// D-309
+// D-309, D-323, D-324
 
 use std::net::SocketAddr;
 use std::pin::pin;
@@ -19,8 +22,10 @@ use ananke_env::{Clock, Either, Environment, Instant, Rng, TraceEvent, race};
 use bytes::{BufMut, Bytes, BytesMut};
 
 use super::founding::{Asked, Here, List, Packet, To, Told};
-use super::head::{self, Is, Kind, Listed, ask, asked};
+use super::head::{self, Is, Kind, Listed, Refused, ask, asked};
 use super::named::Taken;
+use super::ordered::Replaces;
+use super::replacing::Waits;
 use super::step::Event;
 use super::{Identity, Named, NodeFile, Order, Standing, Variant};
 
@@ -48,6 +53,17 @@ fn two(what: u8, one: u64, other: u64) -> Bytes {
     out.freeze()
 }
 
+/// A number of ranges in a `Told`: one more than it is, and 0 where nobody knows it.
+// D-324
+fn counted(ranges: Option<u32>) -> u64 {
+    ranges.map_or(0, |ranges| u64::from(ranges) + 1)
+}
+
+/// The number that [`counted`] has made `number` of.
+fn ranges(number: u64) -> Option<u32> {
+    u32::try_from(number.checked_sub(1)?).ok()
+}
+
 fn number(body: &[u8], at: usize) -> Option<u64> {
     let bytes = body.get(at..at + 8)?;
     bytes.try_into().ok().map(u64::from_le_bytes)
@@ -72,8 +88,51 @@ impl Asked {
     }
 }
 
+impl Replaces {
+    /// The body of an `Order` that is a `replace`.
+    #[must_use]
+    pub fn encode(&self) -> Bytes {
+        let asked = Asked {
+            order: Order::Replace,
+            give_up: Some(self.node),
+        };
+        let mut out = BytesMut::from(&asked.encode()[..]);
+        out.put_u8(u8::from(self.gone));
+        out.freeze()
+    }
+
+    /// The body of an `Order` that is a `replace` of somebody who wants to hear how far it is. `question` is the
+    /// number that he has drawn for that, never 0: as with an `Ask`, what is counted for it counts for him alone.
+    // D-324
+    #[must_use]
+    pub fn asking(&self, question: u64) -> Bytes {
+        let mut out = BytesMut::from(&self.encode()[..]);
+        out.put_u64_le(question);
+        out.freeze()
+    }
+
+    /// The question of whoever gave the `replace` that `body` is, if he has one.
+    // D-324
+    #[must_use]
+    pub fn question(body: &[u8]) -> Option<u64> {
+        Self::decode(body)?;
+        number(body, 10).filter(|question| *question != 0)
+    }
+
+    /// The `replace` that `body` is. Any other order, and one that does not say whether the lost disk is gone, is
+    /// none.
+    #[must_use]
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        let asked = Asked::decode(body).filter(|asked| asked.order == Order::Replace)?;
+        Some(Self {
+            node: asked.give_up?,
+            gone: *body.get(9)? != 0,
+        })
+    }
+}
+
 impl Told {
-    /// Its name in the trace, and the two numbers that it says.
+    /// Its name in the trace, and the two numbers that it says there.
     #[must_use]
     pub fn parts(&self) -> (&'static str, u64, u64) {
         match *self {
@@ -84,7 +143,33 @@ impl Told {
             Told::Held(node, cluster) => ("held", node, cluster),
             Told::TooMany => ("too many", 0, 0),
             Told::Unknown => ("unknown", 0, 0),
+            Told::OtherNode(node) => ("other node", node, 0),
             Told::Waits(one, other) => ("waits", one, other),
+            Told::Replaces(false, None) => ("asks", 0, 0),
+            Told::Replaces(true, None) => ("has begun", 0, 0),
+            Told::Replaces(_, Some(waits)) => {
+                let (why, of, _) = waits.parts();
+                (why, of, 0)
+            }
+            Told::Unsettled(..) => ("unsettled", 0, 0),
+        }
+    }
+
+    /// The two numbers in its body.
+    // D-324
+    fn numbers(&self) -> (u64, u64) {
+        match *self {
+            Told::Replaces(begun, waits) => {
+                let of = |waits: Waits| (waits.number(), waits.parts());
+                let (why, (_, node, ranges)) = waits.map_or((0, ("", 0, None)), of);
+                let other = u64::from(why) | u64::from(begun) << 8 | counted(ranges) << 16;
+                (node, other)
+            }
+            Told::Unsettled(question, ranges) => (question, counted(ranges)),
+            _ => {
+                let (_, one, other) = self.parts();
+                (one, other)
+            }
         }
     }
 
@@ -100,8 +185,11 @@ impl Told {
             Told::TooMany => 5,
             Told::Unknown => 6,
             Told::Waits(..) => 7,
+            Told::OtherNode(_) => 8,
+            Told::Replaces(..) => 9,
+            Told::Unsettled(..) => 10,
         };
-        let (_, one, other) = self.parts();
+        let (one, other) = self.numbers();
         two(code, one, other)
     }
 
@@ -118,6 +206,17 @@ impl Told {
             5 => Told::TooMany,
             6 => Told::Unknown,
             7 => Told::Waits(one, other),
+            8 => Told::OtherNode(one),
+            9 => {
+                let [why, begun, ..] = other.to_le_bytes();
+                let waits = Waits::numbered(why, one, ranges(other >> 16));
+                // A reason that only a later version knows.
+                if why != 0 && waits.is_none() {
+                    return None;
+                }
+                Told::Replaces(begun != 0, waits)
+            }
+            10 => Told::Unsettled(one, ranges(other)),
             _ => return None,
         })
     }
@@ -131,8 +230,14 @@ pub struct Wire<'a, E: Environment> {
     /// Who gave the last order, and what it was told last.
     asker: Option<SocketAddr>,
     told: Option<Told>,
+    /// Whether he hears each second how far a `replace` is. Who gave one without a question does not.
+    // D-324
+    hears: bool,
     second: Instant,
     look: Instant,
+    /// Whether the node is at a `replace`. Its steps need the whole of each answer.
+    // D-323
+    pub(super) replaces: bool,
 }
 
 impl<'a, E: Environment> Wire<'a, E> {
@@ -162,8 +267,10 @@ impl<'a, E: Environment> Wire<'a, E> {
             is,
             asker: None,
             told: None,
+            hears: false,
             second: now + SECOND,
             look: now + super::disk::LOOK,
+            replaces: false,
         }
     }
 
@@ -218,6 +325,9 @@ impl<'a, E: Environment> Wire<'a, E> {
             Kind::Found => Packet::Found,
             Kind::Here => {
                 let here = head::Here::decode(&taken.body)?;
+                if self.replaces {
+                    return Some(Event::Answer(*head, here, self.fresh()));
+                }
                 let listed = here.list.iter().map(|one| (one.node, one.store));
                 let whole = here.list.iter().all(|one| one.store != 0);
                 let list = whole.then(|| listed.collect::<List>());
@@ -233,15 +343,21 @@ impl<'a, E: Environment> Wire<'a, E> {
                 };
                 Packet::Here(here.question, says)
             }
+            Kind::Refused => return Some(Event::No(*head, Refused::decode(&taken.body)?)),
             Kind::Order => {
                 let asked = Asked::decode(&taken.body)?;
+                let replaces = Replaces::decode(&taken.body);
                 self.asker = Some(taken.at);
                 self.told = None;
+                self.hears = replaces.is_none() || Replaces::question(&taken.body).is_some();
                 self.env.trace(TraceEvent::NodeOrdered {
                     node: self.is.node.node,
                     order: asked.order.as_str(),
-                    gives_up: asked.give_up.unwrap_or(0),
+                    gives_up: asked.give_up.filter(|_| replaces.is_none()).unwrap_or(0),
                 });
+                if let Some(order) = replaces {
+                    return Some(Event::Replace(order));
+                }
                 return Some(Event::Order(asked, self.fresh()));
             }
             _ => return None,
@@ -292,9 +408,13 @@ impl<'a, E: Environment> Wire<'a, E> {
                 None if id == here.node => here.store,
                 None => 0,
             };
+            // A store that takes a lost one's place is not its node's first.
+            let own = store != 0 && store == self.is.node.store;
+            let count = if own { self.is.node.count.max(1) } else { 1 };
+            let count = u16::try_from(count).unwrap_or(u16::MAX);
             Listed {
                 node: id,
-                count: u16::from(store != 0),
+                count: if store == 0 { 0 } else { count },
                 store,
                 heard: None,
             }
@@ -316,6 +436,9 @@ impl<'a, E: Environment> Wire<'a, E> {
     /// Says `told` to who gave the last order. The trace has it once.
     pub(super) async fn tell(&mut self, told: Told) {
         let Some(at) = self.asker else { return };
+        if matches!(told, Told::Replaces(..)) && !self.hears {
+            return;
+        }
         if self.told.as_ref() != Some(&told) {
             let (what, about, cluster) = told.parts();
             self.env.trace(TraceEvent::NodeTold {

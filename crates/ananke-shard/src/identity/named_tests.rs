@@ -153,7 +153,8 @@ fn a_member_goes_by_the_rules() {
             },
             Verdict::Drop(Why::ForAnother),
         ),
-        ("Take", from(2, Kind::Take, 101), Verdict::Drop(Why::NotYet)),
+        // D-323: a member answers a `Take`, and one without a body is as good as none.
+        ("Take", from(2, Kind::Take, 101), Verdict::Drop(Why::NoHead)),
         (
             "Refused",
             from(2, Kind::Refused, 101),
@@ -1275,6 +1276,58 @@ fn the_log_says_once_a_minute_in_how_many_ranges_a_node_is_not_settled() {
     }
 }
 
+/// Who types `replace` at a member hears in how many ranges it is not settled, by a number that was counted for his
+/// question. An order that asks nothing, and one for another node, hears who the member is, as before.
+// D-324
+#[test]
+fn who_types_replace_at_a_member_hears_a_number_that_was_counted_for_him() {
+    let now = Instant::ZERO;
+    let until = now + Duration::from_secs(60);
+    let rests = |round| Some((4, Some(Rests { round, until })));
+    let mut book = Book::new(is(Standing::Member, Variant::Correct), 5);
+    let head = Head {
+        kind: Kind::Order,
+        ..client(0)
+    };
+    let hears = |book: &mut Book, body: Bytes| {
+        let answer = book.judge(place(9), &head, &body, now);
+        let Verdict::Answer(Kind::Told, 0, told) = answer else {
+            panic!("no answer: {answer:?}");
+        };
+        Told::decode(&told).expect("it reads")
+    };
+    let order = |node| Replaces { node, gone: false };
+    book.round = 2;
+    book.counts(rests(2), now);
+    let old = hears(&mut book, order(1).asking(7));
+    assert_eq!(
+        old,
+        Told::Unsettled(7, None),
+        "a number of before the command"
+    );
+    book.round = 3;
+    book.counts(rests(3), now);
+    let new = hears(&mut book, order(1).asking(7));
+    assert_eq!(
+        new,
+        Told::Unsettled(7, Some(4)),
+        "a number for its question"
+    );
+    let next = hears(&mut book, order(1).asking(8));
+    assert_eq!(next, Told::Unsettled(8, None), "another command");
+    let member = Told::Member(1, CLUSTER);
+    assert_eq!(
+        hears(&mut book, order(1).encode()),
+        member,
+        "it asks nothing"
+    );
+    assert_eq!(
+        hears(&mut book, order(2).asking(7)),
+        member,
+        "node 2 is asked"
+    );
+}
+
 /// Whoever asks `book` by `question` at `now` hears in how many ranges the node is not settled.
 // D-320
 fn hears_of(book: &mut Book, question: u64, now: Instant) -> Option<u32> {
@@ -1513,25 +1566,24 @@ fn a_list_counts_where_its_giver_stands_on_the_joined_one() {
     assert_eq!(told.collect::<Vec<_>>(), [(2, (2, 212), NEW_TWO)]);
 }
 
-/// A version that does not know how a store is replaced drops both packets, as a member and before it is one.
-// D-319
+/// A member never asks for a place, so it drops a no. Who is none takes no new store in, and drops a `Take`.
+// D-319, D-323
 #[test]
-fn a_node_that_cannot_replace_drops_a_take_and_the_no_to_it() {
+fn a_take_is_for_a_member_and_the_no_to_it_for_who_has_asked() {
     let begins = Standing::Joining(Order::Init);
-    for standing in [Standing::Member, begins] {
-        for kind in [Kind::Take, Kind::Refused] {
-            let is = is(standing, Variant::Correct);
-            let verdict = judged(
-                is,
-                place(3),
-                from(3, kind, 101),
-                &Bytes::from_static(&[1; 13]),
-            );
-            assert_eq!(
-                verdict,
-                Verdict::Drop(Why::NotYet),
-                "{standing:?}, {kind:?}"
-            );
-        }
+    for (standing, kind) in [(Standing::Member, Kind::Refused), (begins, Kind::Take)] {
+        let is = is(standing, Variant::Correct);
+        let body = Bytes::from_static(&[1; 13]);
+        let verdict = judged(is, place(3), from(3, kind, 101), &body);
+        let drops = Verdict::Drop(Why::NotYet);
+        assert_eq!(verdict, drops, "{standing:?}, {kind:?}");
     }
 }
+
+// D-323
+#[path = "named/taking_tests.rs"]
+mod taking;
+
+// D-323
+#[path = "named/driver_tests.rs"]
+mod driver;

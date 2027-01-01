@@ -9,6 +9,10 @@ test finds what goes wrong.
 S is a server, S1 its first store, S2, S3 … those that re-seeds built after each loss. The *place*
 of an entry is (term, index), and places are compared as Raft compares logs.
 
+The proof takes it that S1 says nothing more once S2 is there. After a re-seed that is so, since both
+are on one disk. With `replace` the old disk can still run. That nobody counts it then comes from the
+lists that each node keeps (D-314, D-318, D-319), and not from this proof.
+
 ## The rule
 
 1. **The mark.** S2 says in each answer to an append that a re-seed built it. Until it is told, it

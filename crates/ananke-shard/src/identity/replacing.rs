@@ -39,8 +39,8 @@
 //! late `Take` of Z comes to 1. Taken there, it would leave 1 alone beside two stores that have nothing, and
 //! would put out Y, which has everything. But it says how many stores node 2 has had when it was decided on.
 //!
-//! No program runs this yet: a start that finds `joining replace` ends (D-318).
-// D-319
+//! [`mod@super::ordered`] drives the node that gets the place, and the book of [`mod@super::named`] asks for S4.
+// D-319, D-323
 
 use std::collections::BTreeMap;
 
@@ -73,8 +73,12 @@ pub enum Answer {
 ///
 /// It goes by both lists, joined. Node 1 has heard of a new store of node 3, which waits for its write, and now a
 /// new one of node 2 asks for its place. By `NODE` alone node 1 would take it, and behind both writes it would be
-/// alone beside two stores that have nothing. So whatever is taken here waits there too until it is on the disk,
-/// and whoever writes `NODE` asks this directly before that write: a newer list can have come since the packet.
+/// alone beside two stores that have nothing. So whatever is taken here waits there too until it is on the disk.
+///
+/// Whoever writes `NODE` asks once more directly before that write, since a newer list can have come after the
+/// packet, and what this can say then goes by `waiting`. With the store itself in it the store is decided on: only
+/// a later one of the same node still speaks against it, and no number of ranges does. Without it, as the book of
+/// [`mod@super::named`] asks, each no can still come.
 #[must_use]
 pub fn asked(
     node: &NodeFile,
@@ -174,6 +178,58 @@ pub enum Waits {
 }
 
 impl Waits {
+    /// The reason that has this number in a packet, about the node `of` with so many unsettled `ranges`. The numbers
+    /// stay as they are, and 0 is none.
+    // D-324
+    #[must_use]
+    pub fn numbered(number: u8, of: u64, ranges: Option<u32>) -> Option<Self> {
+        Some(match number {
+            1 => Waits::Beyond,
+            2 => Waits::AnotherCluster(of),
+            3 => Waits::NoCluster,
+            4 => Waits::TwoClusters,
+            5 => Waits::Answer(of),
+            6 => Waits::NoMember(of),
+            7 => Waits::OldStore(of),
+            8 => Waits::Unsettled(of, ranges),
+            9 => Waits::OldRuns(of),
+            10 => Waits::Quiet,
+            11 => Waits::AnotherStore(of),
+            12 => Waits::Behind(of),
+            _ => return None,
+        })
+    }
+
+    /// Its number in a packet.
+    // D-324
+    #[must_use]
+    pub fn number(self) -> u8 {
+        let (_, of, ranges) = self.parts();
+        let mut all = 1..=u8::MAX;
+        let is = |number: &u8| Waits::numbered(*number, of, ranges) == Some(self);
+        all.find(is).unwrap_or(0)
+    }
+
+    /// Its name in the trace, the node that it is about or 0, and that node's number of unsettled ranges.
+    // D-323
+    #[must_use]
+    pub fn parts(self) -> (&'static str, u64, Option<u32>) {
+        match self {
+            Waits::Beyond => ("beyond the three", 0, None),
+            Waits::AnotherCluster(node) => ("another [cluster]", node, None),
+            Waits::NoCluster => ("no cluster", 0, None),
+            Waits::TwoClusters => ("two clusters", 0, None),
+            Waits::Answer(node) => ("answer", node, None),
+            Waits::NoMember(node) => ("no member", node, None),
+            Waits::OldStore(node) => ("old store", node, None),
+            Waits::Unsettled(node, ranges) => ("unsettled", node, ranges),
+            Waits::OldRuns(node) => ("old runs", node, None),
+            Waits::Quiet => ("quiet", 0, None),
+            Waits::AnotherStore(node) => ("another store", node, None),
+            Waits::Behind(node) => ("behind", node, None),
+        }
+    }
+
     /// Whether waiting is of no use.
     #[must_use]
     pub fn ends(self) -> bool {
@@ -312,6 +368,12 @@ impl Replacing {
     /// The order comes again. No other store is drawn for it, and the person's word holds from then on.
     pub fn again(&mut self, gone: bool) {
         self.gone |= gone;
+    }
+
+    /// Whether a question is open, so that whoever has not answered may be named.
+    // D-324
+    pub(super) fn asks(&self) -> bool {
+        self.question.is_some()
     }
 
     /// Whether nothing is to be done any more, or not before the last step is.
