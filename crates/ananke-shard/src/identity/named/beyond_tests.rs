@@ -357,3 +357,51 @@ fn a_take_goes_by_the_three_with_more_lines_on_file() {
     let broken = says(Variant::AllLinesCompared);
     assert_eq!(broken, Answer::Refuses(No::AnotherList));
 }
+
+/// A packet to a name without a line has each of the three asked, once a second for as long as the server sends there.
+/// Nothing is asked while it sends nothing.
+// D-327
+#[test]
+fn a_packet_to_a_name_without_a_line_has_the_three_asked() {
+    let mut sim = Sim::new(SimConfig::new(1));
+    let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let four = sim.add_node();
+    for id in [1, 2, 3] {
+        let at = sim.add_node();
+        let (env, asked) = (sim.env(at), asked.clone());
+        env.clone().spawn("one of the three", async move {
+            let socket = env.net().bind(place(id)).await.expect("a socket");
+            while let Ok((_, packet)) = socket.recv().await {
+                let Read::Whole(head, _) = Head::read(&packet) else {
+                    panic!("no head: {packet:?}");
+                };
+                let since = env.clock().now().duration_since(Instant::ZERO);
+                lock(&asked).push((since.as_secs(), id, head.kind));
+            }
+        });
+    }
+    let env = sim.env(four);
+    env.clone().spawn("node 4", async move {
+        let socket = env.net().bind(place(4)).await.expect("a socket");
+        let named = Named::node(env.clone(), socket, who(4, &[(4, 1)], Variant::Correct));
+        let Speaks::Node(book) = &named.speaks else {
+            panic!("it knows who it is");
+        };
+        // Its start is over: the three have answered.
+        lock(book).asks.clear();
+        for turn in 0..4 {
+            if turn == 1 || turn == 2 {
+                let packet = Bytes::from_static(b"an entry");
+                let sent = named.send(name(ServerId(5)), packet).await;
+                sent.expect("dropped, and no error");
+            }
+            named.asks().await;
+            env.clock().sleep(Duration::from_millis(1100)).await;
+        }
+    });
+    sim.run_for(Duration::from_secs(5));
+    let mut asked = std::mem::take(&mut *lock(&asked));
+    asked.sort_unstable();
+    let each = |second| [1, 2, 3].map(|id| (second, id, Kind::Ask));
+    assert_eq!(asked, [each(1), each(2)].concat());
+}
