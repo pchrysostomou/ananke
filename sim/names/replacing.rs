@@ -110,7 +110,8 @@ impl Client {
             let _ = self.sock.send(to, request.encode()).await;
             match self.hears(self.env.clock().now() + ANSWER).await {
                 Some(Reply::Outcome(outcome)) => return outcome,
-                Some(Reply::RangeMismatch { descriptors }) if self.learns(number, descriptors) => {}
+                Some(Reply::RangeMismatch { descriptors }) if self.learns(number, &descriptors) => {
+                }
                 _ => self.place += 1,
             }
             self.env.clock().sleep(Duration::from_millis(5)).await;
@@ -118,10 +119,9 @@ impl Client {
     }
 
     /// Whether one of `descriptors` has key `number` and says something new.
-    fn learns(&mut self, number: u64, descriptors: Vec<Bytes>) -> bool {
-        let all = descriptors
-            .into_iter()
-            .filter_map(|it| RangeDescriptor::decode(it).ok());
+    fn learns(&mut self, number: u64, descriptors: &[Bytes]) -> bool {
+        let all = descriptors.iter().cloned().map(RangeDescriptor::decode);
+        let all = all.filter_map(Result::ok);
         let key = key(number);
         let mut has = all.filter(|it| it.start <= key && (it.end.is_empty() || key < it.end));
         let found = has.next().map(|it| (it.range.0, it.generation));
