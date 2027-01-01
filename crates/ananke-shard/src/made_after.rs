@@ -358,6 +358,43 @@ mod tests {
         }
     }
 
+    /// Range 3 was merged away into range 2, and a replica of it that heard nothing of that goes on asking for votes, and
+    /// so tells the meta range of it. Where range 2 was told of, that changes nothing. Where nobody has told of the keys,
+    /// the old record stands until range 2 is told of, and it says nothing of range 3 that was not so.
+    #[test]
+    fn what_a_replica_tells_of_a_range_that_was_merged_away_does_no_harm() {
+        let (old, new) = (
+            descriptor(3, ["k", "z"], 4, 0),
+            descriptor(2, ["a", "z"], 6, 5),
+        );
+        let after = |told: &[&RangeDescriptor]| {
+            let mut records = BTreeMap::new();
+            for descriptor in told {
+                crate::meta::merge(&mut records, descriptor, false);
+            }
+            records
+        };
+        let right = after(&[&new]);
+        assert_eq!(after(&[&new, &old]), right, "the old one comes late");
+        assert_eq!(after(&[&old, &new]), right, "it comes first");
+        let hole = after(&[&old]);
+        assert_eq!(hole.len(), 1);
+        let known = hole.values().find_map(Known::of_record);
+        assert_eq!(known, Some(Known::of_descriptor(&old)));
+        // It had its keys at generation 4. What the replica of range 2 had there later shows nothing of its age, and what
+        // one had there before shows that it was made later still, merged away or not.
+        let known = known.expect("asked above");
+        for (generation, shows) in [(6, false), (4, false), (3, true)] {
+            let held = Gone {
+                start: new.start.clone(),
+                end: new.end.clone(),
+                generation,
+            };
+            let proves = held.proves(&known, RangeVariants::default());
+            assert_eq!(proves, shows, "{generation}");
+        }
+    }
+
     #[test]
     fn one_look_goes_on_at_a_time_and_the_next_waits() {
         let (made_after, second) = (MadeAfter::default(), Duration::from_secs(1));

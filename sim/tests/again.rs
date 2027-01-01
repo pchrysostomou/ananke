@@ -394,6 +394,42 @@ fn a_range_that_was_made_after_the_first_loss_goes_on_after_the_second() {
     goes_on("made-behind", Made::Behind);
 }
 
+/// The same where node 2 is the only one that owed the meta range a word of the right half, and loses it with its engine.
+/// Node 1 leads neither half, and tells of the right one because it asks for votes there in vain.
+// D-326
+#[test]
+fn a_range_that_nobody_had_told_of_goes_on() {
+    goes_on("made-untold", Made::Untold);
+}
+
+/// The nodes before that: nobody but a leader tells of a range. The right half stands still wherever the meta range was
+/// told nothing in time, and that is so on most of the seeds.
+// D-326
+#[test]
+fn a_range_without_a_leader_that_nobody_tells_of_stands_still() {
+    let untold = Some(RangeVariant::LeaderlessRangeUntold);
+    let runs = made_after("made-silent", BELIEVES, Made::Untold, untold);
+    let wrong: Vec<&String> = runs
+        .iter()
+        .filter_map(|(_, is)| is.as_ref().err())
+        .collect();
+    println!(
+        "made-silent: wrong on {} of {} seeds",
+        wrong.len(),
+        runs.len()
+    );
+    assert!(
+        3 * wrong.len() >= runs.len(),
+        "wrong on {} seeds",
+        wrong.len()
+    );
+    for why in wrong {
+        let still = "stands still with nodes 1, 2 and 3 alive, and 1 of them votes there";
+        assert!(why.starts_with("range ") && why.contains(still), "{why}");
+        assert!(why.contains("in meta: [false, false]"), "{why}");
+    }
+}
+
 /// Node 2 has lost its engine too, counts again and waits for its word as the user range is split without node 3.
 // D-326
 #[test]

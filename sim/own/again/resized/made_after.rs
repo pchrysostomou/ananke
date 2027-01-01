@@ -19,7 +19,7 @@ use ananke_env::sim::{NetFaults, RunHeader, TraceRecord};
 use ananke_raft::invariants::no_vote_after_a_loss;
 use ananke_shard::identity::Variant;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
-use ananke_shard::system::FIRST_USER_RANGE;
+use ananke_shard::system::{FIRST_USER_RANGE, META_RANGE};
 use ananke_shard::variant::NodeVariants;
 
 use super::{CLIENTS, FIRST, Late, Seen, Stage, holds, split, staged_with};
@@ -32,6 +32,8 @@ const FEW: u64 = 2;
 const SECOND: u64 = 2;
 /// The one that loses none.
 const WELL: u64 = 1;
+/// The range that has the records of all others.
+const META: u64 = META_RANGE.get();
 /// What a run says that ends because a range does not go on.
 const STILL: Late = "every range goes on";
 
@@ -40,6 +42,9 @@ const STILL: Late = "every range goes on";
 pub enum Course {
     /// Once the two have split the range and node 1 has thrown the split away.
     Behind,
+    /// The same, and nobody has told the meta range of the right half by then: node 2 led the left range, and the meta
+    /// range had just lost its leader with node 3. So node 1 alone knows of the right half, which nobody leads.
+    Untold,
     /// Before the split. Node 3 is cut off as the fence for the new store of node 2 is committed, so that store counts
     /// and does not vote yet. Its log takes the split before its word comes, so its right half has a mark.
     Before,
@@ -70,12 +75,20 @@ impl Stage {
         self.sim.partition(&[own], &others);
     }
 
-    /// Has node 1 lead every range. Whoever leads one besides goes down for a moment until it is so.
-    fn has_node_1_lead(&mut self) -> Result<(), Late> {
+    /// Has each range led by the node that `wanted` names for it, if it names one. Whoever leads one besides goes down for
+    /// a moment until it is so.
+    fn has_them_lead(
+        &mut self,
+        what: Late,
+        wanted: impl Fn(u64) -> Option<u64>,
+    ) -> Result<(), Late> {
         for _ in 0..60 {
             let other = |seen: &Seen| {
-                let mut leads = seen.leaders.values().map(|(_, leads)| *leads);
-                leads.find(|leads| *leads != WELL)
+                let mut leaders = seen.leaders.iter();
+                let wrong = leaders.find(|(range, (_, leads))| {
+                    wanted(**range).is_some_and(|wanted| wanted != *leads)
+                });
+                wrong.map(|(_, (_, leads))| *leads)
             };
             let Some(down) = other(&self.seen) else {
                 return Ok(());
@@ -88,7 +101,11 @@ impl Stage {
             self.sim.run_for(self.timeout * 3);
             self.seen.read(&self.sim, &self.nodes);
         }
-        Err("node 1 leads every range")
+        Err(what)
+    }
+
+    fn has_node_1_lead(&mut self) -> Result<(), Late> {
+        self.has_them_lead("node 1 leads every range", |_| Some(WELL))
     }
 
     /// Every step of a run by `course` until node 3 hears the others again.
@@ -128,7 +145,14 @@ impl Stage {
         self.first_goes_down_again();
         match course {
             Course::Early => {}
-            Course::Behind => {
+            Course::Behind | Course::Untold => {
+                if course == Course::Untold {
+                    self.has_them_lead("node 3 leads the meta range", |range| match range {
+                        META => Some(FIRST),
+                        FIRST_USER_RANGE => Some(SECOND),
+                        _ => None,
+                    })?;
+                }
                 self.cuts_off(FIRST);
                 self.asks(split());
                 self.until_done("the split", Seen::is_split)?;

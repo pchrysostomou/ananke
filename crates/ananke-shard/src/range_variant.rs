@@ -523,6 +523,10 @@ pub enum RangeVariant {
     /// A replica that waits for its word itself shows that a range was made after the loss.
     // D-326
     MarkedReplicaProves,
+    /// Nobody but a leader tells the meta range of a range, as before D-326: one that has none is not told of by the
+    /// replica there that asks for votes in vain. An instrument outside §10's count.
+    // D-326
+    LeaderlessRangeUntold,
     /// **No fault, but a run by hand.** The node carries no attempt of a merge on: it makes no
     /// coordinator for a range that it leads, and the leader of a frozen range does not ask what became
     /// of the attempt (SHARD.md §6). It applies the entries of a merge as every node does. Whoever
@@ -708,6 +712,7 @@ impl RangeVariant {
         RangeVariant::WordProvesAtOnce,
         RangeVariant::ProofAtAnyGeneration,
         RangeVariant::MarkedReplicaProves,
+        RangeVariant::LeaderlessRangeUntold,
         RangeVariant::RebalancerIgnoresTheCap,
         RangeVariant::RebalancerIgnoresDrains,
         RangeVariant::RebalancerIgnoresQuarantine,
@@ -827,6 +832,7 @@ impl RangeVariant {
             RangeVariant::WordProvesAtOnce => 1 << 70,
             RangeVariant::ProofAtAnyGeneration => 1 << 71,
             RangeVariant::MarkedReplicaProves => 1 << 72,
+            RangeVariant::LeaderlessRangeUntold => 1 << 73,
             // D-262
             RangeVariant::OpenSplitsUnnamed => 1 << 44,
             // D-261
@@ -926,6 +932,7 @@ impl RangeVariant {
             | RangeVariant::WordProvesAtOnce
             | RangeVariant::ProofAtAnyGeneration
             | RangeVariant::MarkedReplicaProves
+            | RangeVariant::LeaderlessRangeUntold
             | RangeVariant::MergesByHand
             | RangeVariant::ReplicaInTheWayWaits
             | RangeVariant::OpenSplitsUnnamed
@@ -999,6 +1006,7 @@ impl RangeVariant {
             RangeVariant::WordProvesAtOnce => "WordProvesAtOnce",
             RangeVariant::ProofAtAnyGeneration => "ProofAtAnyGeneration",
             RangeVariant::MarkedReplicaProves => "MarkedReplicaProves",
+            RangeVariant::LeaderlessRangeUntold => "LeaderlessRangeUntold",
             RangeVariant::MergesByHand => "MergesByHand",
             RangeVariant::ReplicaInTheWayWaits => "ReplicaInTheWayWaits",
             RangeVariant::OpenSplitsUnnamed => "OpenSplitsUnnamed",
@@ -1183,9 +1191,9 @@ mod tests {
         // D-276's one, by which a server joins a range without its last merge, D-278's one for takes
         // in a row, D-281's one, by which a leader takes up a merge that it may have to give up,
         // D-282's two for the records of `meta` that the apply task keeps, D-289's one for a
-        // whole line of jobs before a take, D-294's one for a send that fails, and D-326's four for a
+        // whole line of jobs before a take, D-294's one for a send that fails, and D-326's five for a
         // range that was made after the loss.
-        assert_eq!(RangeVariant::BUGS.len(), 73);
+        assert_eq!(RangeVariant::BUGS.len(), 74);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
@@ -1246,6 +1254,7 @@ mod tests {
                 "WordProvesAtOnce",
                 "ProofAtAnyGeneration",
                 "MarkedReplicaProves",
+                "LeaderlessRangeUntold",
                 "RebalancerIgnoresTheCap",
                 "RebalancerIgnoresDrains",
                 "RebalancerIgnoresQuarantine",
