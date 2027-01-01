@@ -55371,7 +55371,8 @@ node, or the parent was made so itself.
 
 **Turned down.** To ask the candidate where R begins: an older version does not know the packet. To take X's word alone
 as proof: a split from before the loss can still lie ahead of X. To let a frozen X speak that had its word before the
-freeze: that is right, but check 20 goes by the left neighbour's word and would refuse the vote. So R gets a mark.
+freeze: that is right, but by reading check 20, which asks for the left neighbour's word, would refuse the vote. So R
+gets a mark.
 
 **How it was tested.** In each course node 3 of three, which lost its store once, is cut off while the range is split
 and comes back. Then R has to go on.
@@ -55380,16 +55381,16 @@ and comes back. Then R has to go on.
   on on 1,000 as well (run 53202393185). *Before* (node 2 had no word yet at the split) does on all 558 that come to it.
   In *Early* nothing can show R's age, and R waits for its word as before, on 1,000 seeds (run 53204092057).
 - The last step has 200 election timeouts, and 1,000 where a round trip can take as long as one: 899 and 101 of the
-  1,000 seeds. A node that hears 300 timeouts late where R begins is red on 94 of 100 seeds, and with 1,000 for all on
-  none.
+  1,000 seeds. A node that hears 300 timeouts late where R begins is red on 94 of 100, and with 1,000 for all on none.
 - R stands still on each seed that comes to it with `YoungRangeMarked`, the node before, and on 79 of 150 with
   `LeaderlessRangeUntold`, where only a leader tells. `MarkedReplicaProves` (X has a mark) votes too early on 93 of 150,
-  `WordProvesAtOnce` (X has not applied enough) on 2. No course comes to `ProofAtAnyGeneration` (R was merged away
-  before the loss) or `FrozenReplicaProves` (this node until a review found it by reading). So the library asks the node
-  for its vote and the mark of an install: these four and the node before are wrong in both, the right one in neither.
-- Fifteen planted faults are red at words written down before, beside green controls (runs 53187612138, 53188878835 and
-  the first two above). With a note that is never written, or a start that reads none back, R stands still on 52 of 100
-  seeds of *Behind*.
+  `WordProvesAtOnce` (X has not applied enough) on 2. The courses merge nothing, so none comes to `ProofAtAnyGeneration`
+  (R was merged away before the loss) or `FrozenReplicaProves` (this node until a review found it by reading). So the
+  library asks the node for its vote and the mark of an install: these four and the node before are wrong in both, the
+  right one in neither.
+- Fifteen planted faults are red at words written down before, beside green controls (runs 53187612138, 53188878835,
+  53202393185 and 53204092057). With a note that is never written, or a start that reads none back, R stands still on 52
+  of 100 seeds of *Behind*.
 
 **What stays open.**
 - On a slow network R's leader loses its office at each timeout in which the snapshot for node 3 did not get on, 37 to
