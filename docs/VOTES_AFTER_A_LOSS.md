@@ -95,18 +95,53 @@ W. And a store that never had the right half never had one of its right halves e
 
 **A range that was made after the loss** (D-326). It gets no mark from an install, and its
 placeholder votes, where a replica X of this node held a key of it at a lower generation *after the
-loss*: X has its word and had applied the index that the word names, or X has no mark. *Then the
-lost store never had a vote in it.* Call it R. It holds its start key as long as it lives, and along
-the ownership of a key generations strictly rise (SHARD.md §1). If R had been there before X held
-that key, it would have lost it to X, and would have ended. So R was made later, out of what X gave
-away by an entry behind the state in which X held it. That entry lies behind X's fence, as above, or
-in the log of an X that was made after the loss itself. An install that takes keys from X writes
-down which, and X's generation. So this can still be shown once X has let go of them. For a vote,
-R's key and generation come from the node's replica of the meta range, and while that has no record
-of R the node is silent. The meta range hears of R from whoever led R's parent at the split, from
-each leader of R, and from each replica of R that asks for votes in vain. A record there can have
-lost its front to another range, and then it does not begin at R's start. So it counts only where R
-never gained a key by a merge: then R has had each of its keys since it was made.
+loss*: X was not frozen for a merge, and it has its word and had applied the index that the word
+names, or has no mark. *Then the lost store never had a vote in it.* Call it R. It holds its start
+key as long as it lives, and along the ownership of a key generations strictly rise (SHARD.md §1).
+If R had been there before X held that key, it would have lost it to X, and would have ended. So R
+was made later, out of what X gave away after the state in which X held it here. X gives keys away
+in two ways:
+- *By a split.* Its entry stands in X's log, behind that state.
+- *By a merge.* Its entry stands in the log of X's left neighbour and not in X's. But it is proposed
+  only once X is frozen, and the freeze is an entry in X's log (SHARD.md §6). X was not frozen in
+  that state, so the freeze lies behind it.
+
+So either entry lies behind X's fence, or in the log of an X that was made after the loss itself. An
+entry that was committed before the loss lies before the fence, as above. So the split or the freeze
+came after the loss, and R after that.
+
+*A frozen X shows nothing.* Its log goes on behind the freeze, so its fence and its word can lie
+there too. The merge can then be older than the loss, and so can a split by which the left neighbour
+made R out of X's old keys, and the lost store can have voted in R. Where X had its word before the
+freeze, or was made after the loss itself, it would still be right, and R gets a mark all the same.
+
+An install that takes keys from X writes down which, and X's generation. So this can still be shown
+once X has let go of them. The vote, that note and the end of an older note ask the same one
+question of X (`shown` in `made_after.rs`). For a vote, R's key and generation come from the node's
+replica of the meta range, and while that has no record of R the node is silent. The meta range
+hears of R from whoever led R's parent at the split, from each leader of R, and from each replica of
+R that asks for votes in vain. A record there can have lost its front to another range, and then it
+does not begin at R's start. So it counts only where R never gained a key by a merge: then R has had
+each of its keys since it was made.
+
+The other ways in which a key leaves a range, or a replica leaves this node, by reading:
+- *A freeze that was taken back.* X is freed only once its left neighbour has given that attempt up
+  for good (SHARD.md §6), so no merge took the keys. X shows them again. Its next freeze lies behind.
+- *A replica that was collected and made again.* It has a new store, with a mark or with a proof, and
+  the word names that store. What the old one gave away stays true. The node knows it until that
+  range is made here again or the node starts, and then a range can get a mark.
+- *A node that left the configuration and came back.* A replica that stayed here has its store, its
+  log and its word, and shows what it had applied. One that was collected is the case before.
+- *An install that covers the keys of a neighbour.* It ends that replica as a whole and writes no
+  note of it. The range that took the keys in shows them from there on, by its own word.
+- *The left neighbour has applied the merge here, and X's replica is still there.* X leaves the
+  node's table in the step in which the neighbour's span grows, so it is not asked any more. Until
+  then it is frozen, or its freeze lies ahead of it and so behind its fence.
+- *An X that is the left neighbour itself and has just grown.* It holds the new keys by an entry of
+  its own log that it has applied. It shows them once it has applied what its word names, and what it
+  gives away after that it gives away as above, whether it grew before the fence or behind it.
+- *A split on a node that is no voter there.* The keys go and no note is written, so the right half
+  gets a mark if it comes here later.
 
 ## Each part left out
 
