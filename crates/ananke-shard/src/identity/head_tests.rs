@@ -43,25 +43,27 @@ fn here() -> Here {
     }
 }
 
-/// What a version of before D-327 reads of a `Here`, with the places of each number written out: the question, the
-/// state, what it reads, whether it has given up, the digest, the ranges, and node, count, store and time of each.
+/// What a version of before D-327 reads of a `Here`, each number at its place: the question, the state, what it reads and
+/// whether it has given up, the digest and the ranges, and then node, count, store and time of each of the three.
 // D-327
-fn read_before(body: &[u8]) -> Option<(u64, u8, u8, u8, u32, u32, Vec<(u64, u16, u64, u32)>)> {
+type Before = (u64, [u8; 3], [u32; 2], Vec<[u64; 4]>);
+
+fn read_before(body: &[u8]) -> Option<Before> {
     let body = body.get(..85)?;
     let long = |at: usize| u64::from_le_bytes(body[at..at + 8].try_into().expect("eight"));
     let four = |at: usize| u32::from_le_bytes(body[at..at + 4].try_into().expect("four"));
     let two = |at: usize| u16::from_le_bytes([body[at], body[at + 1]]);
-    let listed = |at: usize| (long(at), two(at + 8), long(at + 10), four(at + 18));
+    let listed = |at| {
+        [
+            long(at),
+            two(at + 8).into(),
+            long(at + 10),
+            four(at + 18).into(),
+        ]
+    };
+    let state = [body[8], body[9], body[10]];
     let list = [19, 41, 63].map(listed).to_vec();
-    Some((
-        long(0),
-        body[8],
-        body[9],
-        body[10],
-        four(11),
-        four(15),
-        list,
-    ))
+    Some((long(0), state, [four(11), four(15)], list))
 }
 
 /// A node of before reads the list of a new one as it reads its own, whatever lines stand behind it. And a new one reads
@@ -77,11 +79,9 @@ fn a_here_is_read_by_the_version_before_and_the_other_way_round() {
         beyond: Some(Vec::new()),
         ..here()
     };
-    let said = (0x0102_0304_0506_0708, 1, 1, 1, 0x1a2b_3c4d, 4);
-    let (one, two, three) = ((1, 1, 71, 1500), (2, 1, 72, NONE), (3, 1, 73, 1500));
-    let (question, is, reads, given_up, founding, unsettled) = said;
-    let list = vec![one, two, three];
-    let whole = Some((question, is, reads, given_up, founding, unsettled, list));
+    let never = u64::from(NONE);
+    let list = vec![[1, 1, 71, 1500], [2, 1, 72, never], [3, 1, 73, 1500]];
+    let whole = Some((0x0102_0304_0506_0708, [1, 1, 1], [0x1a2b_3c4d, 4], list));
     for new in [here(), none.clone(), before.clone()] {
         assert_eq!(read_before(&new.encode()), whole, "{new:?}");
     }
