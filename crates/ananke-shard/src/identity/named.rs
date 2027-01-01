@@ -532,20 +532,39 @@ impl Book {
 
     /// Rules 3 and 4 for a packet of the server, and rule 4 for a `Here` that answers no question: it only says
     /// that its sender goes by another list. `None` is a packet that nothing speaks against.
-    // D-314
-    fn compares(&mut self, at: SocketAddr, head: &Head, now: Instant) -> Option<Verdict> {
+    ///
+    /// No head says anything of a node beyond the three. So the old store of one hears this node's lines, and a `Here`
+    /// with a newer line than this node has is one of a newer list.
+    // D-314, D-327
+    fn compares(
+        &mut self,
+        at: SocketAddr,
+        head: &Head,
+        here: Option<&Here>,
+        now: Instant,
+    ) -> Option<Verdict> {
         let (three, carried) = (self.three(), head.kind == Kind::Carried);
         let mine = three.map(|id| self.listed(id).map_or(0, |(count, _)| short(count)));
         // What is on its way to the disk needs no second question.
         let known = three.map(|id| self.joined.get(&id).map_or(0, |(count, _)| short(*count)));
         let mut both = mine.into_iter().zip(known).zip(head.counts);
         let ahead = both.any(|((mine, known), other)| other > mine.max(known));
+        let newer = |one: &Beyond| {
+            let (id, count) = (one.listed.node, one.listed.count);
+            let known = self.joined.get(&id).map_or(0, |(count, _)| short(*count));
+            self.listed(id)
+                .is_some_and(|(mine, _)| count > known.max(short(mine)))
+        };
+        let ahead = ahead || here.is_some_and(|here| here.beyond.iter().flatten().any(newer));
         let behind = mine
             .into_iter()
             .zip(head.counts)
             .any(|(mine, other)| mine > other);
         let (same, on_file) = (mine == head.counts, self.on_file(head));
-        if self.is.rules == Variant::CountsNotCompared || same && on_file || !carried && !ahead {
+        let replaced = !three.contains(&head.node) && self.listed(head.node).is_some() && !on_file;
+        let behind = behind || replaced;
+        let fits = same && on_file && !ahead;
+        if self.is.rules == Variant::CountsNotCompared || fits || !carried && !ahead {
             return None;
         }
         // D-327: a head has no count of a node beyond the three, so only its answer says under which its store is.
@@ -974,7 +993,7 @@ impl Book {
         }
         self.hears(at, head, now);
         if member && (carried || head.kind == Kind::Here && !answers) {
-            if let Some(verdict) = self.compares(at, head, now) {
+            if let Some(verdict) = self.compares(at, head, here.as_ref(), now) {
                 return verdict;
             }
             // The broken node takes what is not on file. The right one is never here with such a packet.
@@ -1025,7 +1044,9 @@ impl Book {
             run: head.run,
             at: at.to_string(),
         };
-        self.is.node.peers.insert(head.node, last);
+        let before = self.is.node.peers.insert(head.node, last);
+        let another = before.filter(|before| before.store != head.store);
+        another.and_then(|before| self.heard.remove(&before.store));
         self.places.insert(head.node, at);
         self.heard.insert(head.store, now);
     }

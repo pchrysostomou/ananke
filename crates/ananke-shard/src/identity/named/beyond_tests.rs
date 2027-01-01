@@ -133,6 +133,18 @@ fn a_node_beyond_is_heard_by_the_store_on_its_line_alone() {
     );
     answers_it(&mut one, &four, 4, at_second(7));
     assert_eq!(one.unwritten(), None, "a lower count");
+    // The old store has heard node 1's lines with that, and asks. By the answer it ends.
+    let mut old = book(4, &[(4, 1)], Variant::Correct);
+    old.asks.clear();
+    let told = one.here(0, 0, at_second(7)).encode();
+    let verdict = sends(&mut old, &one, 1, Kind::Here, &told, at_second(7));
+    assert!(
+        matches!(verdict, Verdict::Lists(..)),
+        "it asks: {verdict:?}"
+    );
+    assert_eq!(old.replaced, None, "nobody asked for that");
+    answers_it(&mut old, &one, 1, at_second(7));
+    assert_eq!(old.replaced, Some(2));
     assert!(
         !hears(&mut one, &four, 4, at_second(9)),
         "nor after its answer"
