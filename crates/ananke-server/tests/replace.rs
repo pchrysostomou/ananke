@@ -351,9 +351,8 @@ fn an_order_beside_another_part_cluster_says_what_differs() {
     cluster.put("before", 2);
     let path = cluster.nodes[2].dir.join("node.toml");
     let text = read(&path);
-    let nodes = "[cluster.nodes]\n";
-    let another = format!("[cluster]\nbootstrap = [1, 3, 4]\n{nodes}4 = \"127.0.0.1:9\"\n");
-    write(&path, text.replace(nodes, &another));
+    // There node 4 stands in the place of node 2.
+    write(&path, text.replace("\n2 = ", "\n4 = "));
     cluster.nodes[2].loses_its_disk("kept");
     let data = cluster.nodes[2].dir.join("data");
     let before = holds(&data);
