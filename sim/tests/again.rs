@@ -358,6 +358,11 @@ fn made_after(
     runs
 }
 
+/// How many election timeouts the last step of a course may take: where the longest round trip of the run is shorter than
+/// one, and where it is not.
+const QUICK: u32 = 200;
+const SLOW: u32 = 1_000;
+
 /// No run of `course` is wrong. A third of them at least comes to what it is for: [`Made::Before`] did on 561 of 1,000
 /// seeds (run 53171290078), and by that share a hundred seeds that are drawn miss it in fewer than one of 10,000 cases.
 fn goes_on(name: &str, course: Made) {
@@ -375,9 +380,22 @@ fn goes_on(name: &str, course: Made) {
     );
     let came = runs.iter().filter(|(run, _)| run.came).count();
     let marked = runs.iter().filter(|(run, _)| run.marked).count();
+    let quick = runs.iter().filter(|(run, _)| run.most == QUICK).count();
+    let anew = runs.iter().filter(|(run, _)| run.anew).count();
     println!(
-        "{name}: {came} of {} seeds came to it, with a mark on {marked}",
-        runs.len()
+        "{name}: {came} of {} seeds came to it, with a mark on {marked}; each range went on within {QUICK} election \
+         timeouts on the {quick} whose round trip is shorter than one, and within {SLOW} on the other {}; node 3 went \
+         down in between on {anew}",
+        runs.len(),
+        runs.len() - quick
+    );
+    let slow = runs
+        .iter()
+        .all(|(run, _)| [QUICK, SLOW].contains(&run.most));
+    assert!(slow && 2 * quick > runs.len(), "quick on {quick} seeds");
+    assert!(
+        course != Made::Behind || 4 * anew >= runs.len(),
+        "node 3 went down on {anew} seeds"
     );
     assert!(
         course != Made::Early || 3 * marked >= runs.len(),
@@ -445,13 +463,14 @@ fn a_range_whose_age_nothing_shows_waits_for_its_word() {
     goes_on("made-early", Made::Early);
 }
 
-/// The nodes before D-326. The right half stands still on each seed, though node 1 has all of it.
+/// The nodes before D-326. The right half stands still on each seed, though node 1 has all of it. So each run goes on to
+/// the end of its last step, and there are as many of them in every tier.
 // D-326
 #[test]
 fn a_rebuilt_node_that_marks_every_new_range_leaves_a_young_one_standing_still() {
     let old = Some(RangeVariant::YoungRangeMarked);
     for course in [Made::Behind, Made::Before] {
-        let runs = made_after("made-old", seeds(), course, old);
+        let runs = made_after("made-old", BELIEVES, course, old);
         for (_, checked) in runs.into_iter().filter(|(run, _)| run.came) {
             let why = checked.expect_err("a range without a leader was not missed");
             let still = "stands still with nodes 1, 2 and 3 alive, and 1 of them votes there";
@@ -460,7 +479,7 @@ fn a_rebuilt_node_that_marks_every_new_range_leaves_a_young_one_standing_still()
     }
 }
 
-/// How many seeds a node that believes too much runs, in every tier.
+/// How many seeds a broken node runs, in every tier.
 const BELIEVES: u64 = 150;
 
 /// Nodes with `bug` have node 3 vote in a range that its lost store may have voted in, on some of the first seeds. The

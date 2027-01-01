@@ -22,7 +22,7 @@ use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::system::{FIRST_USER_RANGE, META_RANGE};
 use ananke_shard::variant::NodeVariants;
 
-use super::{CLIENTS, FIRST, Late, Seen, Stage, holds, split, staged_with};
+use super::{CLIENTS, FIRST, Late, MOST, Seen, Stage, holds, split, staged_with};
 use crate::own::{NODES, pick};
 use crate::tally;
 
@@ -36,17 +36,20 @@ const WELL: u64 = 1;
 const META: u64 = META_RANGE.get();
 /// What a run says that ends because a range does not go on.
 const STILL: Late = "every range goes on";
-/// So many election timeouts may pass until each range goes on. Other steps have 200 ([`super::MOST`]), and where a round
-/// trip takes longer than an election timeout they can be too few here. Until node 3 has its replica of the right half
-/// nobody but node 1 counts there, so a leader loses its office at each timeout in which its snapshot did not get on. On
-/// five of 1,000 seeds the right half had 37 to 42 leaders in those 200, and on three of them node 3 had its replica just
-/// before the end (run 53181937462).
+/// So many election timeouts may pass until each range goes on where a round trip can take as long as an election timeout
+/// or longer. Every other run has 200 for it, as every other step has ([`super::MOST`]). Until node 3 has its replica of
+/// the right half nobody but node 1 counts there, so a leader loses its office at each timeout in which its snapshot did
+/// not get on. On five of 1,000 seeds the right half had 37 to 42 leaders in 200 timeouts, and on three of them node 3 had
+/// its replica just before the end (run 53181937462). With 1,000 for each run the faster ones took 36 at most
+/// (run 53197031321).
 const LONG: u32 = 1_000;
 
 /// When node 2 loses its engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Course {
-    /// Once the two have split the range and node 1 has thrown the split away.
+    /// Once the two have split the range and node 1 has thrown the split away. In a drawn half of the runs node 3 goes down
+    /// for a moment once an install has taken the right half's keys from its left range. So what shows it the right half's
+    /// age after that it has from its disk.
     Behind,
     /// The same, and nobody has told the meta range of the right half by then: node 2 led the left range, and the meta
     /// range had just lost its leader with node 3. So node 1 alone knows of the right half, which nobody leads.
@@ -250,6 +253,10 @@ pub struct Report {
     pub marked: bool,
     /// The shortest election timeout, and how long a frame is on its way at most.
     pub slow: [Duration; 2],
+    /// How many election timeouts the last step had at most: 200, or 1,000 on a slow network.
+    pub most: u32,
+    /// Whether node 3 went down in between, as [`Course::Behind`] says.
+    pub anew: bool,
     /// The ranges that stand still since node 3 hears the others again, each with how many nodes vote there.
     pub still: Vec<(u64, usize)>,
     /// The run's header.
@@ -280,12 +287,24 @@ pub fn run(seed: u64, course: Course, bug: Option<RangeVariant>) -> Report {
     let bugs = (NodeVariants::default(), RangeVariants::of(bug.as_slice()));
     let sizes = super::Course::Split;
     let mut stage = staged_with(seed, sizes, bugs, rules, CLIENTS, Some(FEW));
-    let mut back = None;
+    let (mut back, mut anew) = (None, false);
+    let slow = [stage.timeout, stage.net.delay_max];
+    let most = if slow[1] * 2 < slow[0] { MOST } else { LONG };
     let mut goes = || -> Result<(), Late> {
         stage.is_made_without_node_3(course)?;
         stage.sim.heal();
         back = Some(stage.sim.trace_len());
-        stage.until_within(STILL, LONG, Seen::all_vote)?;
+        if course == Course::Behind && stage.drawn.below(2) == 0 {
+            stage.closely("the left range from behind the split", |seen| {
+                let at = |node| (node, FIRST_USER_RANGE);
+                seen.applied.get(&at(FIRST)) >= seen.split_at.get(&at(WELL))
+            })?;
+            stage.goes_down(FIRST);
+            stage.sim.run_for(stage.timeout);
+            stage.comes_back(FIRST);
+            anew = true;
+        }
+        stage.until_within(STILL, most, Seen::all_vote)?;
         if course == Course::Early {
             let right = stage.seen.right().ok_or("a right half")?;
             stage.sim.run_for(stage.timeout * 2);
@@ -333,7 +352,9 @@ pub fn run(seed: u64, course: Course, bug: Option<RangeVariant>) -> Report {
             let of = |range| right.is_some_and(|right| right == range);
             matches!(record.event, TraceEvent::RaftReseeded { server: FIRST, range } if of(range))
         }),
-        slow: [stage.timeout, stage.net.delay_max],
+        slow,
+        most,
+        anew,
         still: back.map_or_else(Vec::new, |back| still(seen, &records, back)),
         run,
         records,
@@ -370,7 +391,7 @@ impl Report {
     #[must_use]
     pub fn figures(&self) -> String {
         format!(
-            "seed {}, {:?}, late: {:?}, still: {:?}, marked: {}, in meta: {:?}, the right half: {:?}, {:?}",
+            "seed {}, {:?}, late: {:?}, still: {:?}, marked: {}, in meta: {:?}, the right half: {:?}, {:?}, anew: {}, within {}",
             self.seed,
             self.course,
             self.late,
@@ -378,7 +399,9 @@ impl Report {
             self.marked,
             self.named,
             self.right,
-            self.slow
+            self.slow,
+            self.anew,
+            self.most
         )
     }
 
