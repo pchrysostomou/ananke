@@ -55338,4 +55338,67 @@ a node that was filled again confirms no read any more. It does so again in each
 
 ---
 
-_Next entry: D-323. Add one before implementing anything not covered above._
+## D-326 — A range that was made after a node's loss needs no mark there, and a replica without a leader tells the meta range of its range (ananke#520)
+
+**Decided 2027-01-01.**
+
+**What was wrong.** A node that had lost its store gave a mark to each range that it did not have, for good, also to one
+that was made long after the loss, and its placeholders voted for nobody. So where a second node lost its store, a range
+split off in between stood still, although two nodes were well and one had all its data. In the simulator it did so on
+each of 1,000 seeds ([53167961425](https://github.com/pchrysostomou/ananke/actions/runs/53167961425)).
+
+**What is done.**
+- *The proof.* A rebuilt node takes a range R that it holds nothing of as any other node does, if a replica X here had
+  R's start key at a lower generation after the loss. X speaks for that if it has no mark, or has its word and has
+  applied the index that the word names. R was made later then, and the lost store never voted there
+  (docs/VOTES_AFTER_A_LOSS.md). An install makes R without a mark, and R's placeholder votes.
+- *The note.* An install that takes a part of its span from such an X writes that part and X's generation into the same
+  batch, under X's keys, 32 parts at most, with the number of X's store. A start reads it back.
+- *Where R begins.* An install brings R's descriptor. For a vote the node looks into its replica of the meta range, and
+  answers by it at the next question. A record counts only where R never gained a key by a merge, since a record that
+  was cut need not begin at R's start. An error of that read ends the server.
+- *Who tells the meta range.* The node that led R's parent at the split tells it, and each leader of R. The one can have
+  lost its store before it told, and then the other never comes. So a replica tells it too that asks for votes and has
+  heard no leader for ten longest election timeouts, and again after ten more. That is the clock by which the node asks
+  whether a replica is still of use (D-234), so the meta range hears no more of it than of those questions. A replica of
+  a range that was merged away tells an old record: where the meta range knows of the merge nothing changes, and else it
+  stands until somebody tells of the merge, and shows nothing that was not so.
+- All of it holds only where a store that was built after a loss can vote again (D-315).
+
+**Check 20 is changed.** It refused each vote of a placeholder on a node that had lost a store. Now it lets one pass
+where the trace shows that the range was made after the last loss: the split lies behind the word of its parent on that
+node, or the parent was made so itself. It asks the trace and not the node.
+
+**Turned down.** To ask the candidate where R begins: an older version does not know the packet, and the meta range has
+to know R anyway. To take X's word alone as proof: a split from before the loss can lie in X's log and not be applied.
+
+**How it was tested.** Each course has three nodes. Node 3 lost its store once and is cut off while the range is split.
+Then it comes back, and the right half has to go on.
+- *Behind* (node 2 loses its store behind the split) goes on on 1,000 of 1,000 seeds, *Before* (node 2 had not got its
+  word as the range was split) on all 558 that come to it. *Early* cuts node 3 off before it can know anything: the
+  right half waits for its word as before, on 1,000 seeds
+  ([53184593511](https://github.com/pchrysostomou/ananke/actions/runs/53184593511)). In *Untold* nobody had told the
+  meta range: it goes on on 1,000 of 1,000 seeds
+  ([53189990327](https://github.com/pchrysostomou/ananke/actions/runs/53189990327)).
+- The broken nodes: with `YoungRangeMarked`, the node before, R stands still on each seed that comes to it. With
+  `LeaderlessRangeUntold`, where only a leader tells, it does on 79 of 150 of *Untold*. `MarkedReplicaProves`, which
+  goes by an X with a mark, votes too early on 93 of 150 of *Early*. `WordProvesAtOnce`, which goes by the word alone,
+  does on 2 of 150, and no course brings about a range that was merged away before the loss (`ProofAtAnyGeneration`; the
+  same run). So the library asks the node by itself, for its vote and for the mark of an install, and the first and the
+  last three are wrong in both ([53187612138](https://github.com/pchrysostomou/ananke/actions/runs/53187612138)).
+- Nine planted faults are red at words written down before, beside green controls (that run and
+  [53188878835](https://github.com/pchrysostomou/ananke/actions/runs/53188878835)).
+- *Behind* stood still on 6 of 1,000 seeds at first
+  ([53181937462](https://github.com/pchrysostomou/ananke/actions/runs/53181937462)). On one node 3 was cut off before it
+  was settled, and the course waits for that now. On five the last step was too short, and has 1,000 timeouts now, not
+  200.
+
+**What stays open.**
+- Where a round trip takes longer than an election timeout, R's leader loses its office at each timeout in which the
+  snapshot for node 3 did not get on, 37 to 42 times in 20 seconds on those five seeds. R goes on once node 3 has it.
+- A store may be given up only once the node that was replaced before is settled (D-320), as before.
+- By reading, a program of a version before ignores the note. Nobody ran one on such a store.
+
+---
+
+_Next entry: D-327. Add one before implementing anything not covered above._
