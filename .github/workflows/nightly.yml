@@ -59,11 +59,12 @@ jobs:
     # The scheduled night's jobs keep their names; the other tiers name theirs.
     name: ${{ (inputs.tier || 'nightly') == 'premerge' && 'premerge, 1 000 seeds' || (inputs.tier || 'nightly') == 'both' && 'premerge 1 000, then 10 000 seeds' || '10 000 seeds' }} (${{ matrix.shard }})
     runs-on: ubuntu-latest
-    # A shard's tests took 27 to 39 minutes on the first sharded run (D-064); the limit is
-    # there so a hung run fails the night instead of holding a runner for five hours.
+    # A shard's tests took 27 to 39 minutes on the first sharded run (D-064), and up to 144 on
+    # 1 January 2027 (D-323); the limit is there so a hung run fails the night instead of
+    # holding a runner for five hours.
     # Under `both` the premerge step adds at most its own 60 minutes, so the nightly half
     # never has less time than a scheduled night (D-154).
-    timeout-minutes: ${{ (inputs.tier || 'nightly') == 'both' && 210 || 150 }}
+    timeout-minutes: ${{ (inputs.tier || 'nightly') == 'both' && 240 || 180 }}
     strategy:
       # A failing shard does not cancel the others: the night's result is every
       # sweep's verdict, not the first one.
@@ -71,7 +72,7 @@ jobs:
       matrix:
         # Every shard of the table, and `rest`. On one line, because
         # scripts/check-nightly-shards.sh reads it and holds it to the table (D-206).
-        shard: ["rest", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27"]
+        shard: ["rest", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32", "33"]
     steps:
       - uses: actions/checkout@v7
       # A run counts for a head only if every one of its jobs names that head's commit and
