@@ -71,22 +71,20 @@ keep them running.
 
 **A node that was filled votes again.** At first it takes what the others write and has no vote, so of three nodes both others
 have to run. Once it has caught up, the leader of each range tells it that it votes again there, and its log says so:
-`RaftVotesAgain`, with the number of the range. Wait for one such line for each range of which its log has said
-`RaftReseeded`, 0, 1 and 2 among them. That goes for a range too that a split makes on the node meanwhile: if the log says
-`RaftReseeded` of it, its own line comes later. If not, it votes at once, and no line says so. Once the last of these lines
-is there, another node may be away. Nobody has to do anything for it.
+`RaftVotesAgain`, with the number of the range. Nobody has to do anything for it.
 
-The log also says in how many ranges the node still waits, or lacks what the others hold: "node 3 waits for its word in 41
-ranges", once a minute at most, and at the end "node 3 is settled". At that line the others hold nothing that this node
-lacks, and it votes in each range. A node that hears neither of the others does not know, and says nothing until it does. So
-look at the last of these lines and at the node's connections before you take another node away.
+**Another node may be away once the log says "node 3 is settled", and not before.** At that line the others hold nothing
+that this node lacks, and it votes in each range. Until then the log says in how many ranges the node still waits, or lacks
+what the others hold: "node 3 waits for its word in 41 ranges", once a minute at most. The lines `RaftVotesAgain` are not
+enough for that, since the node can lack a range of which its log has said nothing. A node that hears neither of the others
+does not know, and says nothing until it does. So look at the last of these lines and at the node's connections first.
 
 **If several nodes end so at the same time,** look for one cause that they share. Nothing is lost by that, unless a log has
 `RaftRefused`. Do not empty a directory and do not start a node on a new one: put the cause right first.
 
 **If it is the same each time and the disk itself is broken,** this copy of the data does not come back by a start. As long
-as the other nodes are a majority they go on without this one. Keep the disk as it is. On a new one the node waits under its
-old number and does nothing, as the next part says.
+as the other nodes are a majority they go on without this one. Keep the disk as it is. The node gets a new one under its old
+number: see [what to do when the disk of a node is lost](#when-the-disk-of-a-node-is-lost).
 
 ## When a node waits
 
