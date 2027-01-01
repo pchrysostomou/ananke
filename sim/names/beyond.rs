@@ -24,6 +24,10 @@ use crate::raft::{self, client_addr, server_addr};
 use crate::ranges::fixture::{self, Cluster};
 use crate::ranges::{FIRST_RANGE, ROOT_RANGE};
 
+/// When node 5 starts, where there is one: node 4 has all its answers from the three by then, and nobody tells it of node
+/// 5 but that node itself.
+const LATER: Duration = Duration::from_secs(4);
+
 /// The three and the nodes up to `last`, which range 0 has by their names. Each goes by `rules`.
 fn cluster(seed: u64, rules: Variant, last: u64) -> Cluster {
     let configs = (1..=last).map(fixture::config);
@@ -32,10 +36,16 @@ fn cluster(seed: u64, rules: Variant, last: u64) -> Cluster {
         env.clone().spawn("node", async move {
             let written = found_by(env.clone(), &config, rules).await;
             written.expect("the disk takes it");
+            if config.id.0 == 5 {
+                env.clock().sleep(LATER).await;
+            }
             process(env, config, rules).await;
         });
     });
     cluster.named = true;
+    if last > 4 {
+        cluster.sim.run_for(LATER);
+    }
     for id in 4..=last {
         let at = name(ServerId(id));
         let answer = cluster.call(ROOT_RANGE, fixture::add(id, at));
