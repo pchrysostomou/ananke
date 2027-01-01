@@ -108,7 +108,8 @@ impl Init {
                     .map_or(String::new(), |at| format!(" at {at}"));
                 refused(format!(
                     "node {id} does not take this order. Ask node {node}{at}, with the file of node {node}: it \
-                     is the first of the three"
+                     is the first of the three. But only if none of the three has ever had data: else a disk may \
+                     not be mounted, so look there first"
                 ))
             }
             Told::Member(node, cluster) => refused(format!(
@@ -203,6 +204,15 @@ mod tests {
                 true,
                 Some(1),
                 ["Ask node 7,", "file of node 7"],
+            ),
+            (
+                Told::NotFirst(2),
+                true,
+                Some(1),
+                [
+                    "only if none of the three has ever had data",
+                    "a disk may not be mounted, so look there first",
+                ],
             ),
             (
                 Told::Member(2, 9),

@@ -227,7 +227,8 @@ impl Replace {
             }
             Told::Founds(cluster) => refused(format!(
                 "node {id} takes part in the founding of cluster {cluster}, so this disk takes no other one's place. \
-                 The founding goes on by itself once each of the three nodes runs"
+                 If the three nodes have had a cluster before, their disks may not be mounted: stop them and look \
+                 there. Else the founding goes on by itself once each of the three nodes runs"
             )),
             Told::Unknown => refused(format!(
                 "node {id} runs a version that cannot put a new disk in the place of a lost one. Start it with a \
@@ -284,7 +285,8 @@ impl Replace {
                 };
                 format!(
                     "node {node} is no member now: it has no data, or is at a founding, or takes the place of a lost \
-                     disk itself. Node {id} goes on once it is one. If the disk of node {node} is lost as well, no \
+                     disk itself. Without data its disk may not be mounted, so look there first. Node {id} goes on \
+                     once it is one. If the disk of node {node} is lost as well, no \
                      new disk helps: put back {back}"
                 )
             }

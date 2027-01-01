@@ -120,6 +120,8 @@ fn each_reason_to_wait_has_its_words_and_the_word_of_a_lost_disk_its_price() {
                     "put back one of the two old ones"
                 };
                 assert!(said.contains(back), "{begun}, {back}: {said}");
+                let look = "its disk may not be mounted, so look there first";
+                assert!(said.contains(look), "{look}: {said}");
             }
             names_init_last(&said);
             let founds = said.contains("ananke-server init");
@@ -244,6 +246,14 @@ fn each_other_answer_has_its_code_and_its_words() {
             Told::Founds(9),
             Some(REFUSED),
             ["the founding of cluster 9", "no other one's place"],
+        ),
+        (
+            Told::Founds(9),
+            Some(REFUSED),
+            [
+                "their disks may not be mounted: stop them and look there",
+                "Else the founding goes on by itself",
+            ],
         ),
         (
             Told::Unknown,
