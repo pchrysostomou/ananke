@@ -3,6 +3,9 @@
 // D-323
 
 use ananke_shard::identity::Variant;
+use ananke_sim::names::replacing::crashed::three_crashes;
+use ananke_sim::names::replacing::old::old_store;
+use ananke_sim::names::replacing::two::two_machines;
 use ananke_sim::names::replacing::{Steps, course, crashes};
 use ananke_sim::{seeds, sweep};
 
@@ -12,8 +15,8 @@ const BROKEN: u64 = 60;
 /// How many seeds are said at most where a course is red.
 const SAID: usize = 12;
 
-/// How often the first course has come to each of its steps on 1,000 seeds (run 53071116586).
-const COURSE: [(&str, u64); 11] = [
+/// How often the first course has come to each of its steps on 1,000 seeds (run 53154585679).
+const COURSE: [(&str, u64); 12] = [
     ("a range is cut in two", 1000),
     ("the first has its place", 1000),
     ("a leader starts anew beside it", 500),
@@ -23,8 +26,33 @@ const COURSE: [(&str, u64); 11] = [
     ("the second has its place", 1000),
     ("the second is settled", 1000),
     ("each range goes on without a third", 1000),
-    ("writes", 5_047_842),
-    ("reads", 5_047_470),
+    ("two new stores take a third one in", 500),
+    ("writes", 6_328_617),
+    ("reads", 6_328_262),
+];
+
+/// The same of the course of an old store (run 53154585679).
+const OLD: [(&str, u64); 20] = [
+    ("both hear the old store", 334),
+    ("one hears the old store", 333),
+    ("the old store is back between S2 and S4", 125),
+    ("the old store is back between the two S4", 125),
+    ("the second S4 is not over then", 125),
+    ("the old store is back between S4 and S6", 125),
+    ("S6 is not over then", 125),
+    ("the old store is back just behind S6", 125),
+    ("the old store is back much later", 125),
+    ("the old store is back while one of the others is away", 125),
+    ("the old store is back and hears nobody", 125),
+    ("the old store is back with one of the others alone", 125),
+    ("it was cut off and ran on", 504),
+    ("it was started again", 496),
+    ("the new one has its place", 1000),
+    ("the old one ends", 1000),
+    ("each range goes on without a third", 1000),
+    ("a range is cut in two", 1000),
+    ("writes", 5_569_126),
+    ("reads", 5_568_798),
 ];
 
 /// The same of the second course (run 53073178879), without the steps that it has from the first.
@@ -48,6 +76,34 @@ const CRASHES: [(&str, u64); 16] = [
     ),
     ("writes", 4_033_803),
     ("reads", 4_033_443),
+];
+
+/// The same of the course of three crashes (run 53156719765).
+const THREE: [(&str, u64); 12] = [
+    ("the first time the power goes before S4", 615),
+    ("the first time the power goes behind S4", 385),
+    ("the first time the power goes before S6", 641),
+    ("the first time the power goes behind S6", 359),
+    ("the second time the power goes before S4", 394),
+    ("the second time the power goes behind S4", 270),
+    ("the second time the power goes before S6", 248),
+    ("the second time the power goes behind S6", 88),
+    ("each range goes on without a third", 1000),
+    ("a range is cut in two", 668),
+    ("writes", 2_905_225),
+    ("reads", 2_904_867),
+];
+
+/// The same of the course of two machines with one order (run 53158358897).
+const TWO: [(&str, u64); 8] = [
+    ("one of the two has the place", 844),
+    ("none has the place until one is stopped", 156),
+    ("the one that is left gets the place", 584),
+    ("their seconds are close", 500),
+    ("each range goes on without a third", 1000),
+    ("a range is cut in two", 974),
+    ("writes", 3_050_275),
+    ("reads", 3_049_958),
 ];
 
 /// Asks that a course came to each step of `shown` at least half as often as that says, by the number of seeds.
@@ -119,6 +175,60 @@ fn a_node_is_replaced_over_a_crash_at_each_of_its_writes() {
     let steps = sweeps(|seed| crashes(seed, Variant::Correct));
     came(&steps, &COURSE[..9]);
     came(&steps, &CRASHES);
+}
+
+/// The node that counts as lost runs on, or its disk is started again.
+#[test]
+fn a_store_that_was_replaced_ends_whenever_it_is_back() {
+    let steps = sweeps(|seed| old_store(seed, Variant::Correct));
+    came(&steps, &OLD);
+}
+
+/// Two machines get the order for one lost node.
+#[test]
+fn one_of_two_machines_with_one_order_gets_the_place() {
+    let steps = sweeps(|seed| two_machines(seed, Variant::Correct));
+    came(&steps, &TWO);
+}
+
+/// Two nodes are replaced, and three machines lose their power meanwhile.
+#[test]
+fn two_nodes_are_replaced_over_three_crashes() {
+    let steps = sweeps(|seed| three_crashes(seed, Variant::Correct));
+    came(&steps, &THREE);
+}
+
+/// The old store is told that another one has its place, and goes on.
+#[test]
+fn an_old_store_that_goes_on_is_caught() {
+    is_caught(|seed| old_store(seed, Variant::OldStoreStays), "runs on");
+}
+
+/// The new node says `Take` while one of the others hears the old store.
+#[test]
+fn a_new_store_that_asks_beside_the_old_one_is_caught() {
+    is_caught(
+        |seed| old_store(seed, Variant::TakesBesideTheOld),
+        "asks for its place while the old store is heard",
+    );
+}
+
+/// A node writes the store of the second machine under the count that it has given to the first one.
+#[test]
+fn a_count_that_is_given_twice_is_caught() {
+    is_caught(
+        |seed| two_machines(seed, Variant::OneCountTwice),
+        "writes two stores of node",
+    );
+}
+
+/// A new store has its place once one of the two others has it, and that is so for both machines.
+#[test]
+fn a_new_store_that_runs_after_one_answer_is_caught() {
+    is_caught(
+        |seed| two_machines(seed, Variant::RunsAfterOneAnswer),
+        "does not have it on its disk",
+    );
 }
 
 /// A node says that it has the new store before that is on its disk. So the store has its place while one list is
