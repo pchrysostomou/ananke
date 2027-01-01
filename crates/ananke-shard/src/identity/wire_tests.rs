@@ -377,7 +377,11 @@ fn only_an_order_with_a_question_hears_how_far_it_is() {
         gone: false,
     };
     let end = Told::Member(1, 50);
-    let all = [Told::Replaces(false, None), Told::Replaces(true, None), end];
+    let all = [
+        Told::Replaces(false, None),
+        Told::Replaces(true, None),
+        end.clone(),
+    ];
     assert_eq!(
         hears(order.asking(5)),
         all,
