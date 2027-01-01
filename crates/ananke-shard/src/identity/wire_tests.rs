@@ -198,17 +198,18 @@ async fn asks<E: Environment>(env: E, heard: Arc<Mutex<Vec<(Kind, Bytes)>>>) {
             },
         },
     };
-    says(env, Kind::Carried, request.encode(), heard).await;
+    says(env, 9, Kind::Carried, request.encode(), heard).await;
 }
 
-/// A program at place 9 sends `body` to node 1. What it hears.
+/// A program at place `at` sends `body` to node 1. What it hears.
 async fn says<E: Environment>(
     env: E,
+    at: u8,
     kind: Kind,
     body: Bytes,
     heard: Arc<Mutex<Vec<(Kind, Bytes)>>>,
 ) {
-    let socket = env.net().bind(place(9)).await.expect("a socket");
+    let socket = env.net().bind(place(at)).await.expect("a socket");
     let head = Head {
         kind,
         cluster: 0,
@@ -360,8 +361,13 @@ fn hears(body: Bytes) -> Vec<Told> {
     first.clone().spawn("one", goes_on(first));
     person
         .clone()
-        .spawn("nine", says(person, Kind::Order, body, heard.clone()));
+        .spawn("nine", says(person, 9, Kind::Order, body, heard.clone()));
     sim.run_for(Duration::from_secs(3));
+    told(&heard)
+}
+
+/// What a person has been told so far.
+fn told(heard: &Mutex<Vec<(Kind, Bytes)>>) -> Vec<Told> {
     let heard = heard.lock().expect("no panic").clone();
     let told = heard.iter().filter(|(kind, _)| *kind == Kind::Told);
     told.map(|(_, body)| Told::decode(body).expect("whole"))
@@ -391,5 +397,56 @@ fn only_an_order_with_a_question_hears_how_far_it_is() {
         hears(order.encode()),
         [end],
         "an order without a question hears its end alone"
+    );
+}
+
+/// Node 1 gets the order twice, and says how far it is behind each.
+async fn is_asked_twice<E: Environment>(env: E) {
+    let is = identity::<E>([1, 2, 3], Variant::Correct);
+    let socket = env.net().bind(place(1)).await.expect("a socket");
+    let named = Named::node(env.clone(), socket, is.clone());
+    let mut wire = Wire::new(env, &named, is);
+    for told in [Told::Replaces(false, None), Told::Replaces(true, None)] {
+        while !matches!(wire.next().await, Event::Replace(_)) {}
+        wire.tell(told).await;
+    }
+    loop {
+        wire.next().await;
+    }
+}
+
+/// The order is typed again at another place while the same process is at it. From then on that one is told, and the
+/// first one is not.
+// D-324
+#[test]
+fn who_types_the_order_again_is_the_one_who_is_told() {
+    let mut sim = Sim::new(SimConfig::new(1));
+    let (one, eight, nine) = (sim.add_node(), sim.add_node(), sim.add_node());
+    let node = sim.env(one);
+    node.clone().spawn("one", is_asked_twice(node));
+    let order = super::super::Replaces {
+        node: 1,
+        gone: false,
+    };
+    let [first, again] = [(eight, 8), (nine, 9)].map(|(at, place)| {
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let (person, body) = (sim.env(at), order.asking(u64::from(place)));
+        person.clone().spawn(
+            "person",
+            says(person, place, Kind::Order, body, heard.clone()),
+        );
+        sim.run_for(Duration::from_secs(1));
+        heard
+    });
+    let (first, again) = (told(&first), told(&again));
+    assert_eq!(
+        again,
+        [Told::Replaces(true, None)],
+        "who types the order again is told"
+    );
+    assert_eq!(
+        first,
+        [Told::Replaces(false, None)],
+        "the first one is told no more"
     );
 }
