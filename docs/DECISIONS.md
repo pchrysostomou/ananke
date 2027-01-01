@@ -55122,6 +55122,8 @@ do the two do?
 without a majority, and nobody with the new list hears it. That follows from the rule; no run shows it. No command
 replaces a store yet.
 
+---
+
 ## D-321 — A model searches the orders around a store that votes again, and real cores play its shortest faults
 
 **Decided 2027-01-01**, for the program that runs real nodes (D-292). It changes no line of the product.
