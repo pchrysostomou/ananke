@@ -983,7 +983,9 @@ The apply cannot tell that replay from a first apply, since what would tell them
 in the engine the node lost, so a replica of R made by the apply of `s` on a quarantined
 replica of P takes the quarantine, in the same batch, and is stated quarantined at its
 creation (D-130). Where that replica of P was told that it votes again, the index that it keeps with the
-word tells them apart: an `s` behind it was made after the loss, and R has no quarantine (D-316). Q15 refuses a whole node at a loss and
+word tells them apart: an `s` behind it was made after the loss, and R has no quarantine (D-316). An install that makes R there
+gives it one, unless what installs took from the node's replicas shows that R was made after the loss. Then the
+placeholder of R votes too, and a replica that has R's key still shows it as well (D-326). Q15 refuses a whole node at a loss and
 re-seeds each of its replicas from its own leader, so each re-seeded replica draws its
 own incarnation and carries its own quarantine flag; that is why both are per replica
 (Q26). Kept per node store, a node that lost one table would be quarantined in every

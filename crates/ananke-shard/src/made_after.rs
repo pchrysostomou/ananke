@@ -10,8 +10,9 @@
 //!   loss can still lie ahead of it ([`speaks`]).
 //! - **What an install takes away is written down.** The new range comes here only once the replica has let go of its keys.
 //!   So the install keeps the part that went and the generation that the replica had there, in the same batch ([`Gone`]).
-//!   It stands under the replica's own keys, and each install into a range writes over what the sender had there: that
-//!   tells of the sender's loss.
+//!   It stands under the replica's own keys and names the replica's store. What the sender of an install had there tells of
+//!   the sender's loss: each install writes over it, and a start goes by no record that names another store, since a
+//!   program of before D-326 leaves it there.
 //! - **What is known of the range** ([`Known`]) is its descriptor, where an install brings it. A request for a vote has
 //!   none. So the node looks into its replica of the meta range, and by the next question it knows.
 // D-326
@@ -186,17 +187,18 @@ fn record_key(prefix: &KeyPrefix) -> Bytes {
 }
 
 /// Writes `gone` as the record of the range at `prefix`. An empty list takes the record away, also where only the sender
-/// of an install had one.
-pub(crate) fn record_into(prefix: &KeyPrefix, gone: &[Gone], batch: &mut WriteBatch) {
+/// of an install had one. `store` is the number of the replica's store.
+pub(crate) fn record_into(prefix: &KeyPrefix, store: u64, gone: &[Gone], batch: &mut WriteBatch) {
     if gone.is_empty() {
         batch.delete(record_key(prefix));
     } else {
-        batch.put(record_key(prefix), encode(gone));
+        batch.put(record_key(prefix), encode(store, gone));
     }
 }
 
-fn encode(gone: &[Gone]) -> Bytes {
+fn encode(store: u64, gone: &[Gone]) -> Bytes {
     let mut bytes = BytesMut::new();
+    bytes.put_u64(store);
     for part in gone {
         bytes.put_u64(part.generation);
         for key in [&part.start, &part.end] {
@@ -207,8 +209,10 @@ fn encode(gone: &[Gone]) -> Bytes {
     bytes.freeze()
 }
 
-fn decode(mut bytes: Bytes) -> io::Result<Vec<Gone>> {
+/// What the record `bytes` holds, if it is one of `store`.
+fn decode(mut bytes: Bytes, store: u64) -> io::Result<Vec<Gone>> {
     let short = || io::Error::new(io::ErrorKind::InvalidData, "a part that went is cut short");
+    let own = bytes.try_get_u64().map_err(|_| short())? == store;
     let mut gone = Vec::new();
     while bytes.has_remaining() {
         let generation = bytes.try_get_u64().map_err(|_| short())?;
@@ -225,6 +229,7 @@ fn decode(mut bytes: Bytes) -> io::Result<Vec<Gone>> {
             generation,
         });
     }
+    gone.retain(|_| own);
     Ok(gone)
 }
 
@@ -235,6 +240,7 @@ fn decode(mut bytes: Bytes) -> io::Result<Vec<Gone>> {
 /// The engine's, and `InvalidData` where the record is no list.
 pub(crate) async fn recorded<E: Environment>(store: &RaftStore<E>) -> io::Result<Vec<Gone>> {
     let record = store.engine().get(&record_key(store.prefix())).await?;
+    let decode = |bytes| decode(bytes, store.incarnation());
     record.map_or_else(|| Ok(Vec::new()), decode)
 }
 
@@ -349,13 +355,13 @@ mod tests {
 
     #[test]
     fn a_record_comes_back_from_its_bytes_and_a_short_one_is_refused() {
-        let (prefix, gone) = (KeyPrefix::group(2), gave_away());
-        let mut batch = WriteBatch::new();
-        record_into(&prefix, &gone, &mut batch);
-        let bytes = encode(&gone);
-        assert_eq!(decode(bytes.clone()).expect("a list"), gone);
-        for short in 1..bytes.len() {
-            assert!(decode(bytes.slice(..short)).is_err(), "{short}");
+        let gone = gave_away();
+        let bytes = encode(7, &gone);
+        let read = |bytes, store| decode(bytes, store).expect("a list");
+        assert_eq!(read(bytes.clone(), 7), gone);
+        assert_eq!(read(bytes.clone(), 8), Vec::new(), "the sender's record");
+        for short in (0..bytes.len()).filter(|short| *short != 8) {
+            assert!(decode(bytes.slice(..short), 7).is_err(), "{short}");
         }
     }
 }

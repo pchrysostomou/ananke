@@ -3088,7 +3088,7 @@ impl<E: Environment> Task<E> {
             made_after.after(range, old, &streamed, |gone| self.is_needed(gone))
         });
         if let Some(gone) = &gone {
-            made_after::record_into(store.prefix(), gone, &mut batch);
+            made_after::record_into(store.prefix(), repair.incarnation, gone, &mut batch);
         }
         // Phase 2's `SnapshotWithoutCurrentLast` on the node's install path, by its own
         // bit (Q37). RAFT.md:694 has it break "the staged `CURRENT` written last, after
@@ -3644,7 +3644,7 @@ impl<E: Environment> Task<E> {
         }
         // D-326: what the sender has there tells of its own loss.
         if self.config.votes_again() {
-            made_after::record_into(&prefix, &[], &mut batch);
+            made_after::record_into(&prefix, incarnation, &[], &mut batch);
         }
         let spans = vec![
             prefix.span(),
