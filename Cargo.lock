@@ -48,9 +48,11 @@ dependencies = [
 name = "ananke-server"
 version = "0.4.0"
 dependencies = [
+ "ananke-client",
  "ananke-env",
  "ananke-raft",
  "ananke-shard",
+ "ananke-sim",
  "ananke-storage",
  "bytes",
  "clap",
