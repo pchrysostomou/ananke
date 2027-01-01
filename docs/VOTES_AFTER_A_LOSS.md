@@ -44,9 +44,9 @@ entry of W, and whoever stands in W has entries of lower terms alone.
 **A.** If a leader L of term T commits E, every leader N of a term T' > T has E in the log it stood
 with. **B.** A term has one leader. Both by induction on the term, and within T' in the order in
 which its leaders won: let N be the first of them that breaks A or B. Then T' had at most one other
-leader when N won, N', and N' has all that lower terms commit. Whoever votes for N in T' has heard
-nobody else in T' before. So nothing there cut off E, nor a fence that a lower term committed, nor
-one of T' itself, which is an entry of N'.
+leader when N won, N', and N' has all that lower terms commit. Those by whose votes N won had heard
+nobody but N' in T' until then. So nothing there cut off E, nor a fence that a lower term committed,
+nor one of T' itself, which is an entry of N'.
 
 *A for T'.* Suppose N lacks entries that lower terms committed. Take as E the one **committed first
 in time**, by L in T. If E's configuration were neither N's nor its neighbour, N would lack a
@@ -144,14 +144,18 @@ which the model has not.
 states), and at the seeds of the premerge check and the night also four entries (20,774,487), four
 servers beside a change of the voters with one loss (14,427,915), and five servers with two terms
 (32,097,402). It leaves out an order where another one that it tries does no less: a loss, a word
-and an entry wait until somebody can tell, who stands waits until it has won, and what nobody can
-ask for any more is forgotten. The test compares this with a search that leaves nothing out, for
-each broken rule and the whole one, on small groups: at most three servers with two terms and three
-entries, or three terms and two, and four servers with two entries. It asks whether both find
-something wrong, not whether they find the same. The answer for a lost store is compared from a
-course of its own. Beside the test the whole rule held without anything left out on three servers at
-the size above (22,075,053 states) and beside the change of the voters (76,457,976; runs
-53053139982 and 53054569174).
+and an entry wait until somebody can tell, a server acknowledges all that it has, and who stands
+waits until it has won. So an entry that nobody has taken never lies before a configuration there.
+The test compares this with a search that leaves out no order, for each broken rule and the whole
+one, on small groups: at most three servers with two terms and three entries, or three terms and
+two, and four servers with two entries. It asks whether both find something wrong, not whether they
+find the same. In both searches an answer arrives at once, what nobody can ask for any more is
+forgotten, and servers that differ in name alone are taken for one. So the comparison shows nothing
+of these three. Without the last two each rule came to something wrong exactly where it had before,
+on five sizes of three servers (run 53059167560). The answer for a lost store is compared from a
+course of its own. Beside the test the whole rule held with no order left out on three servers at
+the size above (22,075,053 states) and beside the change of the voters (76,457,976; runs 53053139982
+and 53054569174).
 
 The one change that the model has, D for C with two terms and three entries, waits for less than the
 code's (D-231, D-317). For that change and at that size it allows what the code allows and more. It

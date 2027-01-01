@@ -17,7 +17,8 @@
 //!    its own term it changes nothing, since the fence is committed and the mark counts as much. A
 //!    rule that lets a store vote there is tried there too.
 //! 3. An entry is appended just before somebody takes it, or before its leader leaves its office: for
-//!    a later term, or because it loses its store.
+//!    a later term, or because it loses its store. So one that nobody has taken never lies before a
+//!    configuration.
 //! 4. A server acknowledges all of the leader's log that it has, and never less.
 //! 5. Who stands waits until it has won. Where it fails, whoever voted for it is in a lower term
 //!    without its standing and can do more. So at most two stand in a term, and a state in which one
@@ -26,7 +27,9 @@
 //!    replaced nobody asks more than which words it can have said.
 //!
 //! `the_reductions_hide_no_fault` compares the search with them and without them on small groups, and
-//! asks whether something is wrong, not what.
+//! asks whether something is wrong, not what. Three things are in both, so it shows nothing of them:
+//! an answer arrives at once, what no later event can ask for is forgotten ([`Model::tidy`]), and
+//! servers that differ in name alone are taken for one.
 
 use std::fmt;
 
