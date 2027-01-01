@@ -239,3 +239,121 @@ fn what_waits_at_a_socket_that_nobody_reads_is_bounded_in_bytes() {
         );
     });
 }
+
+#[test]
+fn a_socket_is_known_by_its_address_and_not_by_where_it_listens() {
+    RealEnv::run(|env| async move {
+        let other = env.net().bind(at("127.0.0.1:0")).await.expect("a socket");
+        let known = at("10.0.0.1:7101");
+        let sock = env.net().bind_known(at("0.0.0.0:0"), known).await;
+        let sock = sock.expect("a socket");
+        assert_eq!(sock.local_addr(), known);
+        let to = other.local_addr();
+        sock.send(to, "here".into()).await.expect("sent");
+        let (from, _) = other.recv().await.expect("a frame");
+        assert_eq!(from, known, "the answer goes to where the others know it");
+    });
+}
+
+/// A connection that the test has dialled itself, with `hello` as its first words, and what comes back first.
+async fn dialled(to: SocketAddr, hello: &str) -> (TcpStream, io::Result<u32>) {
+    let mut stream = TcpStream::connect(to).await.expect("a connection");
+    let hello = write_frame(&mut stream, MessageId::new(0), hello.as_bytes());
+    hello.await.expect("said");
+    let first = stream.read_u32().await;
+    (stream, first)
+}
+
+/// How many seconds it takes until the other side of `stream` closes it, which has to be.
+async fn closes(stream: &mut TcpStream) -> f32 {
+    let from = tokio::time::Instant::now();
+    let end = async { while stream.read_u8().await.is_ok() {} };
+    let ended = within(15, end).await;
+    assert!(ended.is_some(), "a silent connection is still open");
+    from.elapsed().as_secs_f32()
+}
+
+#[test]
+fn a_connection_on_which_nothing_comes_is_closed_from_both_ends() {
+    RealEnv::run(|env| async move {
+        let sock = env.net().bind(at("127.0.0.1:0")).await.expect("a socket");
+        // One that has dialled in, and is silent from then on.
+        let (mut silent, first) = dialled(sock.local_addr(), "ananke-net 2 dials").await;
+        assert_eq!(first.expect("an answer"), HERE);
+        let after = closes(&mut silent).await;
+        assert!((4.0..8.0).contains(&after), "closed after {after} seconds");
+        assert_eq!(keeps(&sock), 0, "and it is forgotten");
+        // One that this socket dials, and that says once that it is there.
+        let other = TcpListener::bind(at("127.0.0.1:0")).await.expect("bound");
+        let to = other.local_addr().expect("an address");
+        sock.send(to, "one".into()).await.expect("sent");
+        let (mut silent, _) = other.accept().await.expect("a connection");
+        silent.write_u32(HERE).await.expect("said");
+        let after = closes(&mut silent).await;
+        assert!((4.0..8.0).contains(&after), "closed after {after} seconds");
+    });
+}
+
+#[test]
+fn one_that_is_busy_for_longer_than_a_silence_loses_nothing() {
+    RealEnv::run(|env| async move {
+        let busy = env.net().bind(at("127.0.0.1:0")).await.expect("a socket");
+        let sock = env.net().bind(at("127.0.0.1:0")).await.expect("a socket");
+        let to = busy.local_addr();
+        // As much as has room at both, so that some of it waits on the way.
+        for number in 0..50_u8 {
+            let frame = vec![number; MIB];
+            sock.send(to, frame.into()).await.expect("sent");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(SILENCE + Duration::from_secs(3)).await;
+        for number in 0..50_u8 {
+            let frame = within(10, busy.recv()).await;
+            let (_, frame) = frame.expect("a frame is lost").expect("a frame");
+            assert_eq!(frame[0], number, "a frame is lost");
+        }
+    });
+}
+
+#[test]
+fn a_frame_that_comes_slowly_is_no_silence() {
+    RealEnv::run(|env| async move {
+        let sock = env.net().bind(at("127.0.0.1:0")).await.expect("a socket");
+        let hello = "ananke-net 2 at 127.0.0.1:7";
+        let (mut stream, _) = dialled(sock.local_addr(), hello).await;
+        stream.write_u32(8).await.expect("a length");
+        stream.write_u64(1).await.expect("an id");
+        for part in 0..8 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            stream.write_u8(part).await.expect("a part");
+        }
+        let frame = within(5, sock.recv()).await;
+        let (from, frame) = frame.expect("the slow frame is lost").expect("a frame");
+        let whole = [0, 1, 2, 3, 4, 5, 6, 7];
+        assert_eq!((from, &frame[..]), (at("127.0.0.1:7"), &whole[..]));
+    });
+}
+
+#[test]
+fn a_program_of_before_is_not_understood_and_that_is_said() {
+    RealEnv::run(|env| async move {
+        let sock = env.net().bind(at("127.0.0.1:0")).await.expect("a socket");
+        // It began with its address alone.
+        let (_, first) = dialled(sock.local_addr(), "127.0.0.1:7").await;
+        let first = first.map_err(|error| error.kind());
+        assert_eq!(first, Err(io::ErrorKind::UnexpectedEof), "closed at once");
+        // It closes a connection whose first words are no address.
+        let before = TcpListener::bind(at("127.0.0.1:0")).await.expect("bound");
+        let to = before.local_addr().expect("an address");
+        let closes = async {
+            let (mut stream, _) = before.accept().await.expect("a connection");
+            let (_, hello) = read_frame(&mut stream).await.expect("the first words");
+            assert!(
+                std::str::from_utf8(&hello).is_ok_and(|text| text.parse::<SocketAddr>().is_err())
+            );
+        };
+        let (dialled, ()) = tokio::join!(dial(to, at("127.0.0.1:8")), closes);
+        let error = dialled.expect_err("no connection").to_string();
+        assert!(error.contains("no node of this version"), "{error}");
+    });
+}

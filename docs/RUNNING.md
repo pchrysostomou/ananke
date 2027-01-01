@@ -49,6 +49,43 @@ kill $(cat node-*.pid)
 `client --help` lists the client's exit codes. After 4, *unknown*, a write may have happened or may still happen: read the key
 before you write again. To begin anew, delete the directory `three-nodes`.
 
+## Three machines instead of one
+
+Nobody has to log in yet, and nothing on the way is encrypted. Whoever reaches a node's port can read, write and remove
+every key, and give the orders of an operator. So this is only for a network that you trust as you trust the machines on
+it. Each file has to say so with `insecure_network = true`, and each start warns of it.
+
+Say that the machines are 10.0.0.1, 10.0.0.2 and 10.0.0.3. This is the file on the second one:
+
+```toml
+id = 2
+data = "/disk/ananke"
+insecure_network = true
+
+[cluster.nodes]
+1 = "10.0.0.1:7101"
+2 = "10.0.0.2:7101"
+3 = "10.0.0.3:7101"
+```
+
+- `[cluster.nodes]` is the same in all three: the addresses at which the nodes reach each other. They are numbers, as
+  nothing looks a name up.
+- `id` and `data` are the machine's own. `data` has to exist, and be empty at first.
+- `listen` is for a machine that does not have its own address from `[cluster.nodes]`, as behind a router that passes
+  the port on, in a container, or at many cloud providers. `listen = "0.0.0.0:7101"` listens on each address that the
+  machine has. The node goes on telling the others the one from `[cluster.nodes]`. A node that listens elsewhere does
+  not notice that its own line there is wrong: the logs of the two others say that it cannot be reached.
+- *A firewall* has to let through one port for each node, TCP, from the two other nodes and from each client. A client
+  needs none: it dials the nodes, and they answer on its own connections. So it can stand behind a router, and know
+  the nodes by other addresses than they know each other by.
+
+Type `init` at the first machine, and give a client the three addresses:
+`ananke-client --nodes 1=10.0.0.1:7101,2=10.0.0.2:7101,3=10.0.0.3:7101 put KEY VALUE`.
+
+A node that hears nothing from another one for five seconds ends the connection and dials again. If nobody answers then,
+its log has one line with `PeerUnreachable`, and one with `PeerReached` when the other one is back. That comes for a cut
+wire, for a machine that is gone, and for a node that stands still for so long.
+
 ## When the log has `RaftReadsFull`
 
 A leader answers a read once a second node has confirmed that it still leads. In that range 4,096 reads wait for this, so
@@ -152,7 +189,7 @@ is mounted it cannot refuse, and founds a second cluster.
 
 ## When a node gets another address
 
-Stop the node. In its own file change `listen` and its line in `[cluster.nodes]`, and start it again. It finds the
+Stop the node. In its own file change its line in `[cluster.nodes]`, and `listen` if it is there, and start it again. It finds the
 others by its file or by its `NODE` and tells them where it is, once a second until each has the new address in its own
 `NODE`. They need no change for that. Change its line in their files too, and start each of them again when it suits. A
 client's `--nodes` needs the new address as well.
