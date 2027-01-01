@@ -130,7 +130,9 @@ impl Client {
 
     /// Writes a number under one key after the other and reads it back.
     async fn runs(mut self, wrote: Arc<Mutex<Wrote>>) {
-        for number in 1u64.. {
+        let mut number = 0;
+        loop {
+            number += 1;
             let cut = std::mem::take(&mut wrote.lock().expect("no client panics").cut);
             if cut {
                 let split = Command::Split {
@@ -352,7 +354,7 @@ pub fn course(seed: u64, rules: Variant) -> Result<Steps, String> {
     *steps.entry("the first has its place").or_default() += 1;
     cuts(2);
     let leads = raft::leader_of_range(&it.cluster.sim, FIRST_RANGE);
-    if seed % 2 == 0 && leads != first {
+    if seed.is_multiple_of(2) && leads != first {
         it.starts_anew(leads);
         *steps.entry("a leader starts anew beside it").or_default() += 1;
     }
@@ -362,7 +364,7 @@ pub fn course(seed: u64, rules: Variant) -> Result<Steps, String> {
     }
     *steps.entry("the first is settled").or_default() += 1;
 
-    if seed / 2 % 2 == 0 {
+    if (seed / 2).is_multiple_of(2) {
         it.starts_anew(first);
         *steps.entry("the first starts anew").or_default() += 1;
     }
