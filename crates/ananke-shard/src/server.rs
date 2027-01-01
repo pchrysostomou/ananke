@@ -2233,7 +2233,8 @@ impl<E: Environment> ServerHost<E> {
             at.last_term,
             Some(config.clone()),
             Vec::new(),
-            self.on_a_reseed,
+            // What the install wrote: a range that was made after the loss has no mark (D-326).
+            store.quarantined(),
         );
         // The quarantine the install wrote on a node a re-seed rebuilt (D-035): this
         // replica may be one whose votes were in the engine the node lost.

@@ -1183,8 +1183,9 @@ mod tests {
         // D-276's one, by which a server joins a range without its last merge, D-278's one for takes
         // in a row, D-281's one, by which a leader takes up a merge that it may have to give up,
         // D-282's two for the records of `meta` that the apply task keeps, D-289's one for a
-        // whole line of jobs before a take, and D-294's one for a send that fails.
-        assert_eq!(RangeVariant::BUGS.len(), 69);
+        // whole line of jobs before a take, D-294's one for a send that fails, and D-326's four for a
+        // range that was made after the loss.
+        assert_eq!(RangeVariant::BUGS.len(), 73);
         for variant in RangeVariant::BUGS {
             assert_eq!(
                 variant.in_section_10(),
