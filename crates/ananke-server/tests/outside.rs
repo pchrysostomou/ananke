@@ -57,7 +57,7 @@ const EACH: usize = 100;
 const PATIENCE: Duration = Duration::from_secs(3);
 
 /// A write is answered so soon after each fault, and so soon after the end of each. Somebody else leads after one
-/// to two seconds, and longer where a vote is split. In the four cases of run 53158527409 the longest was 1.7 s.
+/// to two seconds, and longer where a vote is split. In the forty runs of 53165247042 the longest was 3.1 s.
 const ANSWERED: Duration = Duration::from_secs(10);
 
 /// For how long the test waits for what a cluster does by itself. It is far more than any of it takes.

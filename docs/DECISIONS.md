@@ -55338,4 +55338,66 @@ a node that was filled again confirms no read any more. It does so again in each
 
 ---
 
-_Next entry: D-323. Add one before implementing anything not covered above._
+## D-325 — Three real nodes are killed and stopped, and the checker of the simulator judges their answers
+
+**What was missing.** The simulator runs the code of a node on a clock, a network and a disk of its own. Nobody had
+looked whether real processes keep the promise that all answers fit one order of all operations.
+
+**What is done.** `crates/ananke-server/tests/outside.rs` starts three processes of the built program. Nine clients of
+the library write, read and delete three keys at a time. Six know all three nodes, and three know one each. Besides,
+each node is asked by hand all the time. Each key's operations go to `lin::check` in the crate of `sim/`, by a
+dev-dependency. Cargo takes the circle, and there is one checker only. A crate of its own for it was turned down: it
+would have moved the file and its users. A write that is *not done* is left out of the history. One whose end nobody
+knows stays open, and the clients leave its key.
+
+**The faults.** A seed draws a plan of nine. In eight of them the node that leads, or another one, is stopped (SIGSTOP,
+SIGCONT) or killed (SIGKILL), for 0.2 to 1.5 s or for 3 to 10 s, each kind once. In the ninth the node that leads is
+left alone: both others are stopped or killed for 0.5 to 3 s, then it is stopped or killed itself, and right behind it
+both others run again. A fault begins when the node of the one before has been handed the lead, since whoever hands it
+over brings that node up to date first. Each run draws a new seed and prints it. `ANANKE_OUTSIDE_SEED` repeats the plan,
+and not the run.
+
+**What is asked**
+- Each key's answers fit one order, with a read of each key from each node at the end.
+- No write that began while a node was alone is done before another one runs again.
+- A write is answered within 10 s of each fault and of each return. The longest in the forty runs below was 3.1 s.
+- A node that stood still says within 10 s whom it takes for the leader.
+- Somebody leads, and each node can be handed the lead, in a minute. Each node gives each key. No process ends by
+  itself, and no log has a panic.
+
+**A node that does not lead is silent.** It lets a `get` run out, as `server.rs` has it, and answers only the question
+who leads. The first form of this test took that silence for lost questions. So the question who leads stands behind the
+others now, and it has to be answered.
+
+**Shown red,** each fault beside green runs of the right program but where it says otherwise:
+- *Each node answers a `get` from its own copy.* In run 53164548039 one answer was wrong, to a question by hand, and the
+  clients that know one node only did not meet the fault. Since then each node is asked by hand during the whole load.
+  With that, 558 keys had answers that fit no order in the dev profile and 782 in the sweep profile (run 53166779376).
+- *A leader takes its own copy for a majority.* With both others killed it was red at the writes that were done while it
+  was alone, and at two keys with a lost write (run 53164548039). With both others stopped it was red at the first alone
+  (run 53163022089, whose controls were red for the silence above). Why no write was missing there has not been looked
+  up.
+- *A write is done when it is proposed, a leader panics, nobody stands for election for 12 s:* run 53159877827.
+- *A node refuses one key, a node does not say whom it follows:* run 53164548039. *Nobody says that it leads:* run
+  53168829198.
+- The second test has a wrong history by hand for each kind: an old value, a lost write, a value that was not done.
+
+**What it cannot show: an old leader that goes on answering.** With a leader that asks nobody before it answers a read,
+the test stayed green in runs 53158527409, 53159877827 and 53164548039. The log of the last one says why. The node went
+on at 16:17:42.630, its own clock had taken the lead from it at 16:17:42.629 (`RaftQuorumLost`), and it said that it
+knows no leader. With that clock switched off too, and with the leader stopped for 3 to 10 s in each fault, one of two
+runs was red (run 53165247042). One of 17 such stops gave old values. In 15 the node named the new leader, and in one it
+knew no leader. So a process that stands still hardly shows this fault. It takes a network that is cut, which is not
+built yet.
+
+**The right program** was green twenty times in each profile (run 53165247042): 3.5 million operations, 360 faults, at
+most 146 operations and 5 open ones on a key, and at most half a second to judge a run. With the questions by hand
+during the whole load it was green seven times more in each (run 53166779376). No fault of the product was found.
+
+**The time.** The load takes 52 to 82 s. It runs in the two jobs that have the tests of `ananke-server` already, which
+took 49 and 33 of their 90 minutes before (run 53058226443). No seed of the simulator moves, since nothing but this test
+and its two dev-dependencies is new.
+
+---
+
+_Next entry: D-326. Add one before implementing anything not covered above._
