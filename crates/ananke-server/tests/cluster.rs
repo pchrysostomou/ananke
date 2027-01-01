@@ -21,7 +21,7 @@ use kept::{Cluster, NO_VALUE, NOT_DONE, begin, client, end};
 use support::{
     KEYS, OPENED, Running, WAITS, addresses, end_of, holds, moves, read, runs, start, wait, write,
 };
-use three::{Node, three};
+use three::Node;
 
 impl Node {
     /// How often the node says `what`.
