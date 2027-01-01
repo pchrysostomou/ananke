@@ -209,6 +209,21 @@ fn an_order_that_waiting_does_not_help_ends() {
     );
 }
 
+/// Its store is on the lists of others perhaps, so it asks on, whatever it hears, and gets its place once they have a
+/// cluster again. If it stopped, it would stand still until its next start.
+// D-323
+#[test]
+fn an_order_asks_on_behind_its_first_write() {
+    let (mut state, _) = starts(None);
+    state.step(order(3));
+    assert_eq!(runs(&mut state, 1, MEMBER).written.len(), 1);
+    let did = runs(&mut state, 21, Is::Blank);
+    assert!(did.waits.contains(&("no cluster", 0)), "{did:?}");
+    assert_eq!(did.asks, 40, "an order that has written is given up");
+    let did = runs(&mut state, 41, MEMBER);
+    assert!(did.takes > 0 && did.written.is_empty(), "{did:?}");
+}
+
 // D-323
 #[test]
 fn a_start_goes_on_with_its_own_replace_alone() {
