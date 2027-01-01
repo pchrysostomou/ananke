@@ -55514,8 +55514,7 @@ without a line on their disks (read, not run). So the course has them come back 
 **What an older node does.** It reads a new `Here` as its own, and a new one reads its `Here` (a unit test).
 
 **What goes with the rule.** The test `a_real_address_is_the_last_other_node_that_was_heard_there` held that a real
-address is for the node that was last heard there. No packet of a node goes to one now. The same five cases ask by
-names.
+address is for the node last heard there. No packet of a node goes to one now. The same five cases ask by names.
 
 **Open.** No command adds a node yet. Range 0 still takes a real address in the record of a new node, and nobody reaches
 that node. Where nodes 4 and 5 have both moved while the three were away, they do not find each other. And nothing sees
