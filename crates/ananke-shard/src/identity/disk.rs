@@ -99,6 +99,10 @@ impl<E: Environment> Disk<E> {
             if let (Some(wire), Some(node)) = (wire.as_deref_mut(), state.stands()) {
                 wire.becomes(&node);
             }
+            // D-321
+            if let Some(wire) = wire.as_deref_mut() {
+                wire.replaces = state.replaces();
+            }
             event = match self.perform(last, actions, wire.as_deref_mut()).await {
                 Next::Event(event) => event,
                 Next::Waits => match wire.as_deref_mut() {

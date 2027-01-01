@@ -1,0 +1,183 @@
+//! The order `replace` at a node, with two others that always answer by the list with the old store (D-321).
+
+use std::collections::VecDeque;
+
+use super::super::founding::{Packet, To};
+use super::super::head::{self, Head, Is, Kind, Listed};
+use super::super::step::{Configured, End, Event, Found, NodeSays};
+use super::super::{Order, Run, Variant, file};
+use super::*;
+
+const IS: Configured = Configured {
+    node: 3,
+    founding: 4,
+    three: [1, 2, 3],
+};
+
+/// A start that finds this. It says first what it found, and that is left out.
+fn starts(node: Option<NodeFile>) -> (State, Vec<Action>) {
+    let mut state = State::new(IS, 7, Variant::Correct);
+    state.step(Event::Start);
+    let read = |node| NodeSays::Read(file::Read::Whole(node));
+    let found = Found::There {
+        node: node.map_or(NodeSays::Missing, read),
+        engine: EngineSays::default(),
+    };
+    let actions = state.step(Event::Found(found));
+    let does = actions.into_iter();
+    let does = does.filter(|action| !matches!(action, Action::Say(_)));
+    (state, does.collect())
+}
+
+fn order(node: u64) -> Event {
+    Event::Replace(Replaces { node, gone: false })
+}
+
+/// The answer of `node`, whose process is of a cluster where it is `is`.
+fn says(node: u64, question: u64, is: Is, fresh: u64) -> Event {
+    let member = is != Is::Blank;
+    let head = Head {
+        kind: Kind::Here,
+        cluster: if member { 9 } else { 0 },
+        node,
+        store: if member { 100 + node } else { 0 },
+        run: Run {
+            count: 1,
+            random: 1,
+        },
+        to: 0,
+        counts: [u16::from(member); 3],
+    };
+    let list = IS.three.map(|node| Listed {
+        node,
+        count: u16::from(member),
+        store: if member { 100 + node } else { 0 },
+        heard: None,
+    });
+    let here = head::Here {
+        question,
+        is,
+        reads: head::FORM,
+        given_up: false,
+        founding: IS.founding,
+        unsettled: Some(0),
+        list,
+    };
+    Event::Answer(head, here, fresh)
+}
+
+/// What a node has done: what it has written, for what it waited by its trace, and how many packets it has sent.
+#[derive(Debug, Default)]
+struct Did {
+    written: Vec<NodeFile>,
+    waits: Vec<(&'static str, u64)>,
+    asks: usize,
+    takes: usize,
+}
+
+/// Runs `state` from the second `from` on for twenty, with two others that are `is` and answer each question at once.
+fn runs(state: &mut State, from: u64, is: Is) -> Did {
+    let mut did = Did::default();
+    for second in from..from + 20 {
+        let fresh = 1000 * second + 1;
+        let mut todo = VecDeque::from(state.step(Event::Second(fresh)));
+        while let Some(action) = todo.pop_front() {
+            match action {
+                Action::Say(TraceEvent::NodeReplaceWaits { why, of, .. }) => {
+                    did.waits.push((why, of));
+                }
+                Action::Send(To::Node(node), Packet::Ask(question, _)) => {
+                    did.asks += 1;
+                    todo.extend(state.step(says(node, question, is, fresh + node)));
+                }
+                Action::Send(_, Packet::Take(_)) => did.takes += 1,
+                Action::Write(node) => {
+                    did.written.push(node);
+                    todo.extend(state.step(Event::Done));
+                }
+                other => panic!("nobody waits for {other:?}"),
+            }
+        }
+    }
+    did
+}
+
+const MEMBER: Is = Is::Stands(Standing::Member);
+
+// D-321
+#[test]
+fn a_replace_is_taken_for_the_nodes_own_number_alone() {
+    let (mut state, _) = starts(None);
+    let told = state.step(order(2));
+    let another = "node 3 takes the order of node 2";
+    assert_eq!(told, [Action::Tell(Told::OtherNode(3))], "{another}");
+    assert_eq!(runs(&mut state, 1, MEMBER).asks, 0, "{another}");
+    assert_eq!(state.step(order(3)), []);
+    let did = runs(&mut state, 21, MEMBER);
+    let written = did.written.iter().map(|node| (node.count, node.standing));
+    let joins = (2, Standing::Joining(Order::Replace));
+    assert_eq!(written.collect::<Vec<_>>(), [joins]);
+}
+
+/// The two others go on answering by the old list, so the order does not come to its end.
+// D-321
+#[test]
+fn an_order_that_comes_again_goes_on_with_the_store_that_was_drawn() {
+    let (mut state, _) = starts(None);
+    assert_eq!(state.step(order(3)), []);
+    let did = runs(&mut state, 1, MEMBER);
+    assert_eq!(did.written.len(), 1);
+    assert!(did.takes > 0, "{did:?}");
+    assert_eq!(state.step(order(3)), []);
+    let again = runs(&mut state, 21, MEMBER);
+    assert_eq!(again.written, [], "an order that comes again begins anew");
+    assert!(again.takes > 0, "{again:?}");
+}
+
+// D-321
+#[test]
+fn the_trace_says_for_what_an_order_waits_as_it_changes() {
+    let (mut state, _) = starts(None);
+    state.step(order(3));
+    let waits = runs(&mut state, 1, MEMBER).waits;
+    // Once it says `Take`, it waits for the answers to that.
+    let changes = [("answer", 1), ("quiet", 0), ("answer", 1)];
+    assert_eq!(waits, changes, "each change is said once");
+}
+
+/// Two others of no cluster. Whoever typed it waits for an `init`, and the node is as before the order.
+// D-321
+#[test]
+fn an_order_that_waiting_does_not_help_ends() {
+    let (mut state, _) = starts(None);
+    state.step(order(3));
+    let did = runs(&mut state, 1, Is::Blank);
+    assert_eq!(did.waits, [("answer", 1), ("no cluster", 0)]);
+    assert_eq!(did.asks, 2, "an order goes on that waiting does not help");
+}
+
+// D-321
+#[test]
+fn a_start_goes_on_with_its_own_replace_alone() {
+    let (mut state, _) = starts(None);
+    state.step(order(3));
+    let written = runs(&mut state, 1, MEMBER).written;
+    let [began] = &written[..] else {
+        panic!("one write");
+    };
+    let (mut state, does) = starts(Some(began.clone()));
+    let next = began.clone().started(7);
+    assert_eq!(does, [Action::Write(next)], "a start goes on with it");
+    state.step(Event::Done);
+    let did = runs(&mut state, 1, MEMBER);
+    assert!(did.takes > 0 && did.written.is_empty(), "{did:?}");
+    let ends = |change: fn(&mut NodeFile)| {
+        let mut another = began.clone();
+        change(&mut another);
+        starts(Some(another)).1
+    };
+    let other = ends(|node| node.node = 2);
+    assert_eq!(other, [Action::End(End::AnotherNode(2))]);
+    let other = ends(|node| node.founding += 1);
+    assert_eq!(other, [Action::End(End::AnotherFounding)]);
+}
