@@ -91,10 +91,19 @@ impl Client {
         }
     }
 
-    /// Asks for `command` at the range of key `number` until it is done.
+    /// Asks for `command` at the range of key `number` until it is answered.
     async fn asks(&mut self, number: u64, command: Command) -> Outcome {
-        self.seq += 1;
         loop {
+            if let Some(outcome) = self.tries(number, &command, usize::MAX).await {
+                return outcome;
+            }
+        }
+    }
+
+    /// Asks for `command` at the range of key `number`, so many times at most.
+    async fn tries(&mut self, number: u64, command: &Command, times: usize) -> Option<Outcome> {
+        self.seq += 1;
+        for _ in 0..times {
             let first = (range_of_key(&key(number)), FIRST_GENERATION);
             let (range, generation) = self.ranges.get(&number).copied().unwrap_or(first);
             let request = RangedRequest {
@@ -109,13 +118,14 @@ impl Client {
             let to = server_addr(PLACES[self.place % PLACES.len()]);
             let _ = self.sock.send(to, request.encode()).await;
             match self.hears(self.env.clock().now() + ANSWER).await {
-                Some(Reply::Outcome(outcome)) => return outcome,
+                Some(Reply::Outcome(outcome)) => return Some(outcome),
                 Some(Reply::RangeMismatch { descriptors }) if self.learns(number, &descriptors) => {
                 }
                 _ => self.place += 1,
             }
             self.env.clock().sleep(Duration::from_millis(5)).await;
         }
+        None
     }
 
     /// Whether one of `descriptors` has key `number` and says something new.
@@ -133,15 +143,19 @@ impl Client {
         let mut number = 0;
         loop {
             number += 1;
-            let cut = std::mem::take(&mut wrote.lock().expect("no client panics").cut);
+            // The answer to a split can stay away, and its range has gone by then. So it is asked for once in each
+            // turn, until the two keys are heard to have two ranges.
+            let cut = wrote.lock().expect("no client panics").cut;
             if cut {
                 let split = Command::Split {
                     key: key(1),
                     right: 0,
                 };
-                let done = self.asks(0, split).await == Outcome::Done;
+                self.tries(0, &split, PLACES.len()).await;
+                let of = |number| self.ranges.get(&number).map(|(range, _)| *range);
+                let apart = of(1).is_some_and(|right| right != of(0).unwrap_or(FIRST_RANGE));
                 let mut wrote = wrote.lock().expect("no client panics");
-                (wrote.cut, wrote.cuts) = (!done, wrote.cuts + usize::from(done));
+                (wrote.cut, wrote.cuts) = (!apart, wrote.cuts + usize::from(apart));
             }
             let (to, sent) = (number % KEYS, self.env.clock().now());
             let value = Bytes::from(number.to_string());
@@ -215,9 +229,18 @@ struct Course {
     places: BTreeMap<u64, (u64, NodeId)>,
     /// The stores of the machines that are lost.
     lost: Vec<u64>,
+    /// The two nodes that are replaced.
+    both: (u64, u64),
 }
 
 impl Course {
+    /// What is wrong by the trace, and where nothing is, `what`.
+    fn fails(&self, what: String) -> Result<Steps, String> {
+        let (records, (first, second)) = (self.cluster.sim.trace(), self.both);
+        let what = against(&records, &self.lost, first, second).unwrap_or(what);
+        Err(format!("seed {}: {what}", self.cluster.sim.seed()))
+    }
+
     fn file(&self, id: u64) -> ServerConfig {
         file(id, |of| self.places[&of].0)
     }
@@ -317,7 +340,6 @@ pub fn course(seed: u64, rules: Variant) -> Result<Steps, String> {
     let (first, stage, last) = (1 + seed % 3, seed / 2 % 3, 1 + seed / 12 % 3);
     let second = 1 + (first + seed / 3 % 2) % 3;
     let wait = Duration::from_millis(50 + seed % 11 * 200);
-    let fails = |what: String| Err(format!("seed {seed}: {what}"));
     let cluster = cluster(seed, rules);
     let places = [1, 2, 3].map(|id| (id, (id, cluster.node(id).0)));
     let mut it = Course {
@@ -325,6 +347,7 @@ pub fn course(seed: u64, rules: Variant) -> Result<Steps, String> {
         rules,
         places: places.into(),
         lost: Vec::new(),
+        both: (first, second),
     };
     let wrote = Arc::new(Mutex::new(Wrote::default()));
     let (env, writes) = (it.cluster.operator(), wrote.clone());
@@ -349,7 +372,7 @@ pub fn course(seed: u64, rules: Variant) -> Result<Steps, String> {
     it.cluster.sim.run_for(Duration::from_secs(4));
     cuts(1);
     if comes(&mut it.cluster.sim, mark, has_its_place(first)).is_none() {
-        return fails(format!("the new store of node {first} gets no place"));
+        return it.fails(format!("the new store of node {first} gets no place"));
     }
     *steps.entry("the first has its place").or_default() += 1;
     cuts(2);
@@ -360,7 +383,7 @@ pub fn course(seed: u64, rules: Variant) -> Result<Steps, String> {
     }
     let placed = it.cluster.sim.trace_len();
     if comes(&mut it.cluster.sim, placed, is_settled(first)).is_none() {
-        return fails(format!("the new store of node {first} is not settled"));
+        return it.fails(format!("the new store of node {first} is not settled"));
     }
     *steps.entry("the first is settled").or_default() += 1;
 
@@ -370,7 +393,7 @@ pub fn course(seed: u64, rules: Variant) -> Result<Steps, String> {
     }
     let mark = it.is_replaced(second, wait);
     if comes(&mut it.cluster.sim, mark, has_its_place(second)).is_none() {
-        return fails(format!("the new store of node {second} gets no place"));
+        return it.fails(format!("the new store of node {second} gets no place"));
     }
     *steps.entry("the second has its place").or_default() += 1;
     let waited = it.cluster.sim.trace_from(mark).iter().any(|record| {
@@ -382,7 +405,7 @@ pub fn course(seed: u64, rules: Variant) -> Result<Steps, String> {
         .or_default() += usize::from(waited);
     let placed = it.cluster.sim.trace_len();
     if comes(&mut it.cluster.sim, placed, is_settled(second)).is_none() {
-        return fails(format!("the new store of node {second} is not settled"));
+        return it.fails(format!("the new store of node {second} is not settled"));
     }
     *steps.entry("the second is settled").or_default() += 1;
 
@@ -391,7 +414,12 @@ pub fn course(seed: u64, rules: Variant) -> Result<Steps, String> {
     let new = || {
         let wrote = wrote.lock().expect("no client panics");
         let stands = (0..KEYS).find(|key| wrote.done.get(key).is_none_or(|(_, sent)| *sent < gone));
-        stands.map(|key| format!("nothing is written to k{key} once node {last} is away"))
+        stands.map(|key| {
+            let (writes, reads) = (wrote.writes, wrote.reads);
+            format!(
+                "nothing is written to k{key} once node {last} is away, after {writes} writes and {reads} reads"
+            )
+        })
     };
     for _ in 0..60 {
         it.cluster.sim.run_for(Duration::from_millis(500));
@@ -400,7 +428,7 @@ pub fn course(seed: u64, rules: Variant) -> Result<Steps, String> {
         }
     }
     if let Some(stands) = new() {
-        return fails(stands);
+        return it.fails(stands);
     }
     *steps
         .entry("each range goes on without a third")
@@ -408,14 +436,14 @@ pub fn course(seed: u64, rules: Variant) -> Result<Steps, String> {
 
     let records = it.cluster.sim.trace();
     if let Some(what) = against(&records, &it.lost, first, second) {
-        return fails(what);
+        return it.fails(what);
     }
     if let Err(two) = election_safety(crate::traced(&records)) {
-        return fails(two);
+        return it.fails(two);
     }
     let wrote = wrote.lock().expect("no client panics");
     if let Some(lost) = wrote.lost.first() {
-        return fails(lost.clone());
+        return it.fails(lost.clone());
     }
     steps.insert("a range is cut in two", wrote.cuts);
     steps.insert("writes", wrote.writes);
