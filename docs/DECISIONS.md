@@ -55272,7 +55272,16 @@ hear?
 reading no seed gets another course, and no digest was compared. An address beside "the old node still runs": an answer
 names no address of a store that it has heard, and a new field for it is more than a word.
 
-**Tests.** RUNS
+**Tests.** With three processes (`tests/replace.rs`): node 3 and then node 2 lose their disks, `replace` ends with 0 for
+each, and all that was written is read with each node away once. The old disk of node 3 ends with 16, and no range gets
+another leader. Node 3 is killed four times at drawn moments, and the order typed again ends with 0. In that run two
+kills came before the first write, two behind the place and none between (run 53141016273). An order waits for a node
+that is away and goes on by itself, a second disk waits until the first new one is settled, and without a cluster the
+order ends with 1 (run 53154258605). Nothing is written while a node is away or the old one is heard (run 53155752354).
+In the library: the packets there and back, the words of each reason, and what a node says when (runs 53154675585,
+53155752354, 53156625623 and 53157051559). Each new test was red with a fault at words written down before, beside a
+green control. No fault has tried the new words of `init` and of a node that waits. One fault was not caught: it left
+out a line that nothing needed, and that line is gone. The processes have not run since.
 
 ---
 
