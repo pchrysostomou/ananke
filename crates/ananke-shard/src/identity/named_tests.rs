@@ -153,7 +153,8 @@ fn a_member_goes_by_the_rules() {
             },
             Verdict::Drop(Why::ForAnother),
         ),
-        ("Take", from(2, Kind::Take, 101), Verdict::Drop(Why::NotYet)),
+        // D-323: a member answers a `Take`, and one without a body is as good as none.
+        ("Take", from(2, Kind::Take, 101), Verdict::Drop(Why::NoHead)),
         (
             "Refused",
             from(2, Kind::Refused, 101),
@@ -1513,25 +1514,24 @@ fn a_list_counts_where_its_giver_stands_on_the_joined_one() {
     assert_eq!(told.collect::<Vec<_>>(), [(2, (2, 212), NEW_TWO)]);
 }
 
-/// A version that does not know how a store is replaced drops both packets, as a member and before it is one.
-// D-319
+/// A member never asks for a place, so it drops a no. Who is none takes no new store in, and drops a `Take`.
+// D-319, D-323
 #[test]
-fn a_node_that_cannot_replace_drops_a_take_and_the_no_to_it() {
+fn a_take_is_for_a_member_and_the_no_to_it_for_who_has_asked() {
     let begins = Standing::Joining(Order::Init);
-    for standing in [Standing::Member, begins] {
-        for kind in [Kind::Take, Kind::Refused] {
-            let is = is(standing, Variant::Correct);
-            let verdict = judged(
-                is,
-                place(3),
-                from(3, kind, 101),
-                &Bytes::from_static(&[1; 13]),
-            );
-            assert_eq!(
-                verdict,
-                Verdict::Drop(Why::NotYet),
-                "{standing:?}, {kind:?}"
-            );
-        }
+    for (standing, kind) in [(Standing::Member, Kind::Refused), (begins, Kind::Take)] {
+        let is = is(standing, Variant::Correct);
+        let body = Bytes::from_static(&[1; 13]);
+        let verdict = judged(is, place(3), from(3, kind, 101), &body);
+        let drops = Verdict::Drop(Why::NotYet);
+        assert_eq!(verdict, drops, "{standing:?}, {kind:?}");
     }
 }
+
+// D-323
+#[path = "named/taking_tests.rs"]
+mod taking;
+
+// D-323
+#[path = "named/driver_tests.rs"]
+mod driver;

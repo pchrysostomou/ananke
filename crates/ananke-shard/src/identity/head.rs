@@ -50,12 +50,11 @@ pub enum Kind {
     Here = 2,
     /// "Ask me."
     Found = 3,
-    /// A new store asks for a node's place ([`Take`]). A version of before D-319 drops it, and nothing
-    /// that runs sends or takes it yet.
+    /// A new store asks for a node's place ([`Take`]). A version of before D-319 drops it.
     Take = 4,
     /// The answer that says no to [`Kind::Take`] ([`Refused`]). As that one.
     Refused = 5,
-    /// Another store has the place of the one that this is for. As those.
+    /// Another store has the place of the one that this is for. Nothing that runs sends or takes it.
     Gone = 6,
     /// An operator's order.
     Order = 7,

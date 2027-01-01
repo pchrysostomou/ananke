@@ -15,7 +15,8 @@
 //! | 3 | neither `NODE` nor an engine | waits for an order |
 //! | 4 | no `NODE`, but an engine | ends |
 //! | 6 | `NODE` is damaged | ends |
-//! | 8 | `joining restore`, `replace` or `add` | ends: this version cannot finish it |
+//! | 8 | `joining restore` or `add` | ends: this version cannot finish it |
+//! | 8a | `joining replace` | goes on with it ([`mod@super::ordered`]), but ends where the file names another node or founding, or the engine is not its own |
 //! | 7 | `joining init` | ends on an engine that is not its own; else goes on, or only waits where the file names another node or founding |
 //! | 9, 10 | a member, but not the file's node, or of another founding | ends |
 //! | 11 | a member, and no engine was ever marked there | ends: the engine is gone |
@@ -26,7 +27,7 @@
 //! Row 6a stands before 4 and 6, which tell a person how to give a disk up: nobody is told that of
 //! a disk that only needs the newer program. Row 15, another disk that has taken this one's place,
 //! comes with the packets, and ends a server that runs ([`mod@super::named`]).
-// D-306, D-318
+// D-306, D-318, D-323
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -35,6 +36,9 @@ use ananke_env::TraceEvent;
 use ananke_raft::store::{Marker, joining_mark};
 
 use super::founding::{Asked, Here, Packet, To, Told};
+use super::head::{self, Head, Refused};
+use super::ordered::Replaces;
+use super::replacing::{Replacing, Waits};
 use super::{NodeFile, Order, Standing, Variant};
 use crate::reseed::FIRST_GENERATION;
 
@@ -172,6 +176,15 @@ pub enum Event {
     /// Another node's packet, and the place that it came from.
     // D-309
     Packet(String, Packet, u64),
+    /// The order `replace`.
+    // D-323
+    Replace(Replaces),
+    /// Another node's answer, whole, while a `replace` is under way. The number is as above.
+    // D-323
+    Answer(Head, head::Here, u64),
+    /// Another node's no to a `Take` of this one.
+    // D-323
+    No(Head, Refused),
 }
 
 /// Why an action failed.
@@ -328,6 +341,9 @@ pub struct State {
     pub(super) heard: BTreeMap<u64, Here>,
     /// For how many seconds the first of the three has said nothing of this node's cluster.
     pub(super) silent: u32,
+    /// An order `replace` that is under way, and for what it waited when the trace last said so.
+    // D-323
+    pub(super) replaces: Option<(Replacing, Option<Waits>)>,
 }
 
 impl State {
@@ -345,6 +361,7 @@ impl State {
             question: None,
             heard: BTreeMap::new(),
             silent: 0,
+            replaces: None,
         }
     }
 
@@ -369,7 +386,9 @@ impl State {
                     self.whole = whole;
                     self.question = None;
                     self.heard.clear();
-                    if joins {
+                    if let Some((steps, _)) = &mut self.replaces {
+                        steps.done();
+                    } else if joins {
                         return vec![self.waits_for()];
                     }
                 }
@@ -378,11 +397,26 @@ impl State {
             Event::Failed(failure) => self.end(failure.into()),
             // D-309
             Event::Packet(at, packet, fresh) => self.packet(&at, packet, fresh),
+            // D-323
+            Event::Second(fresh) if self.at == At::Waiting && self.replaces() => {
+                self.order_second(fresh)
+            }
+            Event::Answer(head, here, fresh) if self.at == At::Waiting => {
+                self.order_hears(|steps| steps.hears(&head, &here, fresh))
+            }
+            Event::No(head, no) if self.at == At::Waiting => self.order_hears(|steps| {
+                steps.refused(&head, &no);
+                Vec::new()
+            }),
+            Event::Replace(order) if matches!(self.at, At::Waiting | At::Left) => {
+                self.replace(order)
+            }
             Event::Second(fresh) if self.at == At::Waiting => self.second(fresh),
             Event::Order(asked, fresh) if matches!(self.at, At::Waiting | At::Left) => {
                 self.order(asked, fresh)
             }
             Event::Found(_) | Event::Minute | Event::Second(_) | Event::Order(..) => Vec::new(),
+            Event::Replace(_) | Event::Answer(..) | Event::No(..) => Vec::new(),
         }
     }
 
@@ -419,10 +453,13 @@ impl State {
         }
     }
 
-    /// Rows 7 and 8.
+    /// Rows 7, 8 and 8a.
     fn joining(&mut self, order: Order, node: NodeFile, engine: &EngineSays) -> Vec<Action> {
         if order == Order::Restore {
             return self.end(End::CannotRestore);
+        }
+        if order == Order::Replace && self.variant != Variant::ReplaceFounds {
+            return self.replace_goes_on(node, engine);
         }
         // D-318: only a founding begins with an engine that has nothing. A node that joins a cluster of members
         // would forget with it what its number has said, and vote.
@@ -512,6 +549,10 @@ impl State {
         if !same {
             return self.end(End::AnotherDisk);
         }
+        // D-323: for what an order `replace` waits is said as it changes.
+        if self.replaces() {
+            return Vec::new();
+        }
         // A node with a blank directory says so each minute, and every one for whom it waits.
         let blank = self.says("blank", "waits", None);
         let blank = self.node.is_none().then_some(blank);
@@ -538,14 +579,14 @@ impl State {
     }
 
     /// The end of the process, for this reason.
-    fn end(&mut self, why: End) -> Vec<Action> {
+    pub(super) fn end(&mut self, why: End) -> Vec<Action> {
         self.at = At::Left;
         let says = self.says(&why.to_string(), "ends", self.node.as_ref());
         vec![says, Action::End(why)]
     }
 
     /// What a start found, for the trace.
-    fn says(&self, found: &str, does: &'static str, node: Option<&NodeFile>) -> Action {
+    pub(super) fn says(&self, found: &str, does: &'static str, node: Option<&NodeFile>) -> Action {
         Action::Say(TraceEvent::NodeIs {
             node: self.is.node,
             found: found.to_owned(),
