@@ -4,6 +4,9 @@ use ananke_env::TraceEvent;
 use ananke_env::sim::TraceRecord;
 use ananke_raft::steps::{Map, Set};
 
+/// How many splits back a range is followed. A trace in which a range comes from itself ends there.
+const GENERATIONS: usize = 1_000;
+
 /// A node, and a range that is meant on it.
 type Place = (u64, u64);
 
@@ -97,6 +100,12 @@ pub struct PlaceholderVotesOnce {
     ever: Set<Place>,
     /// The nodes that have lost a store.
     refused: Set<u64>,
+    /// Of each right half its parent, and the index of the split, by the record of any node.
+    // D-326
+    splits: Map<u64, (u64, u64)>,
+    /// Where the log of a replica ended as it was told that it votes again, since the node's last loss of a store.
+    // D-326
+    told: Map<Place, u64>,
     /// The placeholders each node has made: from its `RangeReplicaCreated` to the range's
     /// creation there.
     placeholders: Set<Place>,
@@ -134,7 +143,27 @@ impl PlaceholderVotesOnce {
                     self.silent.remove(&(node, *range));
                 }
             }
+            TraceEvent::RangeSplit {
+                range,
+                right,
+                index,
+                ..
+            } => {
+                self.splits.insert(*right, (*range, *index));
+            }
+            TraceEvent::RaftVotesAgain {
+                range,
+                last_index,
+                restored,
+                ..
+            } => {
+                let place = (node, *range);
+                let told_at = self.told.get(&place).copied().filter(|_| *restored);
+                let told_at = told_at.unwrap_or_default().max(*last_index);
+                self.told.insert(place, told_at);
+            }
             TraceEvent::RangeRemoved { range, .. } => {
+                self.told.remove(&(node, *range));
                 self.held.remove(&(node, *range));
                 self.promised.remove(&(node, *range));
                 self.silent.remove(&(node, *range));
@@ -147,6 +176,7 @@ impl PlaceholderVotesOnce {
                     places.retain(|(of, _)| *of != node);
                 }
                 self.promised.retain(|(of, _), _| *of != node);
+                self.told.retain(|(of, _), _| *of != node);
             }
             TraceEvent::RangeReplicaCreated { range } => {
                 self.placeholders.insert((node, *range));
@@ -222,6 +252,26 @@ impl PlaceholderVotesOnce {
         }
     }
 
+    /// Whether the trace shows that `range` was made after `node` lost its last store: the split that made it lies behind
+    /// the index at which the log of its parent there ended as the word came, or the parent was made so itself. Where it
+    /// shows nothing of it, the lost store may have voted in the range.
+    // D-326
+    fn was_made_after_the_loss(&self, node: u64, range: u64) -> bool {
+        let mut made = self.splits.get(&range);
+        let mut steps = 0;
+        while let Some((parent, index)) = made
+            && steps < GENERATIONS
+        {
+            let told_at = self.told.get(&(node, *parent));
+            if told_at.is_some_and(|told_at| index > told_at) {
+                return true;
+            }
+            made = self.splits.get(parent);
+            steps += 1;
+        }
+        false
+    }
+
     /// The placeholder of the range on the node grants `candidate` its vote or pre-vote in `term`:
     /// clauses 1 and 2.
     fn placeholder_grants(&mut self, place: Place, term: u64, candidate: u64, pre: bool) {
@@ -232,7 +282,7 @@ impl PlaceholderVotesOnce {
             term,
             vote: Some(candidate),
         };
-        let why = if self.refused.contains(&node) {
+        let why = if self.refused.contains(&node) && !self.was_made_after_the_loss(node, range) {
             "having lost a store: it traced no `RangeCreated` of the range and no \
              `RangesRestated` naming it since its last `RaftRefused`"
                 .to_owned()

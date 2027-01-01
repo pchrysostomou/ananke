@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use ananke_env::TraceEvent;
 use ananke_env::sim::{NetFaults, RunHeader, TraceRecord};
+use ananke_raft::invariants::no_vote_after_a_loss;
 use ananke_shard::identity::Variant;
 use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::system::FIRST_USER_RANGE;
@@ -328,6 +329,15 @@ impl Report {
             )),
             (Some(what), _) => fail(format!("not in time: {what}")),
         }
+    }
+
+    /// Whether no server voted in a range that its lost store may have voted in, whatever else is wrong with the run.
+    ///
+    /// # Errors
+    ///
+    /// The first vote.
+    pub fn votes_for_no_lost_store(&self) -> Result<(), String> {
+        no_vote_after_a_loss(crate::traced(&self.records))
     }
 
     /// The trace as moirae JSONL (D-052).
