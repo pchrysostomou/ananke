@@ -3,6 +3,8 @@
 //!
 //! - *Who dials.* A socket dials an address once it has a message for it, and sends what it has for that address on
 //!   this connection. Two nodes have two connections, one that each has dialled.
+//! - *What a socket sends to its own address* goes on no wire, since that address need not lead back to it. It goes to
+//!   what has come, and is dropped if there is no room.
 //! - *The first words* on a connection say who dials: a socket that is known by an address, or one that has none
 //!   ([`NO_ADDRESS`]), as a client. The other side says at once that it is there. Nothing else is sent before.
 //! - *An answer* to a socket with an address goes to that address. One without is named by its connection
@@ -14,6 +16,8 @@
 //!   [`SILENCE`] gives the connection up. So a cut without a word costs seconds and not the kernel's minutes. What
 //!   counts is any byte, so a long frame on a slow wire is no silence. Nor is a side that does not read: it says that
 //!   it is there all the same.
+//! - *A process that was stopped* looks at what has come meanwhile before it calls that time a silence, and looks
+//!   whether the other side has closed a connection before it hands a frame to it ([`LOOK`]).
 //! - *What waits* is bounded by its number and by its bytes, for each destination and at each socket. To go out, the
 //!   oldest makes room. What has come waits at its connection, and the sender feels that.
 //! - *Each task ends* with its socket.
@@ -22,15 +26,17 @@ use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr, SocketAddrV6};
+use std::pin::pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
+use tokio::net::tcp::WriteHalf;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 use super::emit;
 use super::watch::Runs;
@@ -48,6 +54,10 @@ const INBOUND_QUEUE_BYTES: usize = 2 * MAX_FRAME_LEN;
 const BEAT: Duration = Duration::from_secs(1);
 /// After so long without a byte a connection is given up, and a try to make one.
 const SILENCE: Duration = Duration::from_secs(5);
+/// So long a process that was stopped looks at what has come meanwhile. Its timers go off before it hears of that.
+const LOOK: Duration = Duration::from_millis(100);
+/// The log says once in this time at most that the connection to a node has broken.
+const TOLD: Duration = Duration::from_secs(60);
 const RECONNECT_MIN: Duration = Duration::from_millis(50);
 const RECONNECT_MAX: Duration = Duration::from_secs(2);
 
@@ -238,16 +248,6 @@ impl SendQueue {
         dropped
     }
 
-    async fn pop(&self) -> (MessageId, Bytes) {
-        loop {
-            let next = self.frames().pop();
-            match next {
-                Some(frame) => return frame,
-                None => self.notify.notified().await,
-            }
-        }
-    }
-
     fn is_empty(&self) -> bool {
         self.frames().waiting.is_empty()
     }
@@ -295,6 +295,10 @@ impl SocketInner {
             to,
             payload: msg.clone().into(),
         });
+        if to == self.shared.known && to != NO_ADDRESS {
+            self.shared.comes_from_itself(id, msg);
+            return Ok(());
+        }
         let mut peers = self.shared.peers();
         let (dropped, reason) = match peers.get(&to) {
             Some(queue) => (queue.push(id, msg), DropReason::QueueFull),
@@ -320,21 +324,25 @@ impl SocketInner {
 /// whenever it has ended.
 ///
 /// If the peer is a `node` of the cluster, the first try that fails is traced and the ones after it are not,
-/// until there is a connection again.
+/// until there is a connection again. That a connection has broken is traced once a minute at most.
 async fn dials(shared: Arc<Shared>, to: SocketAddr, node: Option<u64>, queue: Arc<SendQueue>) {
     let mut backoff = RECONNECT_MIN;
     let mut lost = false;
+    let mut told = None;
     loop {
         queue.filled().await;
-        let tried = timeout(SILENCE, dial(to, shared.known)).await;
-        match tried.unwrap_or_else(|_| Err(silent())) {
+        match heard(dial(to, shared.known)).await {
             Ok(stream) => {
                 backoff = RECONNECT_MIN;
                 if let Some(node) = node.filter(|_| lost) {
                     emit(TraceEvent::PeerReached { node, addr: to });
                 }
                 lost = false;
-                shared.carries(stream, to, &queue).await;
+                let error = shared.carries(stream, to, &queue).await;
+                if let Some(node) = node.filter(|_| again(&mut told, Instant::now())) {
+                    let (addr, error) = (to, error.to_string());
+                    emit(TraceEvent::PeerConnectionBroken { node, addr, error });
+                }
             }
             Err(error) => {
                 if let Some(node) = node.filter(|_| !lost) {
@@ -347,6 +355,15 @@ async fn dials(shared: Arc<Shared>, to: SocketAddr, node: Option<u64>, queue: Ar
             }
         }
     }
+}
+
+/// Whether the log says now what it has `told` before: once in [`TOLD`] at most.
+fn again(told: &mut Option<Instant>, now: Instant) -> bool {
+    let says = told.is_none_or(|told| now - told >= TOLD);
+    if says {
+        *told = Some(now);
+    }
+    says
 }
 
 /// A connection to `to`, once somebody there has said that he understands who dials: the socket `known`.
@@ -366,6 +383,16 @@ async fn dial(to: SocketAddr, known: SocketAddr) -> io::Result<TcpStream> {
             "what answers there is no node of this version of the program",
         )),
     }
+}
+
+/// What `comes` within [`SILENCE`]. A process that was stopped finds that this time is over before it hears of what
+/// has come meanwhile, so it looks once more before it calls that a silence.
+async fn heard<T>(comes: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    let mut comes = pin!(comes);
+    if let Ok(came) = timeout(SILENCE, &mut comes).await {
+        return came;
+    }
+    timeout(LOOK, comes).await.unwrap_or_else(|_| Err(silent()))
 }
 
 fn silent() -> io::Error {
@@ -448,19 +475,53 @@ impl Shared {
         }
     }
 
-    /// Writes what `queue` has and takes what comes from `from`, until the other side is gone or silent.
-    async fn carries(&self, mut stream: TcpStream, from: SocketAddr, queue: &SendQueue) {
+    /// Writes what `queue` has and takes what comes from `from`, until the other side is gone or silent. Gives which.
+    async fn carries(
+        &self,
+        mut stream: TcpStream,
+        from: SocketAddr,
+        queue: &SendQueue,
+    ) -> io::Error {
         let (mut comes, mut goes) = stream.split();
-        let takes = async { while self.takes(&mut comes, from).await.is_ok() {} };
+        let takes = async {
+            loop {
+                if let Err(ended) = self.takes(&mut comes, from).await {
+                    return ended;
+                }
+            }
+        };
         let gives = async {
-            while gives(&mut goes, queue).await.is_ok() {}
+            let mut said = Instant::now();
+            while gives(&mut goes, queue, &mut said).await.is_ok() {}
             // The other side is gone. What it has sent before can still be read, and then that ends too.
-            std::future::pending::<()>().await;
+            std::future::pending().await
         };
         tokio::select! {
-            () = takes => {}
-            () = gives => {}
+            ended = takes => ended,
+            ended = gives => ended,
         }
+    }
+
+    /// A frame that the socket has sent to its own address. Nobody can wait here until there is room for it.
+    fn comes_from_itself(&self, id: MessageId, frame: Bytes) {
+        let len = frame.len();
+        let bytes = u32::try_from(len).expect("no frame is longer than MAX_FRAME_LEN");
+        let room = self.room.clone().try_acquire_many_owned(bytes).ok();
+        let has_it = room.and_then(|room| self.inbound.try_send((self.known, frame, room)).ok());
+        match has_it {
+            Some(()) => self.delivered(id, self.known, len),
+            None => self.dropped(self.known, &[id], DropReason::QueueFull),
+        }
+    }
+
+    fn delivered(&self, id: MessageId, from: SocketAddr, len: usize) {
+        emit(TraceEvent::MessageDelivered {
+            dup: false,
+            id,
+            from,
+            to: self.known,
+            len,
+        });
     }
 
     /// Takes the next frame, once there is room for it.
@@ -476,24 +537,31 @@ impl Shared {
         let room = self.room.clone().acquire_many_owned(bytes).await;
         let arrived = (from, frame, room.map_err(|_| closed())?);
         self.inbound.send(arrived).await.map_err(|_| closed())?;
-        emit(TraceEvent::MessageDelivered {
-            dup: false,
-            id,
-            from,
-            to: self.known,
-            len,
-        });
+        self.delivered(id, from, len);
         Ok(())
     }
 }
 
-/// Writes the next frame, or that this side is there if none comes.
-async fn gives(goes: &mut (impl AsyncWrite + Unpin), queue: &SendQueue) -> io::Result<()> {
-    match timeout(BEAT, queue.pop()).await {
-        // A failed write loses this frame; nothing is retried (D-015).
-        Ok((id, frame)) => write_frame(goes, id, &frame).await,
-        Err(_) => goes.write_u32(HERE).await,
+/// Writes the next frame, or that this side is there if none comes. `said` is when it has written the last time.
+async fn gives(goes: &mut WriteHalf<'_>, queue: &SendQueue, said: &mut Instant) -> io::Result<()> {
+    let _ = timeout(BEAT, queue.filled()).await;
+    // The other side has heard nothing for as long, and may have closed. This process was stopped, and has not heard.
+    if said.elapsed() >= SILENCE {
+        sleep(LOOK).await;
     }
+    // What is handed to a closed connection is lost, and what stays in the queue goes out on the next one.
+    let either = Interest::READABLE | Interest::WRITABLE;
+    if goes.ready(either).await?.is_read_closed() {
+        return Err(io::ErrorKind::BrokenPipe.into());
+    }
+    let next = queue.frames().pop();
+    match next {
+        // A failed write loses this frame; nothing is retried (D-015).
+        Some((id, frame)) => write_frame(goes, id, &frame).await?,
+        None => goes.write_u32(HERE).await?,
+    }
+    *said = Instant::now();
+    Ok(())
 }
 
 /// The next frame, past each word that the other side is there.
@@ -520,9 +588,11 @@ async fn read_frame(comes: &mut (impl AsyncRead + Unpin)) -> io::Result<(Message
 async fn fill(comes: &mut (impl AsyncRead + Unpin), buf: &mut [u8]) -> io::Result<()> {
     let mut filled = 0;
     while filled < buf.len() {
-        let part = timeout(SILENCE, comes.read(&mut buf[filled..])).await;
-        match part.unwrap_or_else(|_| Err(silent()))? {
-            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+        match heard(comes.read(&mut buf[filled..])).await? {
+            0 => {
+                let what = "the other side has closed the connection";
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, what));
+            }
             read => filled += read,
         }
     }
@@ -541,8 +611,13 @@ async fn write_frame(
     goes.write_all(frame).await
 }
 
+#[cfg(any(test, feature = "wire"))]
+mod wire;
 #[cfg(test)]
 mod wires;
+
+#[cfg(any(test, feature = "wire"))]
+pub use self::wire::Wire;
 
 #[cfg(test)]
 mod tests {

@@ -47,6 +47,8 @@ pub use future::{Either, Race, race};
 pub use lean::{Payload, REFUSED, Said, Summary};
 pub use net::{MAX_FRAME_LEN, NO_ADDRESS, Network, Socket};
 pub use node::NodeId;
+#[cfg(feature = "wire")]
+pub use real::Wire;
 pub use real::{Lock, RealEnv, Watch, say, start_log};
 pub use rng::Rng;
 pub use task::{TaskHandle, TaskId};

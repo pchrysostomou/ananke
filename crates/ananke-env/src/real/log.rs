@@ -27,6 +27,8 @@ pub(super) fn level(event: &TraceEvent) -> Level {
         TraceEvent::RaftServerFailed { .. } | TraceEvent::FlusherFailed { .. } => Level::ERROR,
         TraceEvent::LongStep { .. }
         | TraceEvent::PeerUnreachable { .. }
+        // For one that breaks again each time it is the only sign (D-328).
+        | TraceEvent::PeerConnectionBroken { .. }
         // An address in the configuration or in `NODE` is another node's (D-311).
         | TraceEvent::NodeElsewhere { .. }
         | TraceEvent::NodeOlder { .. }
@@ -187,10 +189,10 @@ pub fn say(level: Level, text: &str) {
     let _ = std::io::stderr().lock().write_all(line.as_bytes());
 }
 
-struct Log<S> {
-    most: Level,
+pub(super) struct Log<S> {
+    pub(super) most: Level,
     /// Where a line goes: [`say`].
-    say: S,
+    pub(super) say: S,
 }
 
 /// The program has no spans, so there is nothing to keep of one.
