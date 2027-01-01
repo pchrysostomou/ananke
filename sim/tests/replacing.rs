@@ -18,8 +18,8 @@ const BROKEN: u64 = 60;
 /// How many seeds are said at most where a course is red.
 const SAID: usize = 12;
 
-/// How often the first course has come to each of its steps on 1,000 seeds (run 53154585679).
-const COURSE: [(&str, u64); 12] = [
+/// How often the first course has come to each of its steps on 1,000 seeds (run 53167235137, as in the four below).
+const COURSE: [(&str, u64); 13] = [
     ("a range is cut in two", 1000),
     ("the first has its place", 1000),
     ("a leader starts anew beside it", 500),
@@ -30,12 +30,13 @@ const COURSE: [(&str, u64); 12] = [
     ("the second is settled", 1000),
     ("each range goes on without a third", 1000),
     ("two new stores take a third one in", 500),
-    ("writes", 6_328_617),
-    ("reads", 6_328_262),
+    ("writes", 3_068_772),
+    ("reads", 9_182_076),
+    ("reads of what was written once", 3_060_395),
 ];
 
-/// The same of the course of an old store (run 53154585679).
-const OLD: [(&str, u64); 20] = [
+/// The same of the course of an old store.
+const OLD: [(&str, u64); 21] = [
     ("both hear the old store", 334),
     ("one hears the old store", 333),
     ("the old store is back between S2 and S4", 125),
@@ -54,59 +55,63 @@ const OLD: [(&str, u64); 20] = [
     ("the old one ends", 1000),
     ("each range goes on without a third", 1000),
     ("a range is cut in two", 1000),
-    ("writes", 5_569_126),
-    ("reads", 5_568_798),
+    ("writes", 2_974_221),
+    ("reads", 8_898_433),
+    ("reads of what was written once", 2_965_810),
 ];
 
-/// The same of the second course (run 53073178879), without the steps that it has from the first.
-const CRASHES: [(&str, u64); 16] = [
+/// The same of the second course, without the steps that it has from the first.
+const CRASHES: [(&str, u64); 17] = [
     ("the power goes at S2", 200),
-    ("the power goes at S2, and the write is there", 30),
-    ("the power goes at S2, and the write is not there", 170),
+    ("the power goes at S2, and the write is there", 31),
+    ("the power goes at S2, and the write is not there", 169),
     ("the power goes at S4", 400),
     ("the power goes at S4, and the write is there", 63),
     ("the power goes at S4, and the write is not there", 337),
     ("the power goes at S5", 200),
-    ("the power goes at S5, and the mark is there", 44),
-    ("the power goes at S5, and the mark is not there", 156),
+    ("the power goes at S5, and the mark is there", 48),
+    ("the power goes at S5, and the mark is not there", 152),
     ("the power goes at S6", 200),
-    ("the power goes at S6, and the write is there", 36),
-    ("the power goes at S6, and the write is not there", 164),
-    ("nobody types it again", 417),
+    ("the power goes at S6, and the write is there", 37),
+    ("the power goes at S6, and the write is not there", 163),
+    ("nobody types it again", 416),
     (
         "the second order waits while the first store is cut off",
         500,
     ),
-    ("writes", 4_033_803),
-    ("reads", 4_033_443),
+    ("writes", 1_921_916),
+    ("reads", 5_741_572),
+    ("reads of what was written once", 1_913_535),
 ];
 
-/// The same of the course of three crashes (run 53156719765).
-const THREE: [(&str, u64); 12] = [
+/// The same of the course of three crashes.
+const THREE: [(&str, u64); 13] = [
     ("the first time the power goes before S4", 615),
     ("the first time the power goes behind S4", 385),
-    ("the first time the power goes before S6", 641),
-    ("the first time the power goes behind S6", 359),
-    ("the second time the power goes before S4", 394),
-    ("the second time the power goes behind S4", 270),
-    ("the second time the power goes before S6", 248),
-    ("the second time the power goes behind S6", 88),
+    ("the first time the power goes before S6", 643),
+    ("the first time the power goes behind S6", 357),
+    ("the second time the power goes before S4", 410),
+    ("the second time the power goes behind S4", 254),
+    ("the second time the power goes before S6", 245),
+    ("the second time the power goes behind S6", 91),
     ("each range goes on without a third", 1000),
     ("a range is cut in two", 668),
-    ("writes", 2_905_225),
-    ("reads", 2_904_867),
+    ("writes", 1_387_462),
+    ("reads", 4_138_162),
+    ("reads of what was written once", 1_379_056),
 ];
 
-/// The same of the course of two machines with one order (run 53158358897).
-const TWO: [(&str, u64); 8] = [
-    ("one of the two has the place", 844),
-    ("none has the place until one is stopped", 156),
-    ("the one that is left gets the place", 584),
+/// The same of the course of two machines with one order.
+const TWO: [(&str, u64); 9] = [
+    ("one of the two has the place", 841),
+    ("none has the place until one is stopped", 159),
+    ("the one that is left gets the place", 575),
     ("their seconds are close", 500),
     ("each range goes on without a third", 1000),
-    ("a range is cut in two", 974),
-    ("writes", 3_050_275),
-    ("reads", 3_049_958),
+    ("a range is cut in two", 968),
+    ("writes", 1_515_380),
+    ("reads", 4_521_978),
+    ("reads of what was written once", 1_507_018),
 ];
 
 /// The seeds of the first of the two tests that share a course, or of the second. The first has them all, up to 1,000.
