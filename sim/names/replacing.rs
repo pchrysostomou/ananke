@@ -58,6 +58,8 @@ struct Wrote {
     done: BTreeMap<u64, (u64, Instant)>,
     writes: usize,
     reads: usize,
+    /// The last no that the client got, and from where.
+    refused: String,
     /// Each read that did not have it.
     lost: Vec<String>,
     /// Whether the first user range is to be cut in two, and how often that was done.
@@ -67,6 +69,7 @@ struct Wrote {
 
 struct Client {
     env: SimEnv,
+    wrote: Arc<Mutex<Wrote>>,
     sock: Named<SimEnv>,
     seq: u64,
     /// Which of [`PLACES`] has answered last.
@@ -118,6 +121,12 @@ impl Client {
             let to = server_addr(PLACES[self.place % PLACES.len()]);
             let _ = self.sock.send(to, request.encode()).await;
             match self.hears(self.env.clock().now() + ANSWER).await {
+                // A node that waits says so to a client, and nothing was done there.
+                Some(Reply::Outcome(Outcome::Refused(why))) => {
+                    self.wrote.lock().expect("no client panics").refused =
+                        format!("{why:?} by {to}");
+                    self.place += 1;
+                }
                 Some(Reply::Outcome(outcome)) => return Some(outcome),
                 Some(Reply::RangeMismatch { descriptors }) if self.learns(number, &descriptors) => {
                 }
@@ -139,7 +148,8 @@ impl Client {
     }
 
     /// Writes a number under one key after the other and reads it back.
-    async fn runs(mut self, wrote: Arc<Mutex<Wrote>>) {
+    async fn runs(mut self) {
+        let wrote = self.wrote.clone();
         let mut number = 0;
         loop {
             number += 1;
@@ -356,11 +366,12 @@ pub fn course(seed: u64, rules: Variant) -> Result<Steps, String> {
         let client = Client {
             sock: Named::client(env.clone(), sock),
             env,
+            wrote: writes,
             seq: 0,
             place: 0,
             ranges: BTreeMap::new(),
         };
-        client.runs(writes).await;
+        client.runs().await;
     });
     let cuts = |at: u64| wrote.lock().expect("no client panics").cut |= at == stage;
     let mut steps = Steps::new();
@@ -415,9 +426,9 @@ pub fn course(seed: u64, rules: Variant) -> Result<Steps, String> {
         let wrote = wrote.lock().expect("no client panics");
         let stands = (0..KEYS).find(|key| wrote.done.get(key).is_none_or(|(_, sent)| *sent < gone));
         stands.map(|key| {
-            let (writes, reads) = (wrote.writes, wrote.reads);
+            let (writes, reads, no) = (wrote.writes, wrote.reads, &wrote.refused);
             format!(
-                "nothing is written to k{key} once node {last} is away, after {writes} writes and {reads} reads"
+                "nothing is written to k{key} once node {last} is away, after {writes} writes and {reads} reads, the last no: {no}"
             )
         })
     };
