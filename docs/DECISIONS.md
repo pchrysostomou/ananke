@@ -55126,21 +55126,21 @@ replaces a store yet.
 
 **Decided 2027-01-01**, for the program that runs real nodes (D-292). It changes no line of the product.
 
-**Question.** A store that was built after a loss votes again (D-315, D-316). Why that is safe stood in a proof outside
-this repository, and beside it a model that ran as a trial. Who changes the rule later finds neither. What stays here,
-and what says that it is about the code?
+**Question.** A store that was built after a loss votes again (D-315, D-316). Why that is safe stood in a proof and a
+model outside this repository. Whoever changes the rule finds neither. What stays here, and what ties it to the code?
 
 **Decided.** Three things, and each rests on the one before.
 
 1. *The document.* `docs/VOTES_AFTER_A_LOSS.md` has the rule by itself, the proof for the rule as it is built, what goes
-wrong without each part, and what is held by reading alone. The proof covers any number of servers, terms, losses and
-changes. 2. *The model.* `crates/ananke-raft/tests/votes_after_a_loss.rs` searches the orders of events of a small
-group. It has one thread and no clock, and nothing in it is random. The whole rule holds, and without any one of nine
-parts the test finds what goes wrong. The number of states is asserted, so that a search that leaves more out is seen.
+   wrong without each part, and what is held by reading alone. The proof covers any number of servers, terms, losses and
+   changes.
+2. *The model.* `crates/ananke-raft/tests/votes_after_a_loss.rs` searches the orders of events of a small group. It has
+   one thread and no clock, and nothing in it is random. The whole rule holds, and without any one of nine parts the
+   test finds what goes wrong. The number of states is asserted, so that a search that leaves more out is seen.
 3. *The tie.* `votes_after_a_loss/cores.rs` plays the shortest courses on real cores, once with the part left out in the
-core and once with nothing left out. After each act but the last, the terms, the leaders and the entries of the cores
-are compared with the model's. Five parts are played there; five courses are in `sim/cores/tests/votes_again.rs`
-already, by hand.
+   core and once with nothing left out. After each act but the last, the terms, the leaders and the entries of the cores
+   are compared with the model's. Five parts are played there; five courses are in `sim/cores/tests/votes_again.rs`
+   already, by hand.
 
 **What the model leaves out.** Time, snapshots, splits, merges, placeholders that become replicas, a third loss, and a
 start without a loss, which by reading adds nothing: all but the role is on the disk. Its one change of the voters waits
@@ -55152,16 +55152,17 @@ until somebody can tell, and who stands waits until it has won. A test compares 
 order, for eleven rules on seven sizes (at most 3 servers with 2 terms and 3 entries or 3 and 2, or 4 servers with 2 and
 2; two of the sizes below 1,000 seeds), and from the course of the slow answer. It asks whether something is wrong, not
 what. In both an answer arrives at once, what nobody can ask for is forgotten, and servers that differ in name alone are
-one, so the comparison shows nothing of these. Without the last two each rule came to something wrong where it had
-before, on five sizes of three servers (run 53059167560). With no order left out the whole rule also held at the first
-size below (22,075,053 states) and beside the change (76,457,976), in runs 53053139982 and 53054569174.
+one, so it shows nothing of these (run 53059167560 tried the last two). With no order left out the whole rule also held
+at the first size below (22,075,053 states) and beside the change (76,457,976), in runs 53053139982 and 53054569174.
 
 **Measured** (run 53054569174; the whole rule, one thread, the sweep profile):
 
-| Group | States | Time | Memory | |---|---|---|---| | 3 servers, 3 terms, 3 entries, 2 losses | 3,833,964 | 20.7 s
-(256.1 s without optimization) | 203 MB | | the same with 4 entries | 20,774,487 | 110.4 s | 892 MB | | 4 servers, a
-change of the voters, 2 terms, 1 loss | 14,427,915 | 59.3 s | 754 MB | | 5 servers, 2 terms, 3 entries, 2 losses |
-32,097,402 | 211.1 s | 1,786 MB |
+| Group | States | Time | Memory |
+|---|---|---|---|
+| 3 servers, 3 terms, 3 entries, 2 losses | 3,833,964 | 20.7 s (256.1 s without optimization) | 203 MB |
+| the same with 4 entries | 20,774,487 | 110.4 s | 892 MB |
+| 4 servers, a change of the voters, 2 terms, 1 loss | 14,427,915 | 59.3 s | 754 MB |
+| 5 servers, 2 terms, 3 entries, 2 losses | 32,097,402 | 211.1 s | 1,786 MB |
 
 The last three run from 1,000 seeds on. The first runs at the gate, and not at CI's 100 seeds, whose shard builds
 without optimization. The whole binary takes 17 s at 20 seeds and 256 s at 1,000, and without optimization 71 s at 100
