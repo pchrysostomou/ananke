@@ -21,8 +21,9 @@ use std::pin::pin;
 
 use ananke_env::sim::SimEnv;
 use ananke_env::{Clock, Either, Network, Socket, race};
+use ananke_raft::apply::user_key;
 use ananke_raft::client::Request;
-use ananke_shard::client::{RangedRequest, RangedResponse};
+use ananke_shard::client::{Cache, RangedRequest, RangedResponse};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
 use ananke_shard::identity::{Named, Replaces, Told};
 use ananke_shard::range::RangeId;
@@ -72,10 +73,10 @@ struct Client {
     wrote: Arc<Mutex<Wrote>>,
     sock: Named<SimEnv>,
     seq: u64,
-    /// Which of [`PLACES`] has answered last.
-    place: usize,
-    /// Where each key is by now, with the generation of its range.
-    ranges: BTreeMap<u64, (u64, u64)>,
+    /// For each key, which of [`PLACES`] is asked next.
+    places: BTreeMap<u64, usize>,
+    /// What it has heard of the ranges. An older descriptor, from a node that is behind, changes nothing in it.
+    ranges: Cache,
 }
 
 impl Client {
@@ -107,10 +108,10 @@ impl Client {
     async fn tries(&mut self, number: u64, command: &Command, times: usize) -> Option<Outcome> {
         self.seq += 1;
         for _ in 0..times {
-            let first = (range_of_key(&key(number)), FIRST_GENERATION);
-            let (range, generation) = self.ranges.get(&number).copied().unwrap_or(first);
+            let first = (RangeId(range_of_key(&key(number))), FIRST_GENERATION);
+            let (range, generation) = self.place(number).unwrap_or(first);
             let request = RangedRequest {
-                range: RangeId(range),
+                range,
                 generation,
                 request: Request {
                     client: 70,
@@ -118,33 +119,40 @@ impl Client {
                     command: command.clone(),
                 },
             };
-            let to = server_addr(PLACES[self.place % PLACES.len()]);
+            let place = self.places.get(&number).copied().unwrap_or_default();
+            let to = server_addr(PLACES[place % PLACES.len()]);
             let _ = self.sock.send(to, request.encode()).await;
             match self.hears(self.env.clock().now() + ANSWER).await {
                 // A node that waits says so to a client, and nothing was done there.
                 Some(Reply::Outcome(Outcome::Refused(why))) => {
                     self.wrote.lock().expect("no client panics").refused =
                         format!("{why:?} by {to}");
-                    self.place += 1;
+                    self.places.insert(number, place + 1);
                 }
                 Some(Reply::Outcome(outcome)) => return Some(outcome),
-                Some(Reply::RangeMismatch { descriptors }) if self.learns(number, &descriptors) => {
+                Some(Reply::RangeMismatch { descriptors }) if self.learns(&descriptors) => {}
+                _ => {
+                    self.places.insert(number, place + 1);
                 }
-                _ => self.place += 1,
             }
             self.env.clock().sleep(Duration::from_millis(5)).await;
         }
         None
     }
 
-    /// Whether one of `descriptors` has key `number` and says something new.
-    fn learns(&mut self, number: u64, descriptors: &[Bytes]) -> bool {
+    /// The range of key `number` and its generation, if it has heard of it. A descriptor has its keys as the
+    /// engine has them ([`user_key`]).
+    fn place(&self, number: u64) -> Option<(RangeId, u64)> {
+        let there = self.ranges.lookup(&user_key(&key(number)))?;
+        Some((there.range, there.generation))
+    }
+
+    /// Whether `descriptors` say something new.
+    fn learns(&mut self, descriptors: &[Bytes]) -> bool {
         let all = descriptors.iter().cloned().map(RangeDescriptor::decode);
-        let all = all.filter_map(Result::ok);
-        let key = key(number);
-        let mut has = all.filter(|it| it.start <= key && (it.end.is_empty() || key < it.end));
-        let found = has.next().map(|it| (it.range.0, it.generation));
-        found.is_some_and(|found| self.ranges.insert(number, found) != Some(found))
+        let all: Vec<_> = all.filter_map(Result::ok).collect();
+        let new = all.iter().filter(|it| self.ranges.learn(it)).count();
+        new > 0
     }
 
     /// Writes a number under one key after the other and reads it back.
@@ -162,8 +170,8 @@ impl Client {
                     right: 0,
                 };
                 self.tries(0, &split, PLACES.len()).await;
-                let of = |number| self.ranges.get(&number).map(|(range, _)| *range);
-                let apart = of(1).is_some_and(|right| right != of(0).unwrap_or(FIRST_RANGE));
+                let of = |number| self.place(number).map(|(range, _)| range);
+                let apart = of(1).is_some() && of(1) != of(0);
                 let mut wrote = wrote.lock().expect("no client panics");
                 (wrote.cut, wrote.cuts) = (!apart, wrote.cuts + usize::from(apart));
             }
@@ -368,8 +376,8 @@ pub fn course(seed: u64, rules: Variant) -> Result<Steps, String> {
             env,
             wrote: writes,
             seq: 0,
-            place: 0,
-            ranges: BTreeMap::new(),
+            places: BTreeMap::new(),
+            ranges: Cache::new(),
         };
         client.runs().await;
     });
