@@ -55582,7 +55582,7 @@ and two of pause.
   outside (D-325), ten of the three processes, together again after 5.1 s at most, and ten of the tests beside the code
   (run 53205523317).
 
-**No seed moves.** The simulator uses neither this transport nor what the program reads from its file.
+**No seed moves.** The digests of the 185 families are the same before and after (runs 53207235733 and 53207366077).
 
 ---
 
