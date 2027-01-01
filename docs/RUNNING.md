@@ -76,6 +76,11 @@ have to run. Once it has caught up, the leader of each range tells it that it vo
 `RaftReseeded` of it, its own line comes later. If not, it votes at once, and no line says so. Once the last of these lines
 is there, another node may be away. Nobody has to do anything for it.
 
+The log also says in how many ranges the node still waits, or lacks what the others hold: "node 3 waits for its word in 41
+ranges", once a minute at most, and at the end "node 3 is settled". At that line the others hold nothing that this node
+lacks, and it votes in each range. A node that hears neither of the others does not know, and says nothing until it does. So
+look at the last of these lines and at the node's connections before you take another node away.
+
 **If several nodes end so at the same time,** look for one cause that they share. Nothing is lost by that, unless a log has
 `RaftRefused`. Do not empty a directory and do not start a node on a new one: put the cause right first.
 

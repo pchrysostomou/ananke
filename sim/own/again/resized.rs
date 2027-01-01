@@ -43,6 +43,8 @@ use crate::identity::{FOUNDING, found_by, founder};
 use crate::own::{KEYS, NODES, addr, client_addr, file, pick, usual};
 use crate::tally;
 
+pub mod settled;
+
 /// The node that loses its engine first.
 const FIRST: u64 = 3;
 /// Where the operator cuts the user range.
@@ -123,6 +125,14 @@ async fn operator(env: SimEnv, wanted: Wanted, wait: Duration) {
     }
 }
 
+/// The split that the operator asks for. The node that makes it draws the number of the right half.
+fn split() -> Command {
+    Command::Split {
+        key: Bytes::from_static(CUT.as_bytes()),
+        right: 0,
+    }
+}
+
 /// What the run has seen of the trace so far. A node goes by the number that its file gives it.
 #[derive(Default)]
 struct Seen {
@@ -148,6 +158,15 @@ struct Seen {
     /// How many merges a rebuilt node applied while one of the two stores had not been told, and how many
     /// once both had.
     joined: [usize; 2],
+    /// In how many ranges the first node says that it is not settled.
+    // D-320
+    unsettled: Option<u32>,
+    /// Where the last split of a range lies in the log of a node that has applied it, by the node and the range.
+    // D-320
+    split_at: BTreeMap<(u64, u64), u64>,
+    /// The nodes and ranges whose log has thrown that split away.
+    // D-320
+    thrown_away: BTreeSet<(u64, u64)>,
 }
 
 impl Seen {
@@ -155,6 +174,10 @@ impl Seen {
         let fresh = sim.trace_from(self.records);
         self.records += fresh.len();
         for record in &fresh {
+            if matches!(record.event, TraceEvent::NodeCrashed { node } if node == nodes[pick(FIRST - 1)])
+            {
+                self.unsettled = None;
+            }
             let on = nodes.iter().position(|node| Some(*node) == record.node);
             let Some(on) = on.map(|at| at as u64 + 1) else {
                 continue;
@@ -182,17 +205,31 @@ impl Seen {
                 TraceEvent::RaftVotesAgain { range, .. } => {
                     self.told.insert((on, *range));
                 }
+                TraceEvent::NodeUnsettled { ranges, .. } if on == FIRST => self.unsettled = *ranges,
                 TraceEvent::RangeDescriptor {
                     range, generation, ..
                 } => {
                     let latest = self.generations.entry(*range).or_default();
                     *latest = (*latest).max(*generation);
                 }
-                TraceEvent::RangeSplit { right, .. } => {
+                TraceEvent::RangeSplit {
+                    range,
+                    right,
+                    index,
+                    ..
+                } => {
+                    self.split_at.insert((on, *range), *index);
+                    self.thrown_away.remove(&(on, *range));
                     if !self.splits.contains(right) {
                         self.splits.push(*right);
                     }
                     self.found += usize::from(self.held.contains(&(on, *right)));
+                }
+                TraceEvent::RaftCompacted { range, through, .. } => {
+                    let split = self.split_at.get(&(on, *range));
+                    if split.is_some_and(|split| split <= through) {
+                        self.thrown_away.insert((on, *range));
+                    }
                 }
                 TraceEvent::RangeCreated {
                     range,
@@ -266,6 +303,8 @@ type Late = &'static str;
 
 /// A run while it goes on.
 struct Stage {
+    /// The rules by which the nodes go.
+    rules: Variant,
     sim: Sim,
     seen: Seen,
     nodes: Vec<NodeId>,
@@ -315,7 +354,7 @@ impl Stage {
     fn loses_its_engine(&mut self, id: u64, what: Late) -> Result<(), Late> {
         let at = pick(id - 1);
         let (node, config) = (self.nodes[at], &self.configs[at]);
-        loses_its_engine(&mut self.sim, node, config, self.timeout, RULES);
+        loses_its_engine(&mut self.sim, node, config, self.timeout, self.rules);
         self.until(what, |seen| seen.lost.contains(&id))
     }
 
@@ -332,15 +371,11 @@ impl Stage {
         self.sim.restart(self.nodes[first]);
         let (env, config) = (self.sim.env(self.nodes[first]), self.configs[first].clone());
         env.clone()
-            .spawn("node", founder(env, config, FOUNDING, RULES));
+            .spawn("node", founder(env, config, FOUNDING, self.rules));
     }
 
     /// Every step of a run by `course`.
     fn goes(&mut self, course: Course) -> Result<(), Late> {
-        let split = || Command::Split {
-            key: Bytes::from_static(CUT.as_bytes()),
-            right: 0,
-        };
         self.until("the start", |seen| {
             seen.leaders.contains_key(&FIRST_USER_RANGE) && seen.all_vote()
         })?;
@@ -452,77 +487,7 @@ pub struct Report {
 /// If the settings do not fit, or a disk does not take what a start needs.
 #[must_use]
 pub fn run(seed: u64, course: Course, bug: Option<NodeVariant>) -> Report {
-    let file = file(seed);
-    let timeout = Duration::from_millis(file.election_timeout_ms);
-    let mut drawn = moirae_sched::stream(seed, "again-resized");
-    let mut config = SimConfig::new(seed);
-    config.lean = crate::lean::chosen();
-    // A packet can come after one that was sent much later.
-    config.net = NetFaults {
-        delay_max: Duration::from_millis([10, 30, 90][pick(drawn.below(3))]),
-        ..usual()
-    };
-    config.fs.latency_min = Duration::from_micros(100);
-    config.fs.latency_max = Duration::from_millis(2);
-    config.run_length_hint = SimConfig::run_length_hint_for(6, timeout * 60);
-    let mut sim = Sim::with_panic_decoder(config, &ananke_shard::frame::studio);
-    let nodes: Vec<NodeId> = (0..NODES).map(|_| sim.add_node()).collect();
-    let configs = (1..=NODES).map(|id| {
-        let own = Settings {
-            id: ServerId(id),
-            listen: addr(id),
-            ..file.clone()
-        };
-        let mut own = own.server_config().expect("the settings fit");
-        if course == Course::Merge {
-            own.merge_wait = NonZeroU64::new(WAIT);
-        }
-        if let Some(bug) = bug {
-            own.node = NodeVariants::of(&[bug]);
-        }
-        own
-    });
-    let configs: Vec<ServerConfig> = configs.collect();
-    let shared = Arc::new(Mutex::new(Shared::default()));
-    for i in 0..CLIENTS {
-        let config = ClientConfig {
-            patience: timeout * 10,
-            named: true,
-            ..ClientConfig::new(client_addr(i), file.cluster.nodes.clone())
-        };
-        let env = sim.add_node();
-        let env = sim.env(env);
-        let work = client(env.clone(), config, timeout / 5, shared.clone());
-        env.spawn("client", work);
-    }
-    let wanted = Wanted::default();
-    let env = sim.add_node();
-    let env = sim.env(env);
-    env.clone()
-        .spawn("operator", operator(env, wanted.clone(), timeout / 2));
-    for (node, config) in nodes.iter().zip(&configs) {
-        let (env, config) = (sim.env(*node), config.clone());
-        env.clone().spawn("node", async move {
-            let made = env.fs().create_dir_all(&config.engine.dir).await;
-            made.expect("a directory");
-            let written = found_by(env.clone(), &config, RULES).await;
-            written.expect("the disk takes it");
-            founder(env, config, FOUNDING, RULES).await;
-        });
-    }
-
-    let mut stage = Stage {
-        sim,
-        seen: Seen::default(),
-        nodes,
-        configs,
-        timeout,
-        drawn,
-        when: when(seed),
-        wanted,
-        shared,
-        alone: None,
-    };
+    let mut stage = staged(seed, course, bug, RULES, CLIENTS, None);
     let late = stage.goes(course).err();
     let Stage {
         sim, seen, alone, ..
@@ -554,6 +519,93 @@ pub fn run(seed: u64, course: Course, bug: Option<NodeVariant>) -> Report {
         led: alone.map_or(0, |from| records[from..].iter().filter(leads).count()),
         run,
         records,
+    }
+}
+
+/// The nodes, the clients and the operator of the run of `seed`, as they begin. `entries` is how many a log keeps for a
+/// silent follower, where the file of the seed does not say it.
+fn staged(
+    seed: u64,
+    course: Course,
+    bug: Option<NodeVariant>,
+    rules: Variant,
+    clients: usize,
+    entries: Option<u64>,
+) -> Stage {
+    let file = file(seed);
+    let timeout = Duration::from_millis(file.election_timeout_ms);
+    let mut drawn = moirae_sched::stream(seed, "again-resized");
+    let mut config = SimConfig::new(seed);
+    config.lean = crate::lean::chosen();
+    // A packet can come after one that was sent much later.
+    config.net = NetFaults {
+        delay_max: Duration::from_millis([10, 30, 90][pick(drawn.below(3))]),
+        ..usual()
+    };
+    config.fs.latency_min = Duration::from_micros(100);
+    config.fs.latency_max = Duration::from_millis(2);
+    config.run_length_hint = SimConfig::run_length_hint_for(6, timeout * 60);
+    let mut sim = Sim::with_panic_decoder(config, &ananke_shard::frame::studio);
+    let nodes: Vec<NodeId> = (0..NODES).map(|_| sim.add_node()).collect();
+    let configs = (1..=NODES).map(|id| {
+        let own = Settings {
+            id: ServerId(id),
+            listen: addr(id),
+            ..file.clone()
+        };
+        let mut own = own.server_config().expect("the settings fit");
+        if course == Course::Merge {
+            own.merge_wait = NonZeroU64::new(WAIT);
+        }
+        if let Some(bug) = bug {
+            own.node = NodeVariants::of(&[bug]);
+        }
+        if let Some(entries) = entries {
+            own.raft.snapshot_threshold = entries;
+        }
+        own
+    });
+    let configs: Vec<ServerConfig> = configs.collect();
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    for i in 0..clients {
+        let config = ClientConfig {
+            patience: timeout * 10,
+            named: true,
+            ..ClientConfig::new(client_addr(i), file.cluster.nodes.clone())
+        };
+        let env = sim.add_node();
+        let env = sim.env(env);
+        let work = client(env.clone(), config, timeout / 5, shared.clone());
+        env.spawn("client", work);
+    }
+    let wanted = Wanted::default();
+    let env = sim.add_node();
+    let env = sim.env(env);
+    env.clone()
+        .spawn("operator", operator(env, wanted.clone(), timeout / 2));
+    for (node, config) in nodes.iter().zip(&configs) {
+        let (env, config) = (sim.env(*node), config.clone());
+        env.clone().spawn("node", async move {
+            let made = env.fs().create_dir_all(&config.engine.dir).await;
+            made.expect("a directory");
+            let written = found_by(env.clone(), &config, rules).await;
+            written.expect("the disk takes it");
+            founder(env, config, FOUNDING, rules).await;
+        });
+    }
+
+    Stage {
+        rules,
+        sim,
+        seen: Seen::default(),
+        nodes,
+        configs,
+        timeout,
+        drawn,
+        when: when(seed),
+        wanted,
+        shared,
+        alone: None,
     }
 }
 

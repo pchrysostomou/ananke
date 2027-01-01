@@ -273,11 +273,13 @@ pub enum Variant {
     // D-314
     ListFromAnyHere,
     /// Known-buggy: any answer ends the asking, also one by another list. Who gave it may not have the
-    /// asker's store on file.
-    // D-314
+    /// asker's store on file. This node asks nobody for the count of its ranges either: both others would hear it by
+    /// those questions, whatever ends the asking, and nobody would see the fault.
+    // D-314, D-320
     AnyAnswerEnds,
-    /// Known-buggy: a node answers who asks from a new address before that address is on its disk.
-    // D-314
+    /// Known-buggy: a node answers who asks from a new address before that address is on its disk. It asks nobody for
+    /// the count of its ranges either, since those questions would hide the fault as with [`Self::AnyAnswerEnds`].
+    // D-314, D-320
     AnswersBeforeKept,
     /// Known-buggy: every order that has begun on a disk is taken for a founding, as before D-318.
     // D-318
@@ -321,6 +323,20 @@ pub enum Variant {
     /// Known-buggy: only before its first write does a new store ask whether somebody hears the old one.
     // D-319
     TakesBesideTheOld,
+    /// Known-buggy: a rebuilt node counts its own replicas alone, and asks nobody which ranges it lacks.
+    // D-320
+    RangeNotComeIsSettled,
+    /// Known-buggy: a rebuilt node that does not know in how many ranges it is not settled says 0.
+    // D-320
+    UnknownIsSettled,
+    /// Known-buggy: a rebuilt node answers whoever asks with the number that it has, and not only with one for which it
+    /// asked the others after that question.
+    // D-320
+    NumberAtHandAnswers,
+    /// A rebuilt node asks nobody which ranges it lacks, and never knows in how many it is not settled. Everything else
+    /// goes by the rules. So a test sees what they do without those questions, which both others hear.
+    // D-320
+    CountAsksNobody,
 }
 
 impl Variant {
@@ -333,5 +349,16 @@ impl Variant {
             Variant::MarkerSumNotCompared => MarkerVariant::SumNotCompared,
             _ => MarkerVariant::Correct,
         }
+    }
+
+    /// Whether a rebuilt node asks the others which ranges it lacks. By those questions they hear it every two seconds.
+    // D-320
+    pub(crate) fn asks_for_the_count(self) -> bool {
+        let silent = [
+            Variant::CountAsksNobody,
+            Variant::AnyAnswerEnds,
+            Variant::AnswersBeforeKept,
+        ];
+        !silent.contains(&self)
     }
 }

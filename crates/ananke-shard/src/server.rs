@@ -1230,6 +1230,9 @@ pub enum Local {
     /// with this error, whatever range stands still ([`Host::ends`]).
     // D-294: an error of the flusher or of an apply ends the server.
     Failed(io::Error),
+    /// The node is to count in how many ranges it is not settled.
+    // D-320
+    Settles(settled::Placed),
 }
 
 /// The node's host: its socket, its engine, and a store and a replica per range.
@@ -2311,8 +2314,9 @@ impl<E: Environment> Host for ServerHost<E> {
             | Local::MergeFinished { range, .. }
             | Local::RemovalAppended { range } => *range,
             Local::MergeAsks { right, .. } | Local::InstallAsks { right, .. } => *right,
-            // It is the node's, and the loop ends before it asks for a range (`ends`).
-            Local::Failed(_) => ROOT_RANGE,
+            // It is the node's, and the loop ends before it asks for a range (`ends`), or has counted by then
+            // (`inspect_local`).
+            Local::Failed(_) | Local::Settles(_) => ROOT_RANGE,
         }
     }
 
@@ -2325,6 +2329,10 @@ impl<E: Environment> Host for ServerHost<E> {
     }
 
     fn inspect_local(&self, local: &Self::Local, cores: &Cores) -> bool {
+        if let Local::Settles(placed) = local {
+            self.settles(cores, placed);
+            return true;
+        }
         let Local::Request {
             range,
             from,
@@ -2335,7 +2343,11 @@ impl<E: Environment> Host for ServerHost<E> {
         };
         if request.command == Command::NodeSummary {
             // D-246: no value is the answer of a node whose replicas no frame can name.
-            let reply = Reply::Outcome(Outcome::Value(self.summary(cores).encode()));
+            // D-320: and to a node that counts by the answer, of one that has yet to apply a split.
+            let counts = settled::counts_by_the_answer(request.client);
+            let names_all = !counts || self.names_each_right_half(cores);
+            let said = names_all.then(|| self.summary(cores).encode()).flatten();
+            let reply = Reply::Outcome(Outcome::Value(said));
             self.answer_later(*range, *from, request.client, request.seq, reply);
             return true;
         }
@@ -2651,6 +2663,7 @@ impl<E: Environment> Host for ServerHost<E> {
             | Local::MergeAsks { .. }
             | Local::InstallAsks { .. }
             | Local::MergeFinished { .. }
+            | Local::Settles(_)
             | Local::Failed(_) => return None,
             // The four answers that are a step of the range's core, as the `apply`
             // task's `Applied` is. The other three are not inputs at all and were
@@ -6229,8 +6242,11 @@ pub(crate) async fn run_at<E: Environment>(
     // D-257: what the rebalancer's task shares with the host and with the `net` task.
     let office = rebalance.map(|_| rebalance::Office::default());
     let rebalance_answers = rebalance.map(|_| Queue::new());
+    // D-320: those of the task that counts in how many ranges the node is not settled.
+    let settled_answers: Queue<RangedResponse> = Queue::new();
     env.spawn("net", {
         let rebalance_answers = rebalance_answers.clone();
+        let settled_answers = settled_answers.clone();
         let env = env.clone();
         let sock = sock.clone();
         let inbox = inbox.clone();
@@ -6305,6 +6321,8 @@ pub(crate) async fn run_at<E: Environment>(
                         {
                             // D-257
                             answers.push(answered);
+                        } else if answered.response.client == settled::settled_client(id) {
+                            settled_answers.push(answered);
                         }
                     }
                     continue;
@@ -7020,6 +7038,30 @@ pub(crate) async fn run_at<E: Environment>(
             rebalance::Rebalancer::new(&host, office, answers.clone(), config, resend, nonce);
         env.spawn("rebalance", task.run());
     }
+    // D-320: a node that knows who it is says in how many ranges it is not settled. One whose engine was never rebuilt
+    // is settled, and asks nobody.
+    let rebuilt = identity.as_ref().filter(|_| on_a_reseed);
+    if rebuilt.is_none() {
+        sock.never_rebuilt();
+    }
+    if let Some(identity) = rebuilt.filter(|identity| identity.rules.asks_for_the_count()) {
+        let others = identity.three.iter().filter(|other| **other != server);
+        let others = others.filter_map(|other| addrs.get(&ServerId(*other)).copied());
+        let whole: Vec<_> = ranges.iter().map(Range::span).collect();
+        let nonce = lock(&ids).run();
+        let task = settled::asks(
+            env.clone(),
+            id,
+            sock.clone(),
+            others.collect(),
+            whole.into(),
+            installing.clone(),
+            settled_answers.clone(),
+            local.clone(),
+            nonce,
+        );
+        env.spawn("settled", task);
+    }
     let jobs = host.jobs.clone();
     env.spawn("apply", {
         let applier = ServerApplier {
@@ -7138,6 +7180,7 @@ pub(crate) async fn run_at<E: Environment>(
     if let Some(answers) = rebalance_answers {
         answers.close();
     }
+    settled_answers.close();
     // D-294: the engine lets go of the queue, in which an input can hold a store, and so the
     // engine.
     engine_of_node.on_failure(drop);
@@ -7893,6 +7936,9 @@ pub(crate) async fn take_made<E: Environment>(
 }
 
 mod rebalance;
+/// How a node says in how many ranges it is not settled.
+// D-320
+mod settled;
 pub use rebalance::RebalanceConfig;
 mod votes;
 
@@ -8822,7 +8868,7 @@ mod tests {
     }
 
     /// A live replica with its task and store applied through `held`.
-    async fn install_host(
+    pub(super) async fn install_host(
         env: &ananke_env::sim::SimEnv,
         held: Index,
         variants: NodeVariants,
@@ -8903,6 +8949,138 @@ mod tests {
             votes: None,
             merges: Merges::new(client_addr(), None, None),
         }
+    }
+
+    /// A node that is asked by one that counts gives no value while its log holds a split that it has yet to apply,
+    /// committed or not, or a right half has its store and no core. The rebalancer gets its answer all the same.
+    // D-320
+    #[test]
+    fn a_node_that_has_yet_to_apply_a_split_gives_no_value_to_one_that_counts() {
+        use ananke_env::sim::{Sim, SimConfig};
+
+        const R2: RangeId = RangeId(2);
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let finished = Arc::new(Mutex::new(false));
+        env.clone().spawn("test", {
+            let (env, finished) = (env.clone(), finished.clone());
+            async move {
+                let host = install_host(&env, 0, NodeVariants::correct()).await;
+                let answers = async |cores: &Cores, client: u64| {
+                    let request = Request {
+                        client,
+                        seq: 1,
+                        command: Command::NodeSummary,
+                    };
+                    let asked = Local::Request {
+                        range: ROOT_RANGE,
+                        from: SocketAddr::from(([10, 0, 0, 3], 7000)),
+                        request,
+                    };
+                    assert!(
+                        host.inspect_local(&asked, cores),
+                        "the node answers by itself"
+                    );
+                    let (_, answer) = host.answers.pop().await.expect("an answer");
+                    let answer = RangedResponse::decode(answer).expect("it reads");
+                    let Reply::Outcome(Outcome::Value(value)) = answer.response.reply else {
+                        panic!("another answer: {answer:?}");
+                    };
+                    value.map(|value| NodeSummary::decode(value).expect("a summary"))
+                };
+                let of = |voters: &[u64]| {
+                    let voters: Vec<ServerId> = voters.iter().copied().map(ServerId).collect();
+                    let config = RaftConfig {
+                        range: R2.get(),
+                        ..RaftConfig::default()
+                    };
+                    let mut core = Raft::new(ServerId(1), Configuration::of(&voters), config, 7);
+                    core.step(Input::Campaign);
+                    core
+                };
+                let split = Command::Split {
+                    key: Bytes::from_static(b"k5"),
+                    right: 10,
+                };
+                let put = Command::Put {
+                    key: Bytes::from_static(b"k5"),
+                    value: Bytes::from_static(b"v"),
+                };
+                let counts = settled::settled_client(ServerId(3));
+                let balances = rebalance::rebalance_client(ServerId(3));
+                let mut cores = Cores::new(NodeVariants::correct());
+                assert_eq!(
+                    answers(&cores, counts).await,
+                    None,
+                    "a store without its core"
+                );
+                // Committed, and then applied. Nothing else in the log keeps the answer back.
+                let mut core = of(&[1]);
+                core.step(Input::Applied(1));
+                core.step(Input::Propose(put.encode()));
+                assert!(core.applied() < core.last_index());
+                cores.insert(R2, core);
+                let names = |said: Option<NodeSummary>| said.map(|said| said.replicas.len());
+                assert_eq!(names(answers(&cores, counts).await), Some(1), "a write");
+                let mut core = of(&[1]);
+                core.step(Input::Applied(1));
+                core.step(Input::Propose(split.encode()));
+                assert_eq!((core.commit(), core.applied()), (2, 1));
+                cores.insert(R2, core);
+                assert_eq!(
+                    names(answers(&cores, counts).await),
+                    None,
+                    "a committed split"
+                );
+                assert_eq!(
+                    names(answers(&cores, balances).await),
+                    Some(1),
+                    "the rebalancer"
+                );
+                let mut core = of(&[1]);
+                core.step(Input::Applied(1));
+                core.step(Input::Propose(split.encode()));
+                core.step(Input::Applied(2));
+                cores.insert(R2, core);
+                assert_eq!(
+                    names(answers(&cores, counts).await),
+                    Some(1),
+                    "an applied split"
+                );
+                // On a leader of three that no follower has answered since.
+                let mut core = of(&[1, 2, 3]);
+                let term = core.term() + 1;
+                for message in [
+                    Message::PreVoteResponse {
+                        term,
+                        granted: true,
+                    },
+                    Message::RequestVoteResponse {
+                        term,
+                        granted: true,
+                        asker: None,
+                    },
+                ] {
+                    core.step(Input::Message {
+                        from: ServerId(2),
+                        message,
+                        now: 0,
+                    });
+                }
+                core.step(Input::Propose(split.encode()));
+                assert_eq!((core.commit(), core.last_index()), (0, 2));
+                cores.insert(R2, core);
+                assert_eq!(
+                    names(answers(&cores, counts).await),
+                    None,
+                    "one that is not committed"
+                );
+                *lock(&finished) = true;
+            }
+        });
+        sim.run_for(Duration::from_secs(1));
+        assert!(*lock(&finished), "the test ran to its end");
     }
 
     /// The restatement at `Switched` through `ServerHost::installed` itself, at both of its

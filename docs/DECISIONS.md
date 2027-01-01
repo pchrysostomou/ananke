@@ -55186,6 +55186,68 @@ the steps, and the command each come by themselves.
 
 ---
 
+## D-320 — A node says in how many ranges it is not settled
+
+**Question** (#457, #459). A new disk may take the place of a lost one (D-319) only if both other nodes are *settled*:
+they hold every range that is placed on them, and none of their replicas waits for its word that it votes again (D-316).
+Otherwise a range can be left with one store without a mark, and stands still for good. How does a node know?
+
+**Decided.**
+- *Its own replicas.* One waits until its word is on the disk, and then until it has applied the index that the word
+  keeps: a split below that index still makes a right half with a mark.
+- *What never came to it* it does not know (D-225). So a rebuilt node asks both others every two seconds what they hold,
+  and counts each range that it lacks: with three nodes every range is on each. A gap between its own counts too.
+- *The asked node gives no value* while a log of its own holds a split that it has yet to apply, committed or not, or a
+  right half has its store and no core yet.
+- *A number counts for the question that it answers.* Whoever wants it draws a number for the question and repeats that
+  each second. The node keeps of its last eight questions in which round of its own it was as each first came, and says
+  "not known" until every answer that counts, of either node, is one to a later round. So a 0 says: this node has asked
+  the others after that question, and lacks nothing of what they named. No clock is in that sentence.
+- *Not known* is also what it says before an answer since its start, from five seconds behind the oldest question that
+  the number rests on, and from the beginning of an install until the next count.
+- *A node whose engine was never rebuilt* says 0 at once and asks nobody.
+- *The others hear a rebuilt node by these questions,* and that hid what ends its questions who is there (D-314). The
+  two broken nodes of that rule ask nobody for the count, and `CountAsksNobody` shows the rule by itself.
+
+**Why that is enough.** `replace 2` goes on only by what nodes 1 and 3 answer to a question that it opened behind ten
+seconds in which neither heard the old node 2 (D-319). The danger is a split that nodes 1 and 2 have committed without
+node 3 and whose entry is thrown away. Node 3 then gets the right half by an install, with a mark. By reading:
+
+1. Without node 3 a split needs the old node 2, since a store whose fence is not committed counts for no commit (D-315).
+   So node 1 took the entry before that question.
+2. A 0 of node 3 rests on what node 1 said after the question had come, and so after it took the entry. If it rests on
+   the old node 2 alone, the same answer says that this one was heard.
+3. If node 1 had applied it, it named the right half, and node 3 counts that until its word. If not, it gave no value.
+4. A later split needs node 3, which makes the right half from its own log, behind the index of its word and without a
+   mark (D-316). An install waits for a split that the log holds (D-262).
+
+**Turned down.** *That an answer counts for a time,* as at first: a machine that stood still with its clock (D-296)
+takes an old one for fresh. *A look up to the commit index alone:* a committed split can lie behind it.
+
+**Shown.** Node 3 loses its engine. Whenever it says 0, the check asks by the trace that each range of the others is on
+it or in the span of one there that has yet to apply its split, and that none there waits.
+- *Right on 1,000 seeds of six courses* (run 53070307997). Without a client the number is 0 after 2.0 seconds with one
+  user range and after 6.0 to 14.0 with 24. Cut off from both others a node says 0 for 3.0 to 4.9 seconds more. An
+  install takes the 0 back on 28 of 60 seeds. Without that, 20 of them say 0 and lack the right half (run 53049632631).
+- *A machine that stood still.* Nodes 1 and 2 split meanwhile, node 1 throws the entry away, and node 2 goes for good.
+  Only then a client asks. The right node says 0 on 20 of 40 seeds: there node 3 has made the right half from packets
+  that waited at its socket, and it votes. A node that gives the number at hand says 0 on all 40 while that range has
+  one store (run 53069815412).
+- *The broken ways:* a node that counts its own marks alone is caught on 13 of 20 seeds, and one that says 0 for "not
+  known" on 60 of 60. One that stops at any answer (D-314) is caught on 135 of 200, and on none if it asks for the
+  count.
+- *Plants,* each red at its words: the count, the asked node and the log in runs 53048337702, 53049632631 and
+  53053609496, a late answer and the questions in 53059456366, 53059956884, 53060378231 and 53069815412.
+- *The digests* of 185 families are what they were (run 53072892555). In the courses of D-316 a rebuilt node asks now,
+  and their figures move (run 53050308792).
+
+**Left out.** No run shows the four steps as a whole, and only a unit test that a replica waits for the index of its
+word. One that was never rebuilt says 0 also while it lacks a range. By reading that is right: a placeholder there votes
+(D-251), and what an install brings it has no mark (D-109). A 0 is of its moment: the old node 2 can come back behind
+the question, split again with node 1 while node 3 is cut off, and be gone before the list of `replace` lands (#520).
+
+---
+
 ## D-321 — A model searches the orders around a store that votes again, and real cores play its shortest faults
 
 **Decided 2027-01-01**, for the program that runs real nodes (D-292). It changes no line of the product.
