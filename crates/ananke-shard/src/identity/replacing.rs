@@ -90,8 +90,7 @@ pub fn asked(
     waiting: &Places,
     unsettled: Option<u32>,
     at: &str,
-    head: &Head,
-    take: &Take,
+    (head, take): (&Head, &Take),
     rules: Variant,
 ) -> Answer {
     let ours = node.standing == Standing::Member && node.cluster == head.cluster;

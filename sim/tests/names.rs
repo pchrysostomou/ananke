@@ -503,14 +503,13 @@ fn of_two_stores_of_a_node_beyond_the_three_one_is_heard() {
     };
     let (failed, all, first) = failing(seeds(), |seed| {
         let twin = names::beyond::two_stores(seed, Variant::Correct, 1);
+        let ran = names::beyond::two_stores(seed, Variant::Correct, 2);
+        if let Some(node) = in_turn(&twin).or_else(|| in_turn(&ran)) {
+            let words = "hears two stores of node 4 in turn";
+            return Err(format!("seed {seed}: node {node} {words}"));
+        }
         if !twin.heard.is_empty() || twin.ended.is_some() || twin.wrote != done {
             return Err(format!("seed {seed}: under one count: {twin:?}"));
-        }
-        let ran = names::beyond::two_stores(seed, Variant::Correct, 2);
-        if let Some(node) = in_turn(&ran) {
-            return Err(format!(
-                "seed {seed}: node {node} hears two stores of node 4 in turn"
-            ));
         }
         let over = ran
             .heard

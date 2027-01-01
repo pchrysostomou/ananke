@@ -54,8 +54,7 @@ impl Book {
             waiting,
             unsettled,
             &at,
-            &it.head,
-            &it.take,
+            (&it.head, &it.take),
             rules,
         )
     }

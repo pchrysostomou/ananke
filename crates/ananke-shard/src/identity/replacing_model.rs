@@ -312,8 +312,7 @@ impl Taking {
                 &waiting,
                 unsettled,
                 "-",
-                &head,
-                &take,
+                (&head, &take),
                 rules,
             )
         })

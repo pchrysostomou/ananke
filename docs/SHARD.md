@@ -232,18 +232,25 @@ exchanged their addresses: without that rule both lead one term. A node that is 
 neither sends nor takes a packet of the server, and it refuses a client in words, as every
 node does with a client of another cluster.
 
-Inside such a node the three bootstrap nodes have names in place of addresses, `0.0.0.N:0`
-for node N. Range 0's first state, its digest and the routes hold the names, so two files
-that differ in an address alone found the same cluster. The socket turns a name into the
-place where that node was last heard. A node beyond the three, and a client, keep their
-addresses. Where the node's identity is not set, nothing of this is there: no head, and
-addresses everywhere.
+Inside such a node each node of the cluster has a name in place of an address, `0.0.0.N:0`
+for node N. Range 0's first state, its digest, its records and the routes hold the names, so
+two files that differ in an address alone found the same cluster. The socket turns a name into
+the place where that node was last heard. A client keeps its address. Where the node's identity
+is not set, nothing of this is there: no head, and addresses everywhere.
 
-Three things are missing there. Nobody compares the store that sends a packet with the one on
-file, so a second store of a node would be taken for the first; nothing makes one yet. A
-sender whose packet was for another store is told so and does nothing with it. And range 0 no
-longer refuses a new node that gives the address of one of the three, whose records hold
-names: nobody reaches that node, and it needs a new number.
+**Who hears whom.** `NODE` has a line for each node that this one knows: its number, how many
+stores that number has had, the last of them, and where it is. A packet of the server counts only
+from the store on its sender's line (D-314, D-327). The head has the counts of the three that
+founded the cluster as well, and they have to be the receiver's own. It says nothing of a node
+beyond the three. The lines travel in the answer `Here` to an open question: the three as a fixed
+list, and behind it each node beyond them, with its place. Of two lines for one number the higher
+count wins, and a number without a line gets the one that is told. It is on the disk before it
+counts. So two nodes beyond the three need nobody to find each other after a loss of all power.
+Who sends to a name whose line or place it does not have asks the three for it, once a second.
+Two stores under one count are not to be, and the node keeps the first one that it had.
+
+No command adds a node yet. A new node's record has to hold its name: range 0 takes a real address
+too, and no node is reached by one.
 
 **A founding.** Where nodes know who they are, a cluster begins with an operator's word and at no other
 time (D-309). `init` goes to the smallest of the three founding nodes, *first*. It asks the two others,

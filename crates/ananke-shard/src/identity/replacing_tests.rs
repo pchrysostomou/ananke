@@ -82,7 +82,14 @@ fn hear(order: &mut Replacing, question: u64, answers: &[Heard]) -> Vec<Action> 
     let mut does = Vec::new();
     for (head, here) in answers {
         let fresh = if order.takes { draws() } else { Z.1 };
-        does.extend(order.hears(head, &Here { question, ..*here }, fresh));
+        does.extend(order.hears(
+            head,
+            &Here {
+                question,
+                ..here.clone()
+            },
+            fresh,
+        ));
     }
     does
 }
@@ -220,7 +227,7 @@ fn the_first_write_comes_ten_seconds_after_the_old_store_was_heard() {
     for (heard, writes) in [(None, 11), (Some(6), 16)] {
         let mut order = order();
         let wrote = (1..30).find(|second| {
-            let mut answers = both;
+            let mut answers = both.clone();
             if heard == Some(*second) {
                 answers[0].1.list[2].heard = Some(0);
             }
@@ -487,8 +494,7 @@ fn a_member_goes_by_a_store_that_waits_for_its_write() {
             waiting,
             unsettled,
             "here",
-            &head,
-            &take,
+            (&head, &take),
             Variant::Correct,
         )
     };
@@ -534,7 +540,7 @@ fn a_member_says_why_it_does_not_take_a_store() {
     let says = |file: &NodeFile, unsettled, gone, head: Head, rules| {
         let take = Take { question: 5, gone };
         let (three, none) = ([1, 2, 3], Places::new());
-        asked(file, three, &none, unsettled, "here", &head, &take, rules)
+        asked(file, three, &none, unsettled, "here", (&head, &take), rules)
     };
     let take = Head {
         store: 23,
