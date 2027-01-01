@@ -164,6 +164,8 @@ pub fn two_stores(seed: u64, rules: Variant, count: u64) -> TwoStores {
     let (env, mut config) = (cluster.sim.env(second), cluster.node(4).1);
     config.listen = server_addr(6);
     let mut node = member(&config);
+    // It has nobody who asks the three for it where node 5 is.
+    node.peers.extend(member(&cluster.node(5).1).peers);
     (node.count, node.store) = (count, SECOND);
     let listed = node.peers.get_mut(&4).expect("its own line");
     (listed.count, listed.store) = (count, SECOND);

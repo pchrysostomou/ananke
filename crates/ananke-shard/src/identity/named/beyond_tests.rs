@@ -346,7 +346,8 @@ fn a_take_goes_by_the_three_with_more_lines_on_file() {
             gone: false,
         };
         let none = lists::Places::new();
-        replacing::asked(&node, [1, 2, 3], &none, Some(0), "-", (&head, &take), rules)
+        // The file can have them in another order.
+        replacing::asked(&node, [3, 1, 2], &none, Some(0), "-", (&head, &take), rules)
     };
     let Answer::Writes(next) = says(Variant::Correct) else {
         panic!("{:?}", says(Variant::Correct));

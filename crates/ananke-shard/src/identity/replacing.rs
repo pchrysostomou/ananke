@@ -80,7 +80,7 @@ pub enum Answer {
 /// a later one of the same node still speaks against it, and no number of ranges does. Without it, as the book of
 /// [`mod@super::named`] asks, each no can still come.
 ///
-/// The head has the counts of the `three` that founded the cluster, in this order. A node beyond them is on the list
+/// The head has the counts of the `three` that founded the cluster, by their numbers. A node beyond them is on the list
 /// too, and no count of the head is its.
 // D-327
 #[must_use]
@@ -99,10 +99,9 @@ pub fn asked(
     }
     let file = places(node);
     let mine = joined(&file, waiting);
-    let numbers: Vec<u64> = match rules {
-        Variant::AllLinesCompared => mine.keys().copied().collect(),
-        _ => three.to_vec(),
-    };
+    let all = rules == Variant::AllLinesCompared;
+    let numbers = mine.keys().copied().filter(|id| all || three.contains(id));
+    let numbers: Vec<u64> = numbers.collect();
     let counts = numbers.iter().copied().zip(head.counts.map(u64::from));
     let counts: BTreeMap<u64, u64> = counts.collect();
     let (Some(&(count, store)), Some(&new)) = (mine.get(&head.node), counts.get(&head.node)) else {
@@ -686,9 +685,9 @@ impl Replacing {
         }
         // D-327: the head has the counts of the three alone, and `NODE` can have more lines.
         let mine = places(node);
-        let mine = self.is.three.map(|id| mine.get(&id).map_or(0, |it| it.0));
-        let mut both = mine.into_iter().zip(head.counts);
-        let newer = both.any(|(have, there)| u64::from(there) > have);
+        let three = mine.iter().filter(|(id, _)| self.is.three.contains(id));
+        let mut both = three.zip(head.counts);
+        let newer = both.any(|((_, (have, _)), there)| u64::from(there) > *have);
         match no.why {
             No::AnotherStore => self.back(Some(head.node)),
             No::AnotherList if newer => self.back(None),

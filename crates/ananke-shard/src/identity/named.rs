@@ -459,7 +459,9 @@ impl Book {
         let founds = self.is.node.standing == Standing::Joining(Order::Init);
         let listed: Vec<u64> = self.is.node.peers.keys().copied().collect();
         let listed = <[u64; 3]>::try_from(listed).ok().filter(|_| founds);
-        listed.unwrap_or(self.is.three)
+        let mut three = listed.unwrap_or(self.is.three);
+        three.sort_unstable();
+        three
     }
 
     /// The count and the store of node `id` on the list that this node goes by.
