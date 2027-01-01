@@ -39,8 +39,8 @@ const STILL: Late = "every range goes on";
 /// So many election timeouts may pass until each range goes on. Other steps have 200 ([`super::MOST`]), and where a round
 /// trip takes longer than an election timeout they can be too few here. Until node 3 has its replica of the right half
 /// nobody but node 1 counts there, so a leader loses its office at each timeout in which its snapshot did not get on. On
-/// five of 1,000 seeds the right half had 37 to 42 leaders in those 200, each for one timeout, and on three of them node
-/// 3 had its replica just before the end (run 53181937462).
+/// five of 1,000 seeds the right half had 37 to 42 leaders in those 200, and on three of them node 3 had its replica just
+/// before the end (run 53181937462).
 const LONG: u32 = 1_000;
 
 /// When node 2 loses its engine.
@@ -88,8 +88,8 @@ impl Stage {
         what: Late,
         wanted: impl Fn(u64) -> Option<u64>,
     ) -> Result<(), Late> {
-        // Who leads next is drawn. In 60 rounds one of 1,000 seeds did not come to the two leaders that [`Course::Untold`]
-        // names (run 53184593511), so there is a share of a ninth or so for each round.
+        // Who leads next is drawn. 60 rounds were too few on one of 1,000 seeds for the two leaders that
+        // [`Course::Untold`] names (run 53184593511).
         for _ in 0..300 {
             let other = |seen: &Seen| {
                 let mut leaders = seen.leaders.iter();
