@@ -58,6 +58,10 @@ The script starts `cargo`, which starts tests that bind ports and hold the build
 go on without it. A gate that was stopped prints no verdict: read its log instead of waiting for
 one.
 
+`cargo test -p ananke-server --test outside` stops and kills three real nodes by a plan that a seed draws, and
+judges their answers. It prints the seed. `ANANKE_OUTSIDE_SEED=SEED` in front of it repeats the plan, and not the
+run (D-325).
+
 ## The four tiers
 
 Sweeps run `ANANKE_SEEDS` consecutive seeds (D-040):
