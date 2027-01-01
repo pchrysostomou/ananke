@@ -36,6 +36,12 @@ const WELL: u64 = 1;
 const META: u64 = META_RANGE.get();
 /// What a run says that ends because a range does not go on.
 const STILL: Late = "every range goes on";
+/// So many election timeouts may pass until each range goes on. Other steps have 200 ([`super::MOST`]), and where a round
+/// trip takes longer than an election timeout they can be too few here. Until node 3 has its replica of the right half
+/// nobody but node 1 counts there, so a leader loses its office at each timeout in which its snapshot did not get on. On
+/// five of 1,000 seeds the right half had 37 to 42 leaders in those 200, each for one timeout, and on three of them node
+/// 3 had its replica just before the end (run 53181937462).
+const LONG: u32 = 1_000;
 
 /// When node 2 loses its engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +114,13 @@ impl Stage {
         self.has_them_lead("node 1 leads every range", |_| Some(WELL))
     }
 
+    /// Goes on until node 3 is settled, so that what follows lies behind its loss for each replica there.
+    fn is_settled(&mut self) -> Result<(), Late> {
+        self.until("node 3 is settled", |seen| {
+            seen.all_vote() && seen.has_applied_its_words(FIRST)
+        })
+    }
+
     /// Every step of a run by `course` until node 3 hears the others again.
     fn is_made_without_node_3(&mut self, course: Course) -> Result<(), Late> {
         let user = FIRST_USER_RANGE;
@@ -160,6 +173,7 @@ impl Stage {
                         _ => None,
                     })?;
                 }
+                self.is_settled()?;
                 self.cuts_off(FIRST);
                 self.asks(split());
                 self.until_done("the split", Seen::is_split)?;
@@ -168,6 +182,7 @@ impl Stage {
             }
             Course::Before => {
                 self.has_node_1_lead()?;
+                self.is_settled()?;
                 self.loses_its_engine(SECOND, "the second loss")?;
                 // Node 1 leads on while it hears nobody, since this takes less than an election timeout.
                 self.sim.set_net(NetFaults {
@@ -231,6 +246,8 @@ pub struct Report {
     pub named: [bool; 2],
     /// Whether node 3 gave the right half a mark.
     pub marked: bool,
+    /// The shortest election timeout, and how long a frame is on its way at most.
+    pub slow: [Duration; 2],
     /// The ranges that stand still since node 3 hears the others again, each with how many nodes vote there.
     pub still: Vec<(u64, usize)>,
     /// The run's header.
@@ -266,7 +283,7 @@ pub fn run(seed: u64, course: Course, bug: Option<RangeVariant>) -> Report {
         stage.is_made_without_node_3(course)?;
         stage.sim.heal();
         back = Some(stage.sim.trace_len());
-        stage.until(STILL, Seen::all_vote)?;
+        stage.until_within(STILL, LONG, Seen::all_vote)?;
         if course == Course::Early {
             let right = stage.seen.right().ok_or("a right half")?;
             stage.sim.run_for(stage.timeout * 2);
@@ -314,6 +331,7 @@ pub fn run(seed: u64, course: Course, bug: Option<RangeVariant>) -> Report {
             let of = |range| right.is_some_and(|right| right == range);
             matches!(record.event, TraceEvent::RaftReseeded { server: FIRST, range } if of(range))
         }),
+        slow: [stage.timeout, stage.net.delay_max],
         still: back.map_or_else(Vec::new, |back| still(seen, &records, back)),
         run,
         records,
@@ -350,8 +368,15 @@ impl Report {
     #[must_use]
     pub fn figures(&self) -> String {
         format!(
-            "seed {}, {:?}, late: {:?}, still: {:?}, marked: {}, in meta: {:?}, the right half: {:?}",
-            self.seed, self.course, self.late, self.still, self.marked, self.named, self.right
+            "seed {}, {:?}, late: {:?}, still: {:?}, marked: {}, in meta: {:?}, the right half: {:?}, {:?}",
+            self.seed,
+            self.course,
+            self.late,
+            self.still,
+            self.marked,
+            self.named,
+            self.right,
+            self.slow
         )
     }
 

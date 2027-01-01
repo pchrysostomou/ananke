@@ -10510,6 +10510,13 @@ mod tests {
                     .expect("the switch left a replica");
                 lock(&seen).push((false, created.settled(), created.quarantined()));
                 lock(&words).push((None, created.told_at()));
+                // D-326: one that the install showed to be made after the loss has no mark, and waits for no word.
+                host.switching.made_after.makes(R2, true);
+                let young = host
+                    .created_by_install(R2, &at, &config, Some(&descriptor))
+                    .expect("the switch left a replica");
+                lock(&seen).push((false, young.settled(), young.quarantined()));
+                lock(&words).push((None, young.told_at()));
             }
         });
         sim.run_for(Duration::from_secs(1));
@@ -10519,7 +10526,8 @@ mod tests {
                 (false, false, true),
                 (true, true, true),
                 (true, true, true),
-                (false, false, true)
+                (false, false, true),
+                (false, false, false)
             ]
         );
         // D-316: the core that the install puts in place says the word that it takes over.
@@ -10537,7 +10545,7 @@ mod tests {
         let none = (None, None);
         assert_eq!(
             *lock(&words),
-            [none, none, kept, none],
+            [none, none, kept, none, none],
             "the word and its index"
         );
     }

@@ -184,6 +184,11 @@ struct Seen {
     /// The last entry that a node's log took, by the node and the range.
     // D-326
     ends: BTreeMap<(u64, u64), u64>,
+    /// Where the log of a replica ended as its word came, and how far a replica has applied its log since its node
+    /// started last, both by the node and the range.
+    // D-326
+    word_at: BTreeMap<(u64, u64), u64>,
+    applied: BTreeMap<(u64, u64), u64>,
 }
 
 impl Seen {
@@ -209,7 +214,15 @@ impl Seen {
                     for of in [&mut self.held, &mut self.marked, &mut self.told] {
                         of.retain(|(node, _)| *node != on);
                     }
-                    self.ends.retain(|(node, _), _| *node != on);
+                    for of in [&mut self.ends, &mut self.word_at, &mut self.applied] {
+                        of.retain(|(node, _), _| *node != on);
+                    }
+                }
+                TraceEvent::NodeCrashed { .. } => {
+                    self.applied.retain(|(node, _), _| *node != on);
+                }
+                TraceEvent::RaftApply { range, index, .. } => {
+                    self.applied.insert((on, *range), *index);
                 }
                 TraceEvent::RaftFenced {
                     range,
@@ -240,11 +253,18 @@ impl Seen {
                 // A start and an install say just before this whether the store is marked, and a split says it of
                 // a right half with a mark. One without a mark has its first line as it hears its leader. That a
                 // range was made is in the trace some milliseconds before, and says nothing of a mark.
-                TraceEvent::RaftRecovered { range, .. } | TraceEvent::RaftTerm { range, .. } => {
+                TraceEvent::RaftRecovered { range, applied, .. } => {
+                    self.held.insert((on, *range));
+                    self.applied.insert((on, *range), *applied);
+                }
+                TraceEvent::RaftTerm { range, .. } => {
                     self.held.insert((on, *range));
                 }
-                TraceEvent::RaftVotesAgain { range, .. } => {
+                TraceEvent::RaftVotesAgain {
+                    range, last_index, ..
+                } => {
                     self.told.insert((on, *range));
+                    self.word_at.insert((on, *range), *last_index);
                 }
                 TraceEvent::NodeUnsettled { ranges, .. } if on == FIRST => self.unsettled = *ranges,
                 TraceEvent::RangeDescriptor {
@@ -342,6 +362,16 @@ impl Seen {
         asked.is_some_and(|asked| end.is_some_and(|end| end >= asked))
     }
 
+    /// Whether each replica of `node` has applied what its log held as its word came. Before that the node cannot tell
+    /// whether a split from before its loss lies ahead there, and it is not settled (D-320).
+    // D-326
+    fn has_applied_its_words(&self, node: u64) -> bool {
+        let at = |of: &BTreeMap<(u64, u64), u64>, range| of.get(&(node, range)).copied();
+        let ranges = self.ranges().into_iter();
+        let mut ranges = ranges.map(|range| (at(&self.applied, range), at(&self.word_at, range)));
+        ranges.all(|(applied, word)| applied >= word)
+    }
+
     fn is_merged(&self) -> bool {
         !self.splits.is_empty() && self.right().is_none()
     }
@@ -377,9 +407,19 @@ impl Stage {
     /// `what`, if it is not done in time. The next steps count on it: a second store is lost only once the
     /// first one votes. So the run ends there.
     fn until(&mut self, what: Late, done: impl Fn(&Seen) -> bool) -> Result<(), Late> {
+        self.until_within(what, MOST, done)
+    }
+
+    /// The same with `most` election timeouts behind the first second.
+    fn until_within(
+        &mut self,
+        what: Late,
+        most: u32,
+        done: impl Fn(&Seen) -> bool,
+    ) -> Result<(), Late> {
         // The first steps are short, so that what is asked for at once comes at once.
         let short = repeat_n(Duration::from_millis(1), 1_000);
-        let long = repeat_n(self.timeout, pick(MOST.into()));
+        let long = repeat_n(self.timeout, pick(most.into()));
         let in_time = short.chain(long).any(|step| {
             self.sim.run_for(step);
             self.seen.read(&self.sim, &self.nodes);
