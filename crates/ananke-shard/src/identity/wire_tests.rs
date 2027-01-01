@@ -186,7 +186,6 @@ async fn waits<E: Environment>(env: E, whole: bool, three: [u64; 3]) {
 
 /// A client at place 9 asks node 1 for a write. What it hears.
 async fn asks<E: Environment>(env: E, heard: Arc<Mutex<Vec<(Kind, Bytes)>>>) {
-    let socket = env.net().bind(place(9)).await.expect("a socket");
     let request = RangedRequest {
         generation: FIRST_GENERATION,
         range: RangeId(2),
@@ -199,8 +198,19 @@ async fn asks<E: Environment>(env: E, heard: Arc<Mutex<Vec<(Kind, Bytes)>>>) {
             },
         },
     };
+    says(env, Kind::Carried, request.encode(), heard).await;
+}
+
+/// A program at place 9 sends `body` to node 1. What it hears.
+async fn says<E: Environment>(
+    env: E,
+    kind: Kind,
+    body: Bytes,
+    heard: Arc<Mutex<Vec<(Kind, Bytes)>>>,
+) {
+    let socket = env.net().bind(place(9)).await.expect("a socket");
     let head = Head {
-        kind: Kind::Carried,
+        kind,
         cluster: 0,
         node: 0,
         store: 0,
@@ -208,7 +218,7 @@ async fn asks<E: Environment>(env: E, heard: Arc<Mutex<Vec<(Kind, Bytes)>>>) {
         to: 0,
         counts: [0; 3],
     };
-    let packet = head.seal(&request.encode());
+    let packet = head.seal(&body);
     socket.send(place(1), packet).await.expect("sent");
     while let Ok((_, packet)) = socket.recv().await {
         if let Read::Whole(head, body) = Head::read(&packet) {
@@ -323,4 +333,59 @@ fn only_who_joins_by_init_counts_as_founding() {
     assert_eq!(of(Variant::Correct), right, "blank, member, and the orders");
     let before = [false, true, false, false, false, false];
     assert_eq!(of(Variant::ReplaceFounds), before, "before D-318");
+}
+
+/// Node 1 gets an order `replace`. It says twice how far it is, and then that it is a member.
+async fn goes_on<E: Environment>(env: E) {
+    let is = identity::<E>([1, 2, 3], Variant::Correct);
+    let socket = env.net().bind(place(1)).await.expect("a socket");
+    let named = Named::node(env.clone(), socket, is.clone());
+    let mut wire = Wire::new(env, &named, is);
+    while !matches!(wire.next().await, Event::Replace(_)) {}
+    let far = [Told::Replaces(false, None), Told::Replaces(true, None)];
+    for told in far.into_iter().chain([Told::Member(1, 50)]) {
+        wire.tell(told).await;
+    }
+    loop {
+        wire.next().await;
+    }
+}
+
+/// What the order `body` hears.
+fn hears(body: Bytes) -> Vec<Told> {
+    let mut sim = Sim::new(SimConfig::new(1));
+    let (nine, one) = (sim.add_node(), sim.add_node());
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let (first, person) = (sim.env(one), sim.env(nine));
+    first.clone().spawn("one", goes_on(first));
+    person
+        .clone()
+        .spawn("nine", says(person, Kind::Order, body, heard.clone()));
+    sim.run_for(Duration::from_secs(3));
+    let heard = heard.lock().expect("no panic").clone();
+    let told = heard.iter().filter(|(kind, _)| *kind == Kind::Told);
+    told.map(|(_, body)| Told::decode(body).expect("whole"))
+        .collect()
+}
+
+/// An order without a question is one of an older command or of the simulator. It hears the end and no progress.
+// D-324
+#[test]
+fn only_an_order_with_a_question_hears_how_far_it_is() {
+    let order = super::super::Replaces {
+        node: 1,
+        gone: false,
+    };
+    let end = Told::Member(1, 50);
+    let all = [Told::Replaces(false, None), Told::Replaces(true, None), end];
+    assert_eq!(
+        hears(order.asking(5)),
+        all,
+        "an order with a question hears each word"
+    );
+    assert_eq!(
+        hears(order.encode()),
+        [end],
+        "an order without a question hears its end alone"
+    );
 }

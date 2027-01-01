@@ -12,7 +12,7 @@ use std::time::Duration;
 use ananke_env::{Clock, Environment, RealEnv, Rng};
 use ananke_shard::identity::Standing;
 use ananke_shard::system::META_RANGE;
-use kept::Cluster;
+use kept::{Cluster, NOT_DONE, UNKNOWN, begin, end};
 use support::{
     KEYS, OPENED, Running, WAITS, addresses, end_of, heard, holds, moves, read, runs, start, typed,
     wait, write,
@@ -137,28 +137,60 @@ fn a_lost_disk_is_replaced_and_then_another_one() {
     cluster.read_all(&[1, 2, 3]);
 }
 
-/// Node 3 is killed while the order is under way, every second time in the seconds in which it writes. Whoever types
-/// the order again hears its end.
+/// Node 3 is killed while the order is under way, and whoever types it again hears its end. Four kills go by the clock,
+/// every second one in the seconds in which the node writes. Three go by its disk: as soon as something of the new
+/// store stands there, at once or up to a second later. At least one has to come before the place stands there too.
 #[test]
 fn a_replacement_comes_to_its_end_whenever_its_node_is_killed() {
     let mut cluster = Cluster::new("");
     cluster.put("before", 3);
-    for round in 0..4 {
+    let mut between = 0;
+    for round in 0..7 {
         cluster.nodes[2].loses_its_disk(&format!("kept-{round}"));
-        let (from, to) = [(0, 10_000), (10_000, 14_000)][round % 2];
+        let by_disk = round >= 4;
+        let (from, to) = match round {
+            4 | 6 => (0, 1),
+            5 => (0, 1_000),
+            _ => [(0, 10_000), (10_000, 14_000)][round % 2],
+        };
         let after = RealEnv::run(|env| async move { from + env.rng().below(to - from) });
+        let place = cluster.nodes[2].dir.join("data/NODE");
         let first = cluster.nodes[2].types(3, &[]);
+        if by_disk {
+            wait("the new store is written", || !read(&place).is_empty());
+        }
         sleeps(Duration::from_millis(after));
         let node = &mut cluster.nodes[2];
         node.running = None;
         drop(first);
-        let stands = read(&node.dir.join("data/NODE"));
+        let stands = read(&place);
         let state = stands.lines().find(|line| line.starts_with("state "));
-        eprintln!("round {round}: killed {after} ms behind the order, with {state:?}");
-        node.starts(if state.is_some() { "starts on" } else { WAITS });
+        let held = holds(&node.dir.join("data"));
+        let engine = held.iter().any(|(path, _)| path.ends_with("engine"));
+        let behind = if by_disk {
+            "the first write"
+        } else {
+            "the order"
+        };
+        eprintln!(
+            "round {round}: killed {after} ms behind {behind}, with {state:?} and an engine: {engine}"
+        );
+        let goes_on = match state {
+            None => WAITS,
+            Some("state member") => "found: \"member\", does: \"runs",
+            Some(_) => {
+                between += 1;
+                "found: \"joining\", does: \"goes on\""
+            }
+        };
+        node.starts(goes_on);
         node.replace(3, &[], 0, &["node 3 is settled"]);
         cluster.put(&format!("round-{round}"), 2);
     }
+    assert!(
+        between > 0,
+        "no kill fell between the first write and the place"
+    );
     is_whole_without_each(&mut cluster, "killed");
 }
 
@@ -212,6 +244,20 @@ fn an_order_waits_for_who_is_away_and_says_what_is_not_right() {
     is_whole_without_each(&mut cluster, "away");
 }
 
+/// Node 3 gets its place with a new disk, and node 2 is killed before anybody can fill it.
+fn third_has_its_place_and_nothing_in_it(cluster: &mut Cluster) {
+    cluster.nodes[2].loses_its_disk("kept");
+    let first = cluster.nodes[2].types(3, &[]);
+    let place = cluster.nodes[2].dir.join("data/NODE");
+    wait("node 3 has its place", || {
+        read(&place).contains("state member")
+    });
+    // Without node 2 nobody fills the new store.
+    cluster.nodes[1].running = None;
+    drop(first);
+    assert_eq!(cluster.nodes[2].is().standing, Standing::Member);
+}
+
 /// `init` on a blank machine beside two members names the order that it needs. A second disk waits as long as the new
 /// store of the first is not filled, and where the old one is put back the cluster goes on.
 #[test]
@@ -226,16 +272,7 @@ fn a_second_disk_waits_until_the_first_new_one_is_settled() {
         "{said}"
     );
     cluster.nodes[0].replace(1, &[], 0, &["node 1 is settled"]);
-    cluster.nodes[2].loses_its_disk("kept");
-    let first = cluster.nodes[2].types(3, &[]);
-    let place = cluster.nodes[2].dir.join("data/NODE");
-    wait("node 3 has its place", || {
-        read(&place).contains("state member")
-    });
-    // Without node 2 nobody fills the new store.
-    cluster.nodes[1].running = None;
-    drop(first);
-    assert_eq!(cluster.nodes[2].is().standing, Standing::Member);
+    third_has_its_place_and_nothing_in_it(&mut cluster);
     cluster.nodes[1].loses_its_disk("kept");
     let waits = [
         "the disk of node 2 can still be read, put it back and wait",
@@ -251,6 +288,87 @@ fn a_second_disk_waits_until_the_first_new_one_is_settled() {
     node.starts(OPENED);
     cluster.nodes[2].replace(3, &[], 0, &["node 3 is settled"]);
     is_whole_without_each(&mut cluster, "second");
+}
+
+/// A put of a new key at the nodes `ids`, and a get of each that was written. Nobody may hear that the put is done, or
+/// a value, or that a key has none.
+fn nobody_hears_an_answer(cluster: &Cluster, ids: &[usize], when: &str) {
+    let named = cluster.named(ids);
+    let asks = |args: &[&str]| {
+        let (code, out) = end(begin(&named, args));
+        eprintln!("{when}, at {ids:?}: {args:?} ends with {code}");
+        (code, out)
+    };
+    let (code, _) = asks(&["--timeout", "5", "put", "new", "after"]);
+    let silent = [NOT_DONE, UNKNOWN].contains(&code);
+    assert!(
+        silent,
+        "{when}: a put is told as done beside two stores that have nothing: {code}"
+    );
+    for key in cluster.keys.keys() {
+        let (code, out) = asks(&["--timeout", "2", "get", key]);
+        assert_eq!(
+            code, NOT_DONE,
+            "{when}: a get of {key} hears {out:?} beside two stores that have nothing"
+        );
+    }
+}
+
+/// Node 3 has its place and is not filled, and the disk of node 2 is gone for good. With the person's word for that
+/// node 2 gets its place as well. That has its price, and nobody hears a wrong answer: not with all three nodes, not
+/// from the two that have nothing, and not once these have started again.
+#[test]
+fn with_two_disks_gone_nobody_hears_a_wrong_answer() {
+    let mut cluster = Cluster::new("");
+    cluster.put("before", 3);
+    third_has_its_place_and_nothing_in_it(&mut cluster);
+    cluster.nodes[1].loses_its_disk("kept");
+    nobody_hears_an_answer(&cluster, &[1, 3], "before the order");
+    let price = [
+        "from here on the old disk of node 2 is worthless",
+        "only a backup brings them back",
+        "node 2 has its place with a new store",
+        "nothing new for 14 seconds",
+        "only a backup brings them back",
+    ];
+    cluster.nodes[1].replace(2, &["--disk-is-gone", "--patience", "14"], 3, &price);
+    nobody_hears_an_answer(&cluster, &[1, 2, 3], "behind the price");
+    cluster.nodes[0].running = None;
+    nobody_hears_an_answer(&cluster, &[2, 3], "without node 1");
+    for node in &mut cluster.nodes[1..] {
+        node.starts("starts on");
+    }
+    nobody_hears_an_answer(&cluster, &[2, 3], "behind a new start");
+    cluster.nodes[0].starts(OPENED);
+    nobody_hears_an_answer(&cluster, &[1, 2, 3], "with node 1 again");
+}
+
+/// The file of node 3 has another part `[cluster]` than those of the two others. The order ends, and nothing is written
+/// until the file is right.
+#[test]
+fn an_order_beside_another_part_cluster_says_what_differs() {
+    let mut cluster = Cluster::new("");
+    cluster.put("before", 2);
+    let path = cluster.nodes[2].dir.join("node.toml");
+    let text = read(&path);
+    let nodes = "[cluster.nodes]\n";
+    let another = format!("[cluster]\nbootstrap = [1, 3, 4]\n{nodes}4 = \"127.0.0.1:9\"\n");
+    write(&path, text.replace(nodes, &another));
+    cluster.nodes[2].loses_its_disk("kept");
+    let data = cluster.nodes[2].dir.join("data");
+    let before = holds(&data);
+    let differs = [
+        "the file of node 1 has another part [cluster] than",
+        "start the nodes whose files were changed again, and type this again",
+    ];
+    cluster.nodes[2].replace_and(3, &[], 1, &differs, |said| {
+        let what = "something is written beside another part [cluster]";
+        assert_eq!(holds(&data), before, "{what}: {said}");
+    });
+    write(&path, text);
+    cluster.nodes[2].starts(WAITS);
+    cluster.nodes[2].replace(3, &[], 0, &["node 3 is settled"]);
+    cluster.read_all(&[1, 2, 3]);
 }
 
 /// The old node 3 runs on at its place while a new disk gets the order at another one.

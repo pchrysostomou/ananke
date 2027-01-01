@@ -251,3 +251,28 @@ fn a_command_that_ends_by_its_patience_says_the_last_word_and_who_goes_on() {
         tells_nobody_to_delete(&said);
     }
 }
+
+/// With the word that the lost disk is gone the price is said where it is paid: as the new store is written, and where
+/// nothing new comes behind that.
+#[test]
+fn the_price_of_a_disk_that_is_gone_is_said_where_it_is_paid() {
+    let mut command = command();
+    command.gone = true;
+    let price = "only a backup brings them back";
+    let (_, begins) = command.hears(&Told::Replaces(true, None), false);
+    let runs = begins.contains("the cluster runs on");
+    assert!(
+        begins.contains(price) && !runs,
+        "as it is written: {begins}"
+    );
+    let counts = Told::Unsettled(Some(2));
+    command.hears(&counts, false);
+    let said = command.waited(&counts, Duration::from_secs(60));
+    let others = "In the others node 3 goes on by itself";
+    assert!(
+        said.contains(price) && said.contains(others),
+        "at the end: {said}"
+    );
+    tells_nobody_to_delete(&begins);
+    tells_nobody_to_delete(&said);
+}

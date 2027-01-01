@@ -647,10 +647,12 @@ mod tests {
         let here = "type here: ananke-server init --config /etc/node.toml";
         let there = "type at node 1: ananke-server init --config FILE";
         let lost = "type here: ananke-server replace 1 --config /etc/node.toml";
+        let its = "type here: ananke-server replace 2 --config /etc/node.toml";
         for (node, one, two, cluster, found, warns, says) in [
             (1, 1, 0, 0, None, true, ["not mounted: stop the node", here]),
             (1, 1, 0, 0, None, true, ["lost for good", lost]),
             (2, 1, 0, 0, None, true, ["no data in /disk/ananke", there]),
+            (2, 1, 0, 0, None, true, ["lost for good", its]),
             (
                 1,
                 2,

@@ -97,8 +97,16 @@ impl Orders for Replace {
         } else {
             "as long as it runs"
         };
+        let goes = if self.gone && (self.begun || self.member) {
+            format!(
+                "Ranges in which another node was not settled either stand still for good, and only a backup brings \
+                 them back. In the others node {id}"
+            )
+        } else {
+            format!("Node {id}")
+        };
         format!(
-            "nothing new for {seconds} seconds.{last} Node {id} goes on by itself, {how}, and this command can be \
+            "nothing new for {seconds} seconds.{last} {goes} goes on by itself, {how}, and this command can be \
              typed again"
         )
     }
@@ -144,9 +152,18 @@ impl Replace {
                 let asks = format!(
                     "node {id} asks {others}, and listens for ten seconds whether the old node {id} still runs"
                 );
+                let until = if self.gone {
+                    "Ranges in which another node is not settled stand still for good from now on, and only a \
+                     backup brings them back"
+                        .to_owned()
+                } else {
+                    format!(
+                        "Until node {id} has its place the cluster runs on {others}, as it has since that disk was \
+                         lost"
+                    )
+                };
                 let begins = format!(
-                    "from here on the old disk of node {id} is worthless: keep it out of every node. Until node {id} \
-                     has its place the cluster runs on {others}, as it has since that disk was lost"
+                    "from here on the old disk of node {id} is worthless: keep it out of every node. {until}"
                 );
                 let lines = [
                     (first && !begun).then_some(asks),
