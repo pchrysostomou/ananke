@@ -55246,6 +55246,34 @@ word. One that was never rebuilt says 0 also while it lacks a range. By reading 
 (D-251), and what an install brings it has no mark (D-109). A 0 is of its moment: the old node 2 can come back behind
 the question, split again with node 1 while node 3 is cut off, and be gone before the list of `replace` lands (#520).
 
+## D-324 — A person types `replace`, and the node says how far it is
+
+**Question** (#43, #459). A node with a blank disk can take the place of a lost one (D-319, D-323). Nobody could type
+that order yet, and whoever gives it heard nothing but `member` at its end. What does a person type, and what does he
+hear?
+
+**Decided.**
+- *`ananke-server replace 3 --config FILE`* at the machine of node 3. The number has to be the one in the file: with the
+  wrong file nothing is sent. Its codes are those of `init`, and 0 means *settled* (D-320): another disk may go now.
+  Ended at `member`, it would have sent a person to the next disk too early. What it shares with `init` is in one place.
+- *The node says each second* for what it waits, each reason with its node, and whether its new store is written. That
+  the old disk is worthless is said before the first `Take`. `Told` has the codes 9 and 10 for this. An older version
+  passes over them, and the older codes stay. An order that ends since waiting is of no use says so to who typed it.
+- *A member that hears `replace` with its number* answers in how many ranges it is not settled, or that it does not
+  know. The command draws one number and sends it with each order, and the member counts for that one. So no 0 of before
+  the command ends it.
+- *`--disk-is-gone`* is named only where the node waits for one that is not settled, and behind its price.
+- *The ends with 15* name the command whole, and so does a node that waits on a blank disk. `init` beside members names
+  `replace`. An `init` where a `replace` is under way heard that the version does not know it. It hears what goes on
+  there, and a `replace` at a founding hears of that founding.
+- *SHARD.md §2 is edited* under the owner's delegation of 2026-12-10.
+
+**Turned down.** That each order hears it: the simulator's orders carry no question and hear what they did before. So by
+reading no seed gets another course, and no digest was compared. An address beside "the old node still runs": an answer
+names no address of a store that it has heard, and a new field for it is more than a word.
+
+**Tests.** RUNS
+
 ---
 
-_Next entry: D-321. Add one before implementing anything not covered above._
+_Next entry: D-325. Add one before implementing anything not covered above._

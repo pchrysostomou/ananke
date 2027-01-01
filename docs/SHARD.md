@@ -207,7 +207,7 @@ DECISIONS.md:1105-1110). The trace already allows a configuration at index 0
 of `1..=servers` (invariants.rs:289-295), and `MetaApplied { index: 0 }` for range 1's
 record of range 2, which gives check 16 its first record.
 
-**A bootstrap node whose disk was replaced.** It looks fresh too, writes the initial
+**A bootstrap node whose disk was replaced.** Without a name it looks fresh too, writes the initial
 state again with no vote recorded, and can vote a second time in a term its old disk
 voted in. D-041's `RAFT-STORE` marker was on the lost disk, and D-042 leaves a wiped
 server outside Phase 2's model (DECISIONS.md:2064-2067). This is not accepted silently:
@@ -216,8 +216,12 @@ new cluster (Q7). The scenarios of `sim/disks.rs` show it on this node and on on
 bootstraps nothing: there the placeholder of a range that the node held votes with an
 empty log. On both, two servers lead one term, and a write is gone although a client was
 told that it is done (D-305). What stands on a node's disk can now say who the node is, and
-a start that goes by it founds nothing on an empty one: it waits (D-306). Nothing sets that
-yet but tests.
+a start that goes by it founds nothing on an empty one: it waits (D-306). `ananke-server node` sets
+it always (D-309). The way back is `ananke-server replace` (D-324). The node draws a new store, and
+becomes a member only once both others have that one on their disks in the place of the old one
+(D-319, D-323). Its engine is marked as lost before that, so it has no vote until each range has its
+word, and never one on an empty log. A second disk waits until the first new store is settled (D-320).
+The two faults above are those of a server without a name, as the scenarios run it.
 
 **Who a packet is from, and whom it is for.** A node that knows who it is puts a head of 52
 bytes in front of each packet: the cluster, the node, its store and its start, and the store

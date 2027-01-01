@@ -98,8 +98,8 @@ number. Where the command hears nothing new for a minute it ends with 3, and the
 three run and reach each other. It can be typed again at any time. At a node that is a member it changes nothing and says so.
 
 **The node had data before.** Then its disk is not mounted, or it is a new one. Stop the node and look. With the old disk it
-goes on. Without it there is no way yet to fill the node again under its number
-([#459](https://github.com/pchrysostomou/ananke/issues/459)). Let it wait: the two others go on as long as both of them run.
+goes on. Where it is lost for good, this one takes its place: see [the next part](#when-the-disk-of-a-node-is-lost). Until
+somebody types that the node waits, and the two others go on as long as both of them run.
 
 Where a disk is lost while the cluster is being founded, `init` can ask for `--give-up` and a number. [SHARD.md](SHARD.md) §2
 says what to look at before anybody types that. A wrong word there can cost the data of a cluster.
@@ -111,6 +111,40 @@ since the copy was made, the others find it out, and each says once, as a warnin
 copy of its disk". Stop that node then. At a new address the others do not look for it. And do not start it again and
 again: once the copy has had more starts than the others know of, they believe it. Put the right disk back then, and it
 is that one which they name as the older copy, at its next start.
+
+## When the disk of a node is lost
+
+Here node 3 has lost its disk, and nodes 1 and 2 run. Both have to run: with one of them alone the cluster stands still.
+
+1. Keep the old disk, if there is one, and mount an empty one at `data`. Where the disk itself is sound and only what is on
+   it is not, move the data directory to another place and make a new one by hand.
+2. Start the node with its own file. If its machine has another address now, that address stands in its file. It waits.
+3. Type at its machine: `ananke-server replace 3 --config FILE`.
+
+The command says how far the node is. It can be stopped and typed again at any time, and the node goes on without it.
+
+| It says | That means |
+|---|---|
+| asks nodes 1 and 2, and listens for ten seconds | nothing is written yet, and the old disk can still be put back |
+| the old node 3 still runs | node 1 or 2 has heard it less than ten seconds ago. Stop it, and the new one goes on |
+| waits for an answer of node 2 | see that node 2 runs. Before both have answered nothing is written |
+| from here on the old disk of node 3 is worthless | the new store has its number. Do not put the old disk back any more |
+| has its place with a new store | nodes 1 and 2 have it on their lists, and fill it |
+| waits for its word in 41 ranges | in so many ranges the node does not vote yet, or has nothing yet |
+| is settled: another disk may be replaced now | the node is whole, and the command ends with 0 |
+
+It ends with 1 where waiting is of no use, and says why. With 3 it has heard nothing new for a minute, and the node goes on.
+
+**When a second disk may be replaced.** Once `replace 3` has ended with 0, and not before. Until then `replace 2` waits by
+itself. If the disk of node 2 can still be read, put it back: with it node 3 is filled, and then node 2 can have its new
+disk. `--disk-is-gone` goes on beside a node that is not settled. Ranges in which that one is not settled stand still for
+good then, and only a backup brings them back. So it is for a disk that nobody can read any more, and for nothing else.
+
+**What not to do.** Do not start the old disk of node 3 again, in no node and under no number. Alone it does no harm: nodes 1
+and 2 take nothing of it, and it ends with 16. But beside an older copy of the disk of node 1 or 2, which does not know
+that it was replaced, it would be a majority, and the two would go on without what was written since
+([#460](https://github.com/pchrysostomou/ananke/issues/460)). Nothing stops that yet. So it stays out of every node from
+then on. And do not type `init` for a node whose cluster is there: it refuses, and names `replace`.
 
 ## When a node gets another address
 
@@ -157,9 +191,10 @@ service that starts the node again by itself can leave these out, in systemd by
 - **14, the file has another `[cluster]`** than the one with which this cluster was founded: other numbers, or another first
   range. Put the file right. Another address alone is no other cluster.
 - **15, the directory is not this node's,** or not whole. Mostly `id` or `data` in the file is wrong. A directory without the
-  file `NODE` comes from a version before this one, and no way leads from there to here.
+  file `NODE` comes from a version before this one, and no way leads from there to here. Where the disk itself is lost, the
+  node gets [a new one](#when-the-disk-of-a-node-is-lost), and the last line names the command.
 - **16, another disk has taken the place of this one.** The cluster needs nothing of this disk any more. Do not start it
   again. A service that does so all the same moves nothing at the others: each start asks them and ends.
 - **17, a later version has written the directory.** Start that version.
-- **18, an order has begun here that this version cannot finish,** a `replace` or an `add`. Start the version that has
-  begun it. This one makes and sends nothing.
+- **18, an order has begun here that this version cannot finish,** an `add`. Start the version that has begun it. This one
+  makes and sends nothing.
