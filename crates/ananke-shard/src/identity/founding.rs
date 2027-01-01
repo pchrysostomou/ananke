@@ -31,6 +31,7 @@
 use std::collections::BTreeMap;
 
 use super::head::Take;
+use super::replacing::Waits;
 use super::step::{Action, At, State};
 use super::{NodeFile, Order, Peer, Run, Standing, Variant};
 
@@ -107,7 +108,8 @@ pub enum To {
 /// What an order comes to, for the person who gave it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Told {
-    /// It is taken, and this is the cluster.
+    /// It is taken, and this is the cluster. Whoever typed `replace` hears by it that this node is at the founding of
+    /// that one, and that nothing is replaced.
     Founds(u64),
     /// Only this node takes it.
     NotFirst(u64),
@@ -128,6 +130,15 @@ pub enum Told {
     /// The founding goes on once these two of the three have done their part; 0 is nobody. It is said
     /// each second.
     Waits(u64, u64),
+    /// An order `replace` is under way at this node: whether its new store is drawn and on its disk, and for what it
+    /// waits now, if for anything. It is said each second. Where nothing is written and waiting is of no use
+    /// ([`Waits::ends`]), the order has ended with it.
+    // D-324
+    Replaces(bool, Option<Waits>),
+    /// This node has its place, and is not settled in so many ranges. `None` is a number that it does not know yet. It
+    /// answers the question that stands first, and is no answer to whoever has drawn another one.
+    // D-324
+    Unsettled(u64, Option<u32>),
 }
 
 impl State {
@@ -200,7 +211,8 @@ impl State {
             .filter(|n| n.standing == Standing::Member);
         let told = match member {
             // D-323: nothing is founded beside a `replace` that is under way.
-            _ if asked.order != Order::Init || self.replaces() => Told::Unknown,
+            _ if asked.order != Order::Init => Told::Unknown,
+            _ if self.replaces() => self.order_says(),
             Some(node) => Told::Member(node.node, node.cluster),
             None if self.first() != self.is.node => Told::NotFirst(self.first()),
             None => {

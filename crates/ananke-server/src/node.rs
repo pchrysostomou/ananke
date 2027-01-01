@@ -169,7 +169,7 @@ async fn node(env: RealEnv, path: &Path, file: NodeFile) -> Ended {
         disk.begin_at(&mut state, &mut wire).await,
         state.node().cloned(),
     ) {
-        (Began::Ends(why), _) => return ended(&why, &file, stands(&found)),
+        (Began::Ends(why), _) => return ended(&why, path, &file, stands(&found)),
         (Began::Runs(Some(_)), Some(node)) => node,
         // Only a rule that a test leaves out does this.
         (Began::Runs(_), _) => return (Exit::Other, "a node without a name is to run".to_owned()),
@@ -188,7 +188,7 @@ async fn node(env: RealEnv, path: &Path, file: NodeFile) -> Ended {
     match identity::run(env, config, node, Variant::Correct, Some(sock)).await {
         // D-311, D-318: `NODE` could not be written while the server ran, or another disk has this one's place.
         Err(error) => match error.get_ref().and_then(|why| why.downcast_ref()) {
-            Some(why) => ended(why, &file, None),
+            Some(why) => ended(why, path, &file, None),
             None => (exit_of(&error), error.to_string()),
         },
         // The server gives an error for each of its ends (D-294), so nobody is meant to read this.
@@ -281,7 +281,9 @@ fn waits(
     if cluster == 0 && one == first {
         let text = format!(
             "there is no data in {at}, so node {node} waits and does nothing else. If it had data before, its \
-             disk is not mounted: stop the node and look. For a new cluster start its three nodes, and {init}"
+             disk is not mounted: stop the node and look. If its disk is lost for good, this one takes its \
+             place once you type here: ananke-server replace {node} --config {path}. Only three nodes that have \
+             never had data are founded as a cluster: start them, and {init}"
         );
         return Some((Level::WARN, text));
     }
@@ -319,14 +321,17 @@ fn list(ids: impl IntoIterator<Item = u64>) -> String {
 /// No text here says to delete or to empty anything. What stands there can be the only copy of something,
 /// and whoever has learned to do it once does it to the disk of a member.
 // D-310
-fn ended(why: &End, file: &NodeFile, node: Option<&identity::NodeFile>) -> Ended {
+fn ended(why: &End, path: &Path, file: &NodeFile, node: Option<&identity::NodeFile>) -> Ended {
     let (id, at) = (file.settings.id.0, file.settings.data.display());
     let engine = file.settings.engine_dir();
     let engine = engine.display();
     let kept = "Nothing there was touched";
-    // `replace` comes with a later version (ananke#43).
-    let lost = "If it is lost, this version has no way back for this node. Keep what is there: the other \
-                two nodes go on without it";
+    // D-324
+    let lost = format!(
+        "If it is lost for good, keep what is there and give this node a new disk: mount one in its place, or let \
+         data name a new directory. Start the node, and type here: ananke-server replace {id} --config {}",
+        path.display()
+    );
     match why {
         End::NoDirectory => (Exit::NoData, no_directory(file)),
         End::Locked => (Exit::InUse, in_use(file)),
@@ -579,6 +584,19 @@ pub(crate) fn tells_nobody_to_delete(says: &str) {
     }
 }
 
+/// Whoever has had a cluster has its data on a disk somewhere. So a text that names `init` says first that a disk may
+/// not be mounted, and then that `init` is for nodes that have never had data.
+// D-324
+#[cfg(test)]
+pub(crate) fn names_init_last(says: &str) {
+    let Some(init) = says.find("ananke-server init") else {
+        return;
+    };
+    let (look, never) = (says.find("mounted: stop"), says.find("never had data"));
+    let last = look.is_some() && look < never && never < Some(init);
+    assert!(last, "it sends somebody to found a second cluster: {says}");
+}
+
 #[cfg(test)]
 mod tests {
     use ananke_env::copy_of;
@@ -641,9 +659,13 @@ mod tests {
         other.cluster = 9;
         let here = "type here: ananke-server init --config /etc/node.toml";
         let there = "type at node 1: ananke-server init --config FILE";
+        let lost = "type here: ananke-server replace 1 --config /etc/node.toml";
+        let its = "type here: ananke-server replace 2 --config /etc/node.toml";
         for (node, one, two, cluster, found, warns, says) in [
             (1, 1, 0, 0, None, true, ["not mounted: stop the node", here]),
+            (1, 1, 0, 0, None, true, ["lost for good", lost]),
             (2, 1, 0, 0, None, true, ["no data in /disk/ananke", there]),
+            (2, 1, 0, 0, None, true, ["lost for good", its]),
             (
                 1,
                 2,
@@ -689,6 +711,10 @@ mod tests {
                 assert!(said.contains(word), "{word}: {said}");
             }
             tells_nobody_to_delete(&said);
+            // Where the disk is another one's, the text sends nobody to `init` before that is set right.
+            if found.is_none() {
+                names_init_last(&said);
+            }
         }
     }
 
@@ -700,6 +726,8 @@ mod tests {
                     2 = \"127.0.0.1:2\"\n3 = \"127.0.0.1:3\"\n";
         let file = file::read(text).expect("a file");
         let error = || "an error".to_owned();
+        let path = Path::new("/etc/node-3.toml");
+        let back = "type here: ananke-server replace 3 --config /etc/node-3.toml";
         for (why, code) in [
             (End::NoDirectory, 11),
             (End::AnotherDisk, 11),
@@ -714,22 +742,34 @@ mod tests {
             (End::EngineGone, 15),
             (End::Replaced(2), 16),
             (End::Later(2), 17),
-            (End::CannotFinish(identity::Order::Replace, 3), 18),
+            (End::CannotFinish(identity::Order::Add, 3), 18),
             (End::Disk(error()), 21),
         ] {
-            let (exit, says) = ended(&why, &file, None);
+            let (exit, says) = ended(&why, path, &file, None);
+            // D-324: where the disk itself may be lost, the way back stands there whole.
+            let lost = matches!(
+                why,
+                End::NoName | End::Damaged | End::AnotherEngine | End::EngineGone
+            );
+            let back = says.contains("keep what is there") && says.ends_with(back);
+            assert_eq!(back, lost, "{why:?}: {says}");
             assert_eq!(exit as u8, code, "{why:?}: {says}");
             assert!(says.contains("/disk/ananke"), "{why:?}: {says}");
             tells_nobody_to_delete(&says);
         }
         // D-318
-        let (_, says) = ended(&End::Replaced(2), &file, None);
+        let (_, says) = ended(&End::Replaced(2), path, &file, None);
         let words = "another disk has taken the place of this one as node 3 (count 2). This disk holds nothing \
                      the cluster needs. Do not start it again";
         assert!(says.starts_with(words), "{says}");
         // The disk of node 2 with the file of node 3.
-        let (_, says) = ended(&End::CannotFinish(identity::Order::Replace, 2), &file, None);
-        assert!(says.contains("a `replace` of node 2 has begun"), "{says}");
+        let (_, says) = ended(
+            &End::CannotFinish(identity::Order::Add, 2),
+            path,
+            &file,
+            None,
+        );
+        assert!(says.contains("`add` of node 2 has begun"), "{says}");
         assert!(says.contains("not known to this one"), "{says}");
     }
 }

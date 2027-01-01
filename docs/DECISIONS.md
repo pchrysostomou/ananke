@@ -55386,10 +55386,10 @@ questions anew and gets its place.
 
 **Broken nodes that these courses catch,** of 60 seeds each (run 53169237962): the old store stays on 60, and a new one
 asks while the old one is heard on 8; one count for two stores on 30; a member that is not settled takes a store on 30;
-a new store votes before it is told so on 59; a store is filled without the keys of its ranges on 50. No course saw the
-last one as long as the client read each key only behind its write (run 53169279721). None catches a member that does
-not compare how many stores the other one has had (`TakeWithoutCompare`): by reading, that shows only where a second
-node is replaced while the first order is under way. The model of D-319 and the last test above catch it.
+a new store votes before it is told so on 59; a store is filled without the keys of its ranges on 50. The first course
+did not see the last one as long as the client read each key only behind its write (run 53169279721). None catches a
+member that does not compare how many stores the other one has had (`TakeWithoutCompare`): by reading, that shows only
+where a second node is replaced while the first order is under way. The model of D-319 and the last test above catch it.
 
 **The night.** A seed of these courses costs one to two CPU seconds, so each course has two tests with half of the
 night's seeds each. The table has 33 shards and not 27, the last one for the thousand ranges, and a job may last 180
@@ -55400,4 +55400,66 @@ more, and no run here has real processes. The digests of 185 families of sweeps 
 
 ---
 
-_Next entry: D-324. Add one before implementing anything not covered above._
+## D-324 — A person types `replace`, and the node says how far it is
+
+**Question** (#43, #459). A node with a blank disk can take the place of a lost one (D-319, D-323). Nobody could type
+that order yet, or hear how far it is. What does a person type, and what does he hear?
+
+**Decided.**
+- *`ananke-server replace 3 --config FILE`* at the machine of node 3. The number has to be the one in the file: with the
+  wrong file nothing is sent. Its codes are those of `init`, and 0 means that this node is *settled* (D-320). Another
+  disk may go once the command has ended with 0 at the machine of the node that was replaced last. Only a command that
+  has seen its node on the way there says so: one that has lost nothing is settled too, and knows nothing of the others.
+- *The node says each second* for what it waits, each reason with its node, and whether its new store is written. That
+  the old disk is worthless is said before the first `Take`. `Told` has the codes 9 and 10 for this. An older version
+  passes over them. An order that ends since waiting is of no use says so to who typed it.
+- *A member that hears `replace` with its number* answers in how many ranges it is not settled, or that it does not
+  know. The command draws one number and sends it with each order, and the member counts for that one. So no 0 of before
+  the command ends it. The answer carries the number back, and a command passes over one to another number.
+- *`--disk-is-gone`* is named only beside a node that says in how many ranges it is not settled, and behind its price.
+  With it the command says the price again as the new store is written and at its end, which is 3 where ranges stand
+  still.
+- *The ends with 15* name the command whole, and so does a node that waits on a blank disk. `init` beside members names
+  `replace`. An `init` during a `replace` hears of that one, and a `replace` at a founding of the founding.
+- *Nobody who has had a cluster is sent to found a second one.* Where both others are blank, their disks may not be
+  mounted. So the command says to look there first, and names `init` only for nodes that have never had data. So do the
+  words of a node on a blank disk, the help of `init`, and each answer that could lead on to a founding.
+- *SHARD.md §2 is edited* under the owner's delegation of 2026-12-10.
+
+**Turned down.** That each order hears it: the simulator's orders carry no question and hear what they did before. The
+digests of its 185 families are the same as before this entry, all 1,850 lines (run 53158549075, before the review). An
+address beside "the old node still runs": no answer has the one of a store that it has heard, and it needs a new field.
+
+**Tests.** With three processes (`tests/replace.rs`): node 3 and then node 2 lose their disks, `replace` ends with 0 for
+each, and all that was written is read with each node away once. The old disk of node 3 ends with 16, and no range gets
+another leader. Node 3 is killed seven times, three of them as soon as something of the new store stands on its disk,
+and the order typed again ends with 0. One kill at least has to fall between the first write and the place: in run
+53159704777 it was four. An order waits for a node that is away and goes on by itself, and a second disk waits until the
+first new one is settled. Nothing is written while a node is away or the old one is heard. Without a cluster, and where
+the file has another part `[cluster]`, the order ends with 1. With two disks gone and `--disk-is-gone` node 2 gets its
+place, and nobody hears a value, "no such key" or "done": not before the order nor behind it, not from the two new
+stores alone nor behind their new start, and not with node 1 again (run 53162164031).
+
+In the library: the packets there and back, the words of each reason, what a node says when, and that an order without a
+question hears its end alone. Each new test was red with a fault at words written down before, beside a green control
+(runs 53141016273, 53154258605, 53155752354, 53159704777, 53160378536, 53160879746, 53161297699, 53162164031 and
+53162786667, and for the library alone 53154675585, 53156625623, 53157051559 and 53158956679). With a new store that
+counts at once a `get` had its answer and the test was red, while a put was not confirmed within five seconds, and no
+log shows why. What the test asks of a put was red with a client that tells a refused one as done (run 53162786667). No
+fault can show that nothing is written beside another part `[cluster]`: the third node that it names never answers.
+
+The review had seven points. With the old words the 0 of node 1, which had lost nothing, let the next disk go beside
+node 3, which was not settled. That was red (run 53167315879). The faults of the other points were red too (runs
+53169593012, 53170780731, 53171278090 and 53172370546), among them a node that goes on telling the first who typed the
+order, and a command that takes the answer to another number. Of the older cases two of run 53159704777 and one each of
+53160378536 and 53162164031 did not end at their words, and two did not compile: 53160879746, 53161297699 and
+53162786667 have what replaced them.
+
+Two older tests are mended. `Cluster::new` waits until each of the three is a member: a test that stopped node 3 behind
+`init` found it joining (run 53160879746). That of a directory that is not the node's own asks for the way back.
+
+Two machines with one order are shown by the simulator (D-323). Two clusters have their words in the library alone.
+
+---
+
+_Next entry: D-325. Add one before implementing anything not covered above._
