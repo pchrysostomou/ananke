@@ -20,8 +20,9 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::pin::pin;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use ananke_client::{Client, ClientConfig, Failed, Reason};
@@ -59,9 +60,6 @@ const PATIENCE: Duration = Duration::from_secs(3);
 /// to two seconds, and longer where a vote is split. In the four cases of run 53158527409 the longest was 1.7 s.
 const ANSWERED: Duration = Duration::from_secs(10);
 
-/// The first number of the questions whose answers nobody reads.
-const UNREAD: u64 = 1_000;
-
 /// For how long the test waits for what a cluster does by itself. It is far more than any of it takes.
 const MINUTE: Duration = Duration::from_secs(60);
 
@@ -96,6 +94,18 @@ struct Fault {
     away: Duration,
     /// How long all three run before it.
     after: Duration,
+    /// The node that leads is alone before it is away.
+    alone: Option<Alone>,
+}
+
+/// Both others stand still for so long, or are killed and start again after it.
+struct Alone {
+    stops: bool,
+    long: Duration,
+}
+
+fn way(stops: bool) -> &'static str {
+    if stops { "stopped" } else { "killed" }
 }
 
 /// The faults of a run, one after the other.
@@ -106,7 +116,8 @@ struct Plan {
 
 impl Plan {
     /// Each plan has each kind once: the node that leads or another one, stopped or killed, for so short that
-    /// nobody else takes the lead, or for so long that somebody does. The seed draws the order and the times.
+    /// nobody else takes the lead, or for so long that somebody does. And once the node that leads is left alone
+    /// before it is stopped or killed itself. The seed draws the order, the times, and which of the two each time is.
     fn new(seed: u64) -> Self {
         let mut draws = Draws(seed);
         let mut faults = Vec::new();
@@ -121,8 +132,20 @@ impl Plan {
                     false => draws.millis(200, 1_500),
                 },
                 after: draws.millis(0, 1_000),
+                alone: None,
             });
         }
+        faults.push(Fault {
+            leads: true,
+            other: 0,
+            stops: draws.below(2) == 0,
+            away: draws.millis(3_000, 6_000),
+            after: draws.millis(0, 1_000),
+            alone: Some(Alone {
+                stops: draws.below(2) == 0,
+                long: draws.millis(500, 3_000),
+            }),
+        });
         for at in (1..faults.len()).rev() {
             faults.swap(at, draws.below(at + 1));
         }
@@ -143,9 +166,13 @@ impl fmt::Display for Plan {
                 (false, 0) => "the first of the two others",
                 (false, _) => "the second of the two others",
             };
-            let what = if fault.stops { "stopped" } else { "killed" };
+            let what = way(fault.stops);
             let (after, away) = (fault.after, fault.away);
-            write!(f, "\n  after {after:?} {who} is {what}, for {away:?}")?;
+            write!(f, "\n  after {after:?} ")?;
+            if let Some(Alone { stops, long }) = &fault.alone {
+                write!(f, "both others are {} for {long:?}, and ", way(*stops))?;
+            }
+            write!(f, "{who} is {what}, for {away:?}")?;
         }
         Ok(())
     }
@@ -195,6 +222,14 @@ impl Book {
             }
             _ => ClientOp::Get { key },
         }
+    }
+
+    /// A key in use, by a number that was drawn. The question counts like an operation of a client.
+    fn in_use(&mut self, drawn: u64) -> Bytes {
+        let row = Draws(drawn).below(AT_ONCE);
+        let (turn, begun) = &mut self.rows[row];
+        *begun += 1;
+        Self::key(row, *turn)
     }
 
     /// Writes down how an operation ended.
@@ -296,6 +331,8 @@ struct Direct {
     sock: Named<RealEnv>,
     to: SocketAddr,
     client: u64,
+    /// The number of the last question. Each one has a higher number than the one before.
+    last: AtomicU64,
 }
 
 impl Direct {
@@ -309,10 +346,13 @@ impl Direct {
             sock,
             to,
             client,
+            last: AtomicU64::new(0),
         }
     }
 
-    async fn ask(&self, seq: u64, range: RangeId, command: Asked) {
+    /// Asks it, and gives the number of the question.
+    async fn ask(&self, range: RangeId, command: Asked) -> u64 {
+        let seq = 1 + self.last.fetch_add(1, Ordering::Relaxed);
         let (client, generation) = (self.client, 1);
         let request = Request {
             client,
@@ -326,6 +366,7 @@ impl Direct {
         };
         // A node that is not there gives no answer either.
         let _ = self.sock.send(self.to, request.encode()).await;
+        seq
     }
 
     /// The next answer, with the number of its question, if it comes before `until`.
@@ -341,19 +382,61 @@ impl Direct {
     }
 }
 
+/// Asks one node by hand for the keys in use, all the time. The library asks only a node that it takes for the leader.
+/// One that does not lead lets a `get` run out, and any value that it gives has to fit like every other answer.
+async fn asks_one(env: RealEnv, to: SocketAddr, process: u64, book: Shared) {
+    let direct = Direct::new(&env, to).await;
+    while let Some(key) = book.with(|book| (!book.over).then(|| book.in_use(env.rng().next_u64())))
+    {
+        let call = env.clock().now();
+        let asked = direct.ask(KEYS, Asked::Get { key: key.clone() }).await;
+        while let Some((seq, reply)) = direct.hear(call + Duration::from_millis(20)).await {
+            if seq != asked {
+                continue;
+            }
+            if let Reply::Outcome(Outcome::Value(value)) = reply {
+                let (ret, seq, result) = (Some(env.clock().now()), call.as_nanos(), None);
+                let op = ClientOp::Get { key };
+                let op = Op {
+                    process,
+                    seq,
+                    call,
+                    ret,
+                    op,
+                    result,
+                };
+                book.with(|book| book.ends(op, Ok(ClientResult::Value(value))));
+            }
+            break;
+        }
+        env.clock().sleep(Duration::from_millis(5)).await;
+    }
+    book.with(|book| book.ended += 1);
+}
+
+/// Lets the other tasks run, above all the one that sends.
+async fn gives_way() {
+    let mut gave = false;
+    let again = |context: &mut Context<'_>| {
+        if std::mem::replace(&mut gave, true) {
+            return Poll::Ready(());
+        }
+        context.waker().wake_by_ref();
+        Poll::Pending
+    };
+    std::future::poll_fn(again).await;
+}
+
 /// Asks for a key about every 100 µs until it is `enough`. A node that goes on reads its connections in the order in
-/// which something came for it. So this one is among the first, and what is asked on it later is read with it,
-/// before the word of a new leader.
+/// which something came for it. So this one is among the first, and what is asked on it later is read with it.
 async fn keeps_asking(direct: Arc<Direct>, enough: Arc<AtomicBool>) {
-    let mut seq = UNREAD;
     while !enough.load(Ordering::Relaxed) {
         let key = Book::key(0, 0);
-        direct.ask(seq, KEYS, Asked::Get { key }).await;
-        seq += 1;
+        direct.ask(KEYS, Asked::Get { key }).await;
         // The system's timers are not that fine.
         let next = direct.env.clock().now() + Duration::from_micros(100);
         while direct.env.clock().now() < next {
-            std::hint::spin_loop();
+            gives_way().await;
         }
     }
 }
@@ -362,6 +445,11 @@ async fn keeps_asking(direct: Arc<Direct>, enough: Arc<AtomicBool>) {
 struct Was {
     node: usize,
     led: bool,
+    /// "killed" or "stopped".
+    what: &'static str,
+    /// From when to when it was alone: both others stood still, and it did not yet.
+    alone: Option<(Instant, Instant)>,
+    /// From here on it was away and both others ran.
     at: Instant,
     back: Instant,
     caught_up: Instant,
@@ -387,7 +475,7 @@ impl Hand<'_> {
     async fn leads(&self, range: RangeId) -> Option<usize> {
         for (at, node) in self.nodes.iter().enumerate() {
             let direct = Direct::new(&self.env, node.addr).await;
-            direct.ask(1, range, Asked::DescribeRange).await;
+            direct.ask(range, Asked::DescribeRange).await;
             let until = self.now() + Duration::from_secs(1);
             if let Some((_, Reply::Outcome(Outcome::Value(Some(_))))) = direct.hear(until).await {
                 return Some(at);
@@ -416,7 +504,7 @@ impl Hand<'_> {
                 if let Some(leads) = leads {
                     let direct = Direct::new(&self.env, self.nodes[leads].addr).await;
                     let to = node as u64 + 1;
-                    direct.ask(1, range, Asked::Transfer { to }).await;
+                    direct.ask(range, Asked::Transfer { to }).await;
                     direct.hear(self.now() + Duration::from_secs(1)).await;
                 }
                 self.env.clock().sleep(Duration::from_millis(20)).await;
@@ -425,13 +513,55 @@ impl Hand<'_> {
         true
     }
 
+    /// The number of the process of `node`.
+    fn process(&self, node: usize) -> String {
+        let child = &self.nodes[node].running.as_ref().expect("it runs").0;
+        child.id().to_string()
+    }
+
     /// Sends the process of `node` a signal.
     fn signal(&self, node: usize, signal: &str) {
-        let child = &self.nodes[node].running.as_ref().expect("it runs").0;
         let sent = Command::new("kill")
-            .args([signal, &child.id().to_string()])
+            .args([signal, &self.process(node)])
             .status();
         assert!(sent.expect("kill").success(), "kill {signal}");
+    }
+
+    /// Takes both nodes but `node` away, and comes back after the time of `alone`, with the moment since when they
+    /// are away.
+    async fn leaves_alone(&mut self, node: usize, alone: &Alone) -> Instant {
+        for other in (0..3).filter(|other| *other != node) {
+            if !alone.stops {
+                self.nodes[other].running = None;
+                continue;
+            }
+            self.signal(other, "-STOP");
+            let process = self.process(other);
+            let state = || {
+                let says = Command::new("ps")
+                    .args(["-o", "state=", "-p", &process])
+                    .output();
+                String::from_utf8(says.expect("ps").stdout).expect("a state")
+            };
+            while !state().trim_start().starts_with('T') {
+                self.env.clock().sleep(Duration::from_millis(1)).await;
+            }
+        }
+        let since = self.now();
+        self.env.clock().sleep_until(since + alone.long).await;
+        since
+    }
+
+    /// Both nodes but `node` run again. Two do from then on, which is the moment that it gives.
+    fn others_go_on(&mut self, node: usize, alone: &Alone) -> Instant {
+        for other in (0..3).filter(|other| *other != node) {
+            if alone.stops {
+                self.signal(other, "-CONT");
+            } else {
+                self.nodes[other].running = Some(start(&self.nodes[other].dir));
+            }
+        }
+        self.now()
     }
 
     /// No process ends but by the hand of the test.
@@ -465,49 +595,80 @@ impl Hand<'_> {
             true => leads,
             false => (leads + 1 + fault.other) % 3,
         };
-        let at = self.now();
-        let mut asked = Vec::new();
+        let (mut asked, mut last) = (BTreeMap::new(), None);
         let direct = Arc::new(Direct::new(&self.env, self.nodes[node].addr).await);
+        let since = match &fault.alone {
+            Some(alone) => Some(self.leaves_alone(node, alone).await),
+            None => None,
+        };
+        let mut at = self.now();
+        let alone = since.map(|since| (since, at));
         if fault.stops {
+            // The connections stand before the node does, in both directions.
+            direct.ask(KEYS, Asked::DescribeRange).await;
+            direct.hear(self.now() + Duration::from_millis(100)).await;
             let enough = Arc::new(AtomicBool::new(false));
             self.env
                 .spawn("asks", keeps_asking(direct.clone(), enough.clone()));
             self.env.clock().sleep(Duration::from_millis(5)).await;
             self.signal(node, "-STOP");
             enough.store(true, Ordering::Relaxed);
+            if let Some(alone) = &fault.alone {
+                at = self.others_go_on(node, alone);
+            }
             self.env.clock().sleep_until(at + fault.away).await;
             // The node has these in hand when it goes on, as from a client that stood still with it.
             let keys = self.book.with(|book| {
                 let now = |(row, (turn, _)): (usize, &(u64, usize))| Book::key(row, *turn);
                 book.rows.iter().enumerate().map(now).collect::<Vec<_>>()
             });
-            for (seq, key) in keys.into_iter().enumerate() {
-                asked.push((self.now(), key.clone()));
-                direct.ask(seq as u64, KEYS, Asked::Get { key }).await;
+            for key in keys {
+                let (call, get) = (self.now(), Asked::Get { key: key.clone() });
+                asked.insert(direct.ask(KEYS, get).await, (call, key));
             }
+            last = Some(direct.ask(KEYS, Asked::DescribeRange).await);
             self.signal(node, "-CONT");
         } else {
             self.nodes[node].running = None;
+            if let Some(alone) = &fault.alone {
+                at = self.others_go_on(node, alone);
+            }
             self.env.clock().sleep_until(at + fault.away).await;
             self.nodes[node].running = Some(start(&self.nodes[node].dir));
         }
         let back = self.now();
         let mut said = Vec::new();
-        while said.len() < asked.len() {
-            let Some((seq, reply)) = direct.hear(back + Duration::from_secs(1)).await else {
+        // A node that does not lead lets a `get` run out, and says to the last question whom it takes for the leader.
+        while let Some(wanted) = last {
+            let Some((seq, reply)) = direct.hear(back + ANSWERED).await else {
+                let (id, away) = (node + 1, fault.away);
+                self.wrong.push(format!(
+                    "node {id} stood still for {away:?} and gives no answer to the questions by hand in {ANSWERED:?}"
+                ));
                 break;
             };
-            if seq >= UNREAD {
-                continue;
+            let now = self.now();
+            if seq == wanted {
+                let leads = matches!(reply, Reply::Outcome(Outcome::Value(Some(_))));
+                let says = if leads {
+                    "I lead".into()
+                } else {
+                    format!("{reply:?}")
+                };
+                said.push(format!("{says} after {:?}", now - back));
+                last = None;
             }
-            said.push(format!("{reply:?}"));
-            let (call, key) = asked[usize::try_from(seq).expect("its number")].clone();
+            // The others were only there to be the first.
+            let Some((call, key)) = asked.remove(&seq) else {
+                continue;
+            };
+            said.push(format!("{reply:?} after {:?}", now - back));
             if let Reply::Outcome(Outcome::Value(value)) = reply {
-                let (process, ret, result) = (100 + node as u64, Some(self.now()), None);
-                let op = ClientOp::Get { key };
+                let (process, ret, result) = (100 + node as u64, Some(now), None);
+                let (op, seq) = (ClientOp::Get { key }, call.as_nanos());
                 let op = Op {
                     process,
-                    seq: call.as_nanos(),
+                    seq,
                     call,
                     ret,
                     op,
@@ -520,6 +681,8 @@ impl Hand<'_> {
         self.catches_up(node).await.then(|| Was {
             node: node + 1,
             led: node == leads,
+            what: way(fault.stops),
+            alone,
             at,
             back,
             caught_up: self.now(),
@@ -586,6 +749,10 @@ async fn run(env: RealEnv, nodes: &mut [Node], plan: &Plan) -> Run {
         .await;
         env.spawn("client", works(env.clone(), client, process, book.clone()));
     }
+    for (at, node) in nodes.iter().enumerate() {
+        let asks = asks_one(env.clone(), node.addr, 300 + at as u64, book.clone());
+        env.spawn("asks one", asks);
+    }
     let mut hand = Hand {
         env,
         nodes,
@@ -601,7 +768,7 @@ async fn run(env: RealEnv, nodes: &mut [Node], plan: &Plan) -> Run {
     }
     hand.env.clock().sleep(Duration::from_secs(1)).await;
     book.with(|book| book.over = true);
-    while book.with(|book| book.ended) < CLIENTS + 3 {
+    while book.with(|book| book.ended) < CLIENTS + 6 {
         hand.env.clock().sleep(Duration::from_millis(5)).await;
     }
     let ended = hand.now();
@@ -680,9 +847,13 @@ impl Drop for Cluster {
 #[test]
 fn every_answer_of_three_real_nodes_fits_one_order() {
     let named = std::env::var("ANANKE_OUTSIDE_SEED").ok();
-    let seed = named.map(|seed| seed.parse().expect("ANANKE_OUTSIDE_SEED is a number"));
-    let plan =
-        Plan::new(seed.unwrap_or_else(|| RealEnv::run(|env| async move { env.rng().next_u64() })));
+    let named = named.map(|seed| seed.parse().expect("ANANKE_OUTSIDE_SEED is a number"));
+    let drawn = || RealEnv::run(|env| async move { env.rng().next_u64() });
+    fits_one_order(&Plan::new(named.unwrap_or_else(drawn)));
+}
+
+/// Three processes, the clients and the faults of `plan`. It panics with all that was wrong.
+fn fits_one_order(plan: &Plan) {
     println!("{plan}");
     let (mut nodes, ground) = three("");
     for node in &mut nodes {
@@ -692,7 +863,7 @@ fn every_answer_of_three_real_nodes_fits_one_order() {
     let (code, said) = typed(&cluster.nodes[0].dir, &["--patience", "50"]);
     assert_eq!(code, Some(0), "{said}");
 
-    let run = RealEnv::run(|env| run(env, &mut cluster.nodes, &plan));
+    let run = RealEnv::run(|env| run(env, &mut cluster.nodes, plan));
     let ops = run.book.with(|book| std::mem::take(&mut book.ops));
     let mut wrong = run.wrong;
     for was in &run.faults {
@@ -702,17 +873,27 @@ fn every_answer_of_three_real_nodes_fits_one_order() {
             first.map(|ret| ret - since)
         };
         println!(
-            "node {} (it led: {}) at {:?}: back after {:?}, caught up after {:?} more; a write is answered \
-             {:?} after the fault and {:?} after the return; it said {:?}",
+            "node {} (it led: {}) is {} at {:?}, alone for {:?} before: back after {:?}, caught up after {:?} more; \
+             a write is answered {:?} after the fault and {:?} after the return; it said {:?}",
             was.node,
             was.led,
+            was.what,
             was.at - run.began,
+            was.alone.map(|(since, until)| until - since),
             was.back - was.at,
             was.caught_up - was.back,
             first(was.at),
             first(was.back),
             was.said,
         );
+        // One of three is no majority. So a write that began while it was alone cannot end well before it is over.
+        if let Some((since, until)) = was.alone {
+            let done = |op: &&Op| op.result == Some(ClientResult::Done);
+            let in_it = |op: &&Op| op.call >= since && op.ret.is_some_and(|ret| ret <= until);
+            for op in ops.iter().filter(done).filter(in_it) {
+                wrong.push(format!("done while node {} was alone: {op:?}", was.node));
+            }
+        }
         for (since, what) in [(was.at, "fault"), (was.back, "return")] {
             if first(since).is_none_or(|took| took > ANSWERED) {
                 let took = first(since);
