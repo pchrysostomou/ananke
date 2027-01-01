@@ -1531,3 +1531,7 @@ fn a_take_is_for_a_member_and_the_no_to_it_for_who_has_asked() {
 // D-323
 #[path = "named/taking_tests.rs"]
 mod taking;
+
+// D-323
+#[path = "named/driver_tests.rs"]
+mod driver;

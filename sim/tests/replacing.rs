@@ -94,6 +94,18 @@ const THREE: [(&str, u64); 12] = [
     ("reads", 2_904_867),
 ];
 
+/// The same of the course of two machines with one order (run 53158358897).
+const TWO: [(&str, u64); 8] = [
+    ("one of the two has the place", 844),
+    ("none has the place until one is stopped", 156),
+    ("the one that is left gets the place", 584),
+    ("their seconds are close", 500),
+    ("each range goes on without a third", 1000),
+    ("a range is cut in two", 974),
+    ("writes", 3_050_275),
+    ("reads", 3_049_958),
+];
+
 /// Asks that a course came to each step of `shown` at least half as often as that says, by the number of seeds.
 fn came(steps: &Steps, shown: &[(&str, u64)]) {
     let times = |step| steps.get(step).copied().unwrap_or_default() as u64;
@@ -175,7 +187,8 @@ fn a_store_that_was_replaced_ends_whenever_it_is_back() {
 /// Two machines get the order for one lost node.
 #[test]
 fn one_of_two_machines_with_one_order_gets_the_place() {
-    sweeps(|seed| two_machines(seed, Variant::Correct));
+    let steps = sweeps(|seed| two_machines(seed, Variant::Correct));
+    came(&steps, &TWO);
 }
 
 /// Two nodes are replaced, and three machines lose their power meanwhile.
