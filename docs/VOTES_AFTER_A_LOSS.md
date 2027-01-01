@@ -10,8 +10,17 @@ S is a server, S1 its first store, S2, S3 … those that re-seeds built after ea
 of an entry is (term, index), and places are compared as Raft compares logs.
 
 The proof takes it that S1 says nothing more once S2 is there. After a re-seed that is so, since both
-are on one disk. With `replace` the old disk can still run. That nobody counts it then comes from the
-lists that each node keeps (D-314, D-318, D-319), and not from this proof.
+are on one disk. With `replace` the old disk can still run, and another node hears S1 until it has S2
+on the list on its own disk (D-314). *The loss is then the moment at which the last of the others has
+it there.* From there on nobody hears S1, and S2 gives its first answer only behind that (D-323). So
+whatever S1 said that somebody took was said before the loss, and the fence of S2 is appended after
+it. What a node took from S1 may still count with it later: a leader that writes an entry more slowly
+than S1 did commits it by S1's yes at a time when it hears only S2.
+
+S1's own yes and its own vote are no message, so S1 can still win a term, commit an entry or answer a
+client after the loss. It does so by what others said to it before their own writes. Each such
+majority has one of them in it, so S1 stood, or sent the entry, before the loss. And it hears nothing
+that is said behind those writes, no fence of S2 either.
 
 ## The rule
 
