@@ -290,8 +290,8 @@ fn a_second_disk_waits_until_the_first_new_one_is_settled() {
     is_whole_without_each(&mut cluster, "second");
 }
 
-/// A put of a new key at the nodes `ids`, and a get of each that was written. Nobody may hear that the put is done, or
-/// a value, or that a key has none.
+/// A put of a new key at the nodes `ids`, a get of each that was written, and the put once more, since nodes that wrongly
+/// answer may need some seconds for it. Nobody may hear that the put is done, or a value, or that a key has none.
 fn nobody_hears_an_answer(cluster: &Cluster, ids: &[usize], when: &str) {
     let named = cluster.named(ids);
     let asks = |args: &[&str]| {
@@ -299,12 +299,15 @@ fn nobody_hears_an_answer(cluster: &Cluster, ids: &[usize], when: &str) {
         eprintln!("{when}, at {ids:?}: {args:?} ends with {code}");
         (code, out)
     };
-    let (code, _) = asks(&["--timeout", "5", "put", "new", "after"]);
-    let silent = [NOT_DONE, UNKNOWN].contains(&code);
-    assert!(
-        silent,
-        "{when}: a put is told as done beside two stores that have nothing: {code}"
-    );
+    let puts = || {
+        let (code, _) = asks(&["--timeout", "5", "put", "new", "after"]);
+        let silent = [NOT_DONE, UNKNOWN].contains(&code);
+        assert!(
+            silent,
+            "{when}: a put is told as done beside two stores that have nothing: {code}"
+        );
+    };
+    puts();
     for key in cluster.keys.keys() {
         let (code, out) = asks(&["--timeout", "2", "get", key]);
         assert_eq!(
@@ -312,6 +315,7 @@ fn nobody_hears_an_answer(cluster: &Cluster, ids: &[usize], when: &str) {
             "{when}: a get of {key} hears {out:?} beside two stores that have nothing"
         );
     }
+    puts();
 }
 
 /// Node 3 has its place and is not filled, and the disk of node 2 is gone for good. With the person's word for that

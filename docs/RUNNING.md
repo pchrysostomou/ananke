@@ -137,6 +137,7 @@ It ends with 1 where waiting is of no use, and says why. With 3 it has heard not
 itself. If the disk of node 2 can still be read, put it back: with it node 3 is filled, and then node 2 can have its new
 disk. `--disk-is-gone` goes on beside a node that is not settled. Ranges in which that one is not settled stand still for
 good then, and only a backup brings them back. So it is for a disk that nobody can read any more, and for nothing else.
+Where there are such ranges the command does not come to its 0. It ends with 3 and names that price once more.
 
 **What not to do.** Do not start the old disk of node 3 again, in no node and under no number. Alone it does no harm: nodes 1
 and 2 take nothing of it, and it ends with 16. But beside an older copy of the disk of node 1 or 2, which does not know
