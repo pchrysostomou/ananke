@@ -928,7 +928,7 @@ pub enum TraceEvent {
         cluster: u64,
     },
     /// For what the order `replace` waits at this node, each time that this is something new (ananke#43).
-    // D-321
+    // D-323
     NodeReplaceWaits {
         /// The node that gets a new store.
         node: u64,

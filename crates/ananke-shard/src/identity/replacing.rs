@@ -40,7 +40,7 @@
 //! would put out Y, which has everything. But it says how many stores node 2 has had when it was decided on.
 //!
 //! [`mod@super::ordered`] drives the node that gets the place, and the book of [`mod@super::named`] asks for S4.
-// D-319, D-321
+// D-319, D-323
 
 use std::collections::BTreeMap;
 
@@ -175,7 +175,7 @@ pub enum Waits {
 
 impl Waits {
     /// Its name in the trace, the node that it is about or 0, and that node's number of unsettled ranges.
-    // D-321
+    // D-323
     #[must_use]
     pub fn parts(self) -> (&'static str, u64, Option<u32>) {
         match self {

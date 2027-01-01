@@ -5,7 +5,7 @@
 //! there too, so no other list lands beside it. The task that writes `NODE` asks it again directly before the
 //! write, since a newer list can have come, and only behind the write the node says `Here`. A crash before that
 //! leaves the old list, and the next `Take` comes.
-// D-321
+// D-323
 
 use std::net::SocketAddr;
 

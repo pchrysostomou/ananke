@@ -99,7 +99,7 @@ impl<E: Environment> Disk<E> {
             if let (Some(wire), Some(node)) = (wire.as_deref_mut(), state.stands()) {
                 wire.becomes(&node);
             }
-            // D-321
+            // D-323
             if let Some(wire) = wire.as_deref_mut() {
                 wire.replaces = state.replaces();
             }

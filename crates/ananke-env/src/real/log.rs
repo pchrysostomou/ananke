@@ -47,7 +47,7 @@ pub(super) fn level(event: &TraceEvent) -> Level {
         // Who the node is, or what it waits for (D-306).
         | TraceEvent::NodeIs { .. }
         | TraceEvent::NodeWaits { .. }
-        // For what a new disk waits that takes a lost one's place (D-321).
+        // For what a new disk waits that takes a lost one's place (D-323).
         | TraceEvent::NodeReplaceWaits { .. }
         // Whether another node's disk may be replaced now (D-320).
         | TraceEvent::NodeUnsettled { loud: true, .. }

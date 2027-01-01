@@ -1,5 +1,5 @@
 //! What a node that knows who it is does beside its server ([`keep`]).
-// D-311, D-318, D-321
+// D-311, D-318, D-323
 
 use std::pin::pin;
 use std::time::Duration;
@@ -39,7 +39,7 @@ pub(super) async fn keep<E: Environment>(env: &E, named: &Named<E>, disk: &Disk<
                 None => None,
             };
             let Some(failed) = failed else {
-                // D-321: a new store hears that it has its place once that is on the disk.
+                // D-323: a new store hears that it has its place once that is on the disk.
                 named.decided().await;
                 continue;
             };

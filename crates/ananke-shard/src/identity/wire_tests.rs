@@ -49,7 +49,7 @@ fn an_order_and_what_it_comes_to_are_read_as_they_were_written() {
 }
 
 /// A version of before reads it as an order that it does not know, and says so.
-// D-321
+// D-323
 #[test]
 fn the_order_replace_is_read_as_it_was_written() {
     for gone in [false, true] {

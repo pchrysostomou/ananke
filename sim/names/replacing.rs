@@ -14,7 +14,7 @@
 //! What is asked: no write that was answered is lost, each term has one leader, each range goes on in the end, no
 //! list has one of the two lost stores, no order writes while the other new store is not settled, and no new store
 //! votes in a range of the founding before it is told that it may.
-// D-321
+// D-323
 
 use std::net::SocketAddr;
 use std::pin::pin;

@@ -153,7 +153,7 @@ fn a_member_goes_by_the_rules() {
             },
             Verdict::Drop(Why::ForAnother),
         ),
-        // D-321: a member answers a `Take`, and one without a body is as good as none.
+        // D-323: a member answers a `Take`, and one without a body is as good as none.
         ("Take", from(2, Kind::Take, 101), Verdict::Drop(Why::NoHead)),
         (
             "Refused",
@@ -1339,7 +1339,7 @@ fn a_list_counts_where_its_giver_stands_on_the_joined_one() {
 }
 
 /// A member never asks for a place, so it drops a no. Who is none takes no new store in, and drops a `Take`.
-// D-319, D-321
+// D-319, D-323
 #[test]
 fn a_take_is_for_a_member_and_the_no_to_it_for_who_has_asked() {
     let begins = Standing::Joining(Order::Init);
@@ -1528,6 +1528,6 @@ fn a_number_is_not_given_any_more_once_its_oldest_answer_is_too_old() {
     );
 }
 
-// D-321
+// D-323
 #[path = "named/taking_tests.rs"]
 mod taking;

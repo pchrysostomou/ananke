@@ -1,4 +1,4 @@
-//! What a member does with a new store that asks for a lost one's place, over its real book (D-321). Here the new
+//! What a member does with a new store that asks for a lost one's place, over its real book (D-323). Here the new
 //! store of node 3 asks node 1.
 
 use std::time::Duration;
@@ -47,7 +47,7 @@ fn writes(one: &Book) -> Option<[(u64, u64); 2]> {
 
 /// Node 2 has a new store as well, and the old node 3 tells of it. Neither list lands beside the other one, whichever
 /// comes first: node 1 would be alone beside two stores that have nothing.
-// D-321
+// D-323
 #[test]
 fn what_is_taken_and_what_is_told_wait_in_one_line() {
     let old_three = listing(3, Variant::Correct, NEW_TWO, OLD_THREE);
@@ -69,7 +69,7 @@ fn what_is_taken_and_what_is_told_wait_in_one_line() {
 }
 
 /// Between the packet and the write node 1 hears of yet another store of node 3.
-// D-321
+// D-323
 #[test]
 fn a_store_that_was_taken_is_asked_again_before_the_write() {
     let mut one = settled();
@@ -85,7 +85,7 @@ fn a_store_that_was_taken_is_asked_again_before_the_write() {
     assert!(one.decided(Instant::ZERO).is_none(), "it is said once");
 }
 
-// D-321
+// D-323
 #[test]
 fn a_new_store_hears_that_it_has_its_place_once_that_is_on_the_disk() {
     let mut one = settled();
@@ -110,7 +110,7 @@ fn a_new_store_hears_that_it_has_its_place_once_that_is_on_the_disk() {
 }
 
 /// The number that node 1 has is for an older question than the one of the `Take`.
-// D-321
+// D-323
 #[test]
 fn a_store_is_taken_by_the_number_at_hand() {
     let until = Instant::ZERO + Duration::from_secs(5);

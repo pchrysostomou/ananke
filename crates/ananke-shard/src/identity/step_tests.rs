@@ -277,7 +277,7 @@ fn row_8_ends_and_removes_no_engine() {
     assert_eq!(does(found), ends(End::CannotRestore));
 }
 
-/// A later version has begun an `add` here. A `replace` goes on since D-321 ([`mod@super::super::ordered`]). Whatever is there and whatever the file says, this
+/// A later version has begun an `add` here. A `replace` goes on since D-323 ([`mod@super::super::ordered`]). Whatever is there and whatever the file says, this
 /// version makes nothing of it. Before D-318 such a start went on as a founding: with the list it made an engine
 /// that had nothing, and a member's word made it a member.
 // D-318

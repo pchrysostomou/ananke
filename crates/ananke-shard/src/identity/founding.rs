@@ -123,7 +123,7 @@ pub enum Told {
     /// This version cannot do it.
     Unknown,
     /// This is that node, and the order is for another one.
-    // D-321
+    // D-323
     OtherNode(u64),
     /// The founding goes on once these two of the three have done their part; 0 is nobody. It is said
     /// each second.
@@ -199,7 +199,7 @@ impl State {
             .as_ref()
             .filter(|n| n.standing == Standing::Member);
         let told = match member {
-            // D-321: nothing is founded beside a `replace` that is under way.
+            // D-323: nothing is founded beside a `replace` that is under way.
             _ if asked.order != Order::Init || self.replaces() => Told::Unknown,
             Some(node) => Told::Member(node.node, node.cluster),
             None if self.first() != self.is.node => Told::NotFirst(self.first()),
@@ -254,7 +254,7 @@ impl State {
         let back = |packet| vec![Action::Send(To::Place(at.to_owned()), packet)];
         match packet {
             Packet::Ask(question, asker) => back(Packet::Here(question, self.here(asker))),
-            // D-321: a `replace` asks each second by itself.
+            // D-323: a `replace` asks each second by itself.
             Packet::Found if self.replaces() => Vec::new(),
             Packet::Found if self.at == At::Waiting && self.first() != self.is.node => {
                 let question = *self.question.get_or_insert(fresh);

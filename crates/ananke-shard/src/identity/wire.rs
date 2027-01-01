@@ -10,7 +10,7 @@
 //!
 //! A node shows its list only where its engine is whole too, so whoever hears a list hears that the node
 //! *has* it. Bytes behind a body are ignored, and so is an order that this version does not know.
-// D-309, D-321
+// D-309, D-323
 
 use std::net::SocketAddr;
 use std::pin::pin;
@@ -164,7 +164,7 @@ pub struct Wire<'a, E: Environment> {
     second: Instant,
     look: Instant,
     /// Whether the node is at a `replace`. Its steps need the whole of each answer.
-    // D-321
+    // D-323
     pub(super) replaces: bool,
 }
 

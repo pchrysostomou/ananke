@@ -5,7 +5,7 @@
 //! until then no other order is taken. One that comes again goes on with the store that was drawn. Where waiting
 //! is of no use ([`Waits::ends`]) the order ends as long as nothing is written, and the node is as before it.
 //! What is written stays, so from then on the node asks on, whatever it hears.
-// D-321
+// D-323
 
 use ananke_env::TraceEvent;
 

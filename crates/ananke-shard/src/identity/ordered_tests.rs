@@ -1,4 +1,4 @@
-//! The order `replace` at a node, with two others that always answer by the list with the old store (D-321).
+//! The order `replace` at a node, with two others that always answer by the list with the old store (D-323).
 
 use std::collections::VecDeque;
 
@@ -104,7 +104,7 @@ fn runs(state: &mut State, from: u64, is: Is) -> Did {
 
 const MEMBER: Is = Is::Stands(Standing::Member);
 
-// D-321
+// D-323
 #[test]
 fn a_replace_is_taken_for_the_nodes_own_number_alone() {
     let (mut state, _) = starts(None);
@@ -120,7 +120,7 @@ fn a_replace_is_taken_for_the_nodes_own_number_alone() {
 }
 
 /// The two others go on answering by the old list, so the order does not come to its end.
-// D-321
+// D-323
 #[test]
 fn an_order_that_comes_again_goes_on_with_the_store_that_was_drawn() {
     let (mut state, _) = starts(None);
@@ -134,7 +134,7 @@ fn an_order_that_comes_again_goes_on_with_the_store_that_was_drawn() {
     assert!(again.takes > 0, "{again:?}");
 }
 
-// D-321
+// D-323
 #[test]
 fn the_trace_says_for_what_an_order_waits_as_it_changes() {
     let (mut state, _) = starts(None);
@@ -146,7 +146,7 @@ fn the_trace_says_for_what_an_order_waits_as_it_changes() {
 }
 
 /// Two others of no cluster. Whoever typed it waits for an `init`, and the node is as before the order.
-// D-321
+// D-323
 #[test]
 fn an_order_that_waiting_does_not_help_ends() {
     let (mut state, _) = starts(None);
@@ -156,7 +156,7 @@ fn an_order_that_waiting_does_not_help_ends() {
     assert_eq!(did.asks, 2, "an order goes on that waiting does not help");
 }
 
-// D-321
+// D-323
 #[test]
 fn a_start_goes_on_with_its_own_replace_alone() {
     let (mut state, _) = starts(None);

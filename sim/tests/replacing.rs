@@ -1,6 +1,6 @@
 //! Two lost nodes are replaced one after the other, and then any one of the three goes away
 //! ([`names::replacing::course`]).
-// D-321
+// D-323
 
 use std::collections::BTreeMap;
 

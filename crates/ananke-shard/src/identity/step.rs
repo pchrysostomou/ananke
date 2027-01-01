@@ -27,7 +27,7 @@
 //! Row 6a stands before 4 and 6, which tell a person how to give a disk up: nobody is told that of
 //! a disk that only needs the newer program. Row 15, another disk that has taken this one's place,
 //! comes with the packets, and ends a server that runs ([`mod@super::named`]).
-// D-306, D-318, D-321
+// D-306, D-318, D-323
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -177,13 +177,13 @@ pub enum Event {
     // D-309
     Packet(String, Packet, u64),
     /// The order `replace`.
-    // D-321
+    // D-323
     Replace(Replaces),
     /// Another node's answer, whole, while a `replace` is under way. The number is as above.
-    // D-321
+    // D-323
     Answer(Head, head::Here, u64),
     /// Another node's no to a `Take` of this one.
-    // D-321
+    // D-323
     No(Head, Refused),
 }
 
@@ -342,7 +342,7 @@ pub struct State {
     /// For how many seconds the first of the three has said nothing of this node's cluster.
     pub(super) silent: u32,
     /// An order `replace` that is under way, and for what it waited when the trace last said so.
-    // D-321
+    // D-323
     pub(super) replaces: Option<(Replacing, Option<Waits>)>,
 }
 
@@ -397,7 +397,7 @@ impl State {
             Event::Failed(failure) => self.end(failure.into()),
             // D-309
             Event::Packet(at, packet, fresh) => self.packet(&at, packet, fresh),
-            // D-321
+            // D-323
             Event::Second(fresh) if self.at == At::Waiting && self.replaces() => {
                 self.order_second(fresh)
             }
@@ -549,7 +549,7 @@ impl State {
         if !same {
             return self.end(End::AnotherDisk);
         }
-        // D-321: for what an order `replace` waits is said as it changes.
+        // D-323: for what an order `replace` waits is said as it changes.
         if self.replaces() {
             return Vec::new();
         }

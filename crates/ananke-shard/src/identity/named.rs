@@ -226,7 +226,7 @@ pub struct Book {
     // D-314
     joined: BTreeMap<u64, (u64, u64)>,
     /// The new store that this node takes in the place of a lost one, until `NODE` has it.
-    // D-321
+    // D-323
     taking: Option<Taking>,
     /// Whether one of them is new, so that the task that writes `NODE` is woken.
     woken: bool,
@@ -422,7 +422,7 @@ impl Book {
             self.news.remove(id);
             self.told.remove(id);
             self.places.remove(id);
-            // D-321: one that has asked for its place is where it asked from.
+            // D-323: one that has asked for its place is where it asked from.
             let there = peer.at.parse().ok();
             if let Some(at) = there.or_else(|| self.is.places.get(id).copied()) {
                 self.places.insert(*id, at);
@@ -878,7 +878,7 @@ impl Book {
             return Verdict::Drop(Why::NoMember);
         }
         match head.kind {
-            // D-321: a new store asks a member for its place, and hears the no itself.
+            // D-323: a new store asks a member for its place, and hears the no itself.
             Kind::Take if member => return self.takes(at, head, body, now),
             Kind::Refused if !member => return Verdict::Take(at),
             Kind::Take | Kind::Refused | Kind::Gone => return Verdict::Drop(Why::NotYet),
@@ -1070,7 +1070,7 @@ impl<E: Environment> Named<E> {
     }
 
     /// Says to a new store that has asked for its place what has come of it, once that is decided.
-    // D-321
+    // D-323
     pub(super) async fn decided(&self) {
         let Speaks::Node(book) = &self.speaks else {
             return;
