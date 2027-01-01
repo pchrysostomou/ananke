@@ -160,6 +160,7 @@ impl<E: Environment> Disk<E> {
                 }
                 Action::RemoveEngine(store) => self.remove_engine(last.as_ref(), store).await,
                 Action::MakeEngine(store) => self.make_engine(last.as_ref(), store).await,
+                Action::MarkLost(store) => self.mark_lost(last.as_ref(), store).await,
             };
             if let Err(failure) = done {
                 return Next::Event(Event::Failed(failure));
@@ -361,17 +362,52 @@ impl<E: Environment> Disk<E> {
     /// mark. It looks whose engine is there directly before the first of these.
     pub async fn make_engine(&self, last: Option<&NodeFile>, store: u64) -> Result<(), Failure> {
         if self.variant != Variant::RemovesByPath {
-            let there = self.there_now(last).await?;
-            let bare = there.first.as_ref().is_none_or(|engine| engine.bare);
-            if !bare || !matches!(there.own(store, self.variant), Own::None | Own::Cut) {
-                return Err(Failure::NotMine);
-            }
+            self.bare(last, store).await?;
         }
         let made = self.make(store).await;
         made.map_err(|error| failure(error_while("making the store's engine", error)))
     }
 
+    /// Whether no engine is there, or a bare one that the node of `last` began for `store`.
+    async fn bare(&self, last: Option<&NodeFile>, store: u64) -> Result<(), Failure> {
+        let there = self.there_now(last).await?;
+        let bare = there.first.as_ref().is_none_or(|engine| engine.bare);
+        if bare && matches!(there.own(store, self.variant), Own::None | Own::Cut) {
+            Ok(())
+        } else {
+            Err(Failure::NotMine)
+        }
+    }
+
+    /// Makes for `store`, which takes the place of a lost one, what the loss has left of it: an engine's
+    /// directory with the format's record and the mark of one that was cut off while it was made, and
+    /// nothing else. That mark is one of a loss, so nobody ever opens this engine. Once `NODE` says
+    /// `member` each start finds a lost one, and its server builds another beside it, as after any loss.
+    /// Where it stands already, the same comes of it.
+    // D-319
+    pub async fn mark_lost(&self, last: Option<&NodeFile>, store: u64) -> Result<(), Failure> {
+        self.bare(last, store).await?;
+        let marked = match self.variant {
+            Variant::ReplacedOpensFresh => self.make(store).await,
+            _ => self.begun(store).await,
+        };
+        marked.map_err(|error| failure(error_while("marking the store's engine as lost", error)))
+    }
+
     async fn make(&self, store: u64) -> io::Result<()> {
+        let (env, dir) = (&self.env, &self.engine.dir);
+        self.begun(store).await?;
+        let (engine, _) = Engine::open(env.clone(), self.engine.clone()).await?;
+        if let Some(first) = self.first.clone() {
+            engine.write(first, true).await?;
+        }
+        engine.retire().await;
+        drop(engine);
+        mark_store(env, dir, Some(store)).await
+    }
+
+    /// The format's record, and the mark that the engine of `store` is being made.
+    async fn begun(&self, store: u64) -> io::Result<()> {
         let (env, dir) = (&self.env, &self.engine.dir);
         match check_format(env, dir).await? {
             Verdict::Fresh(fresh) => record_numbered_format(env, fresh)
@@ -384,14 +420,7 @@ impl<E: Environment> Disk<E> {
                 ));
             }
         }
-        mark_store_joining(env, dir, store).await?;
-        let (engine, _) = Engine::open(env.clone(), self.engine.clone()).await?;
-        if let Some(first) = self.first.clone() {
-            engine.write(first, true).await?;
-        }
-        engine.retire().await;
-        drop(engine);
-        mark_store(env, dir, Some(store)).await
+        mark_store_joining(env, dir, store).await
     }
 }
 

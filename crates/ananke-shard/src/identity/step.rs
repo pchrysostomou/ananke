@@ -198,6 +198,9 @@ pub enum Action {
     RemoveEngine(u64),
     /// Make the engine of this store, up to its whole mark.
     MakeEngine(u64),
+    /// Make an engine for this store that has nothing but its format's record and the mark of a loss.
+    // D-319
+    MarkLost(u64),
     /// Run the server on this store. `None` is a server that founds: only [`Variant::BlankFounds`]
     /// says it.
     Run(Option<u64>),

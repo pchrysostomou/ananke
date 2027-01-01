@@ -50,9 +50,10 @@ pub enum Kind {
     Here = 2,
     /// "Ask me."
     Found = 3,
-    /// A new store takes a node's place. No version sends or takes it yet.
+    /// A new store asks for a node's place ([`Take`]). A version of before D-319 drops it, and nothing
+    /// that runs sends or takes it yet.
     Take = 4,
-    /// The answer that says no to [`Kind::Take`]. As that one.
+    /// The answer that says no to [`Kind::Take`] ([`Refused`]). As that one.
     Refused = 5,
     /// Another store has the place of the one that this is for. As those.
     Gone = 6,
@@ -290,6 +291,105 @@ impl Here {
             founding: small(&body[11..15]),
             unsettled: known(&body[15..19]),
             list: [listed(0), listed(1), listed(2)],
+        })
+    }
+}
+
+/// What a new store asks of the two others ([`Kind::Take`]): that they write it into their lists in the
+/// place of its node's last one. The head says which store it is, and by its counts the list that it was
+/// decided on.
+// D-319
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Take {
+    /// The number of the question. [`Here`] says yes to it, and [`Refused`] no.
+    pub question: u64,
+    /// A person's word that the lost disk cannot be read any more. Then nobody has to be settled.
+    pub gone: bool,
+}
+
+/// The length of [`Take`] on the wire.
+const TAKE_LEN: usize = 8 + 1;
+
+impl Take {
+    /// Its bytes behind the head.
+    #[must_use]
+    pub fn encode(&self) -> Bytes {
+        let mut out = BytesMut::with_capacity(TAKE_LEN);
+        out.put_u64_le(self.question);
+        out.put_u8(u8::from(self.gone));
+        out.freeze()
+    }
+
+    /// The request that `body` is. Bytes behind it are ignored, and `None` is a body that is too short.
+    #[must_use]
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        let body = body.get(..TAKE_LEN)?;
+        Some(Self {
+            question: number(&body[..8]),
+            gone: body[8] != 0,
+        })
+    }
+}
+
+/// Why a node does not take a new store.
+// D-319
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum No {
+    /// It is no member of that cluster.
+    NoMember,
+    /// It has another store for that node, under the same count or a higher one.
+    AnotherStore,
+    /// It has other counts for the two others than the head says.
+    AnotherList,
+    /// So many of its own replicas are not settled. `None` is a node that does not know.
+    Unsettled(Option<u32>),
+}
+
+/// The answer that says no to a [`Take`] ([`Kind::Refused`]).
+// D-319
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refused {
+    /// The number of the question.
+    pub question: u64,
+    /// Why.
+    pub why: No,
+}
+
+/// The length of [`Refused`] on the wire.
+const REFUSED_LEN: usize = 8 + 1 + 4;
+
+impl Refused {
+    /// Its bytes behind the head.
+    #[must_use]
+    pub fn encode(&self) -> Bytes {
+        let (why, number) = match self.why {
+            No::NoMember => (0, None),
+            No::AnotherStore => (1, None),
+            No::AnotherList => (2, None),
+            No::Unsettled(replicas) => (3, replicas),
+        };
+        let mut out = BytesMut::with_capacity(REFUSED_LEN);
+        out.put_u64_le(self.question);
+        out.put_u8(why);
+        out.put_u32_le(number.unwrap_or(NONE));
+        out.freeze()
+    }
+
+    /// The answer that `body` is. Bytes behind it are ignored. `None` is a body that is too short, or a
+    /// reason that this version does not know.
+    #[must_use]
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        let body = body.get(..REFUSED_LEN)?;
+        let replicas = Some(small(&body[9..13])).filter(|number| *number != NONE);
+        Some(Self {
+            question: number(&body[..8]),
+            why: match body[8] {
+                0 => No::NoMember,
+                1 => No::AnotherStore,
+                2 => No::AnotherList,
+                3 => No::Unsettled(replicas),
+                _ => return None,
+            },
         })
     }
 }
