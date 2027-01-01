@@ -269,11 +269,20 @@ impl Replace {
                      other"
                 )
             }
-            Waits::NoMember(node) => format!(
-                "node {node} is no member now: it has no data, or is at a founding, or takes the place of a lost disk \
-                 itself. Node {id} goes on once it is one. If the disk of node {node} is lost as well, no new disk \
-                 helps: put back one of the two old ones"
-            ),
+            Waits::NoMember(node) => {
+                let back = if begun {
+                    format!(
+                        "the old disk of node {node}. The one of node {id} stays out of every node"
+                    )
+                } else {
+                    "one of the two old ones".to_owned()
+                };
+                format!(
+                    "node {node} is no member now: it has no data, or is at a founding, or takes the place of a lost \
+                     disk itself. Node {id} goes on once it is one. If the disk of node {node} is lost as well, no \
+                     new disk helps: put back {back}"
+                )
+            }
             Waits::OldStore(node) => format!(
                 "an old disk of node {node} answers, whose place another one has. Stop that one, and start node \
                  {node} on the disk that has its place"

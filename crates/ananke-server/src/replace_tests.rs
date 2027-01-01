@@ -45,10 +45,7 @@ const WAITS: [(Waits, [&str; 2]); 13] = [
     ),
     (
         Waits::NoMember(1),
-        [
-            "node 1 is no member now",
-            "put back one of the two old ones",
-        ],
+        ["node 1 is no member now", "no new disk helps: put back"],
     ),
     (
         Waits::OldStore(1),
@@ -107,6 +104,14 @@ fn each_reason_to_wait_has_its_words_and_the_word_of_a_lost_disk_its_price() {
             let worthless = said.contains("from here on the old disk of node 3 is worthless");
             assert_eq!(worthless, begun, "{waits:?}: {said}");
             tells_nobody_to_delete(&said);
+            if waits == Waits::NoMember(1) {
+                let back = if begun {
+                    "put back the old disk of node 1. The one of node 3 stays out of every node"
+                } else {
+                    "put back one of the two old ones"
+                };
+                assert!(said.contains(back), "{begun}, {back}: {said}");
+            }
             names_init_last(&said);
             let founds = said.contains("ananke-server init");
             assert_eq!(founds, waits == Waits::NoCluster, "{waits:?}: {said}");
