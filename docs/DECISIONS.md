@@ -55535,8 +55535,7 @@ tests came first, and five are red on the code as it was (run 53186371520):
 - A node told the others the address that it listens on, so its file refused `0.0.0.0`, and every address but the one in
   `[cluster.nodes]`.
 - On a wire that took all for twenty seconds and then passed new connections on, nothing had arrived ten seconds later.
-- A queue was bounded by 1,024 frames alone. For one that did not read 999 MiB waited, and 305 at a socket that nobody
-  read.
+- A queue was bounded by 1,024 frames alone. For one that did not read 999 MiB waited, and 305 where nobody read.
 
 **Decided.** What holds stands at the top of `net.rs`.
 - *Who only dials says so* in its first words. The other side names it by its connection: `recv` gives an IPv6 address
@@ -55563,24 +55562,22 @@ tests came first, and five are red on the code as it was (run 53186371520):
 - *`TCP_USER_TIMEOUT`.* Linux alone has it, and it sees no process that hangs and no router that takes everything. What
   it has for it: a process that stands still for longer than five seconds would keep its connections. Here it loses the
   frame that is on its way then, as D-015 allows.
-- *To name a client by its IP address and port.* A late answer would be dialled, and a node may have that address one
-  day.
+- *To name a client by its IP address and port.* A late answer would be dialled, and a node may get that address.
 - *Names in the place of addresses (DNS).* Looked up at the start alone, a name takes a few lines and is wrong from the
   first move on. At each dial, it has to stand beside the address in the files, in `NODE` and in every packet's `from`.
 
 **A program of before** reads the first words as an address, cannot, and closes the connection without a word (read in
-its code). The new one closes its too, and its log has `PeerUnreachable` with "what answers there is no node of this
-version of the program".
+its code). The log of the new one has `PeerUnreachable` with "what answers there is no node of this version of the
+program".
 
 **How it is tested.** Ten tests beside the code, and `tests/wires.rs`: three processes that listen elsewhere than they
 are known, one of them on `0.0.0.0`, and a client that reaches them through a wire alone. Nodes 1 and 2 are cut from
-each other, say so after some ten seconds, and are together again at most seven after the end of the cut: a try of five
-and a pause of two.
+each other, say so after some ten seconds, and are together again at most seven after the end of the cut: five for a try
+and two of pause.
 - *The code as it was* does not take the file with `0.0.0.0` (run 53189282870).
 - *Each rule left out* turns the test red that is meant for it, beside green controls: seventeen plants (runs
   53189282870, 53190166281, 53198484009 and 53203366089). Four of them came to their words only in the last run: one had
-  not compiled, one had made an older test wait for good, and two had shown a check that said something else than it
-  meant.
+  not compiled, one had made an older test wait for good, and two had shown a check that did not say what it meant.
 - *The rest of the programs* is green with it, 87 tests (run 53204408302). Round after round: fifteen of the test from
   outside (D-325), ten of the three processes, together again after 5.1 s at most, and ten of the tests beside the code
   (run 53205523317).
