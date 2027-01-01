@@ -11,13 +11,21 @@
 //!    the seeds the first new store starts anew at that moment, and knows nothing of itself then.
 //! 3. Once that one is settled too, any one of the three goes away for good.
 //!
+//! In [`crashes`] a machine loses its power while the first of the two is replaced, at one of the writes of
+//! [`mod@ananke_shard::identity::replacing`]: the new node at S2, S5 or S6, or one of the two others at S4, between
+//! its yes and its answer. The write is on the disk behind that or it is not. The machine starts anew, and by the seed
+//! nobody types the order again, but where the new node has nothing on its disk. And where the first new store starts
+//! anew it is cut off from the third node, so for a while it cannot know that it is settled.
+//!
 //! What is asked: no write that was answered is lost, each term has one leader, each range goes on in the end, no
-//! list has one of the two lost stores, no order writes while the other new store is not settled, and no new store
-//! votes in a range of the founding before it is told that it may.
+//! list has one of the two lost stores, no order writes while the other new store is not settled, no new store has its
+//! place before the two others have it on their disks, and no new store votes in a range of the founding before it is
+//! told that it may.
 // D-323
 
 use std::net::SocketAddr;
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ananke_env::sim::SimEnv;
 use ananke_env::{Clock, Either, Network, Socket, race};
@@ -25,11 +33,13 @@ use ananke_raft::apply::user_key;
 use ananke_raft::client::Request;
 use ananke_shard::client::{Cache, RangedRequest, RangedResponse};
 use ananke_shard::descriptor::{FIRST_GENERATION, RangeDescriptor};
-use ananke_shard::identity::{Named, Replaces, Told};
+use ananke_shard::identity::file::Read as FileSays;
+use ananke_shard::identity::step::{Found, NodeSays};
+use ananke_shard::identity::{Named, Replaces, Standing, Told};
 use ananke_shard::range::RangeId;
 
 use super::*;
-use crate::identity::{FOUNDING, founder};
+use crate::identity::{FOUNDING, disk, founder};
 use crate::raft::client_addr;
 use crate::ranges::{RANGES, range_of_key};
 
@@ -204,13 +214,16 @@ impl Client {
     }
 }
 
-/// A person who types `replace` for `node` at its machine, until that says that it is a member.
-async fn person(env: SimEnv, from: SocketAddr, to: SocketAddr, node: u64) {
+/// A person who types `replace` for `node` at its machine for as long as `types` says so, until the machine says that
+/// it is a member.
+async fn person(env: SimEnv, from: SocketAddr, to: SocketAddr, node: u64, types: Arc<AtomicBool>) {
     let sock = env.net().bind(from).await.expect("a socket");
     let sock = Named::client(env.clone(), sock);
     let order = Replaces { node, gone: false }.encode();
     loop {
-        let _ = sock.say(to, Kind::Order, 0, &order).await;
+        if types.load(Ordering::Relaxed) {
+            let _ = sock.say(to, Kind::Order, 0, &order).await;
+        }
         let until = env.clock().now() + TYPED;
         while env.clock().now() < until {
             let packet = pin!(sock.next());
@@ -249,6 +262,8 @@ struct Course {
     lost: Vec<u64>,
     /// The two nodes that are replaced.
     both: (u64, u64),
+    /// Whether the person at the last new machine types the order again.
+    types: Arc<AtomicBool>,
 }
 
 impl Course {
@@ -289,13 +304,137 @@ impl Course {
         env.clone()
             .spawn("node", founder(env, config, FOUNDING, self.rules));
         let operator = self.cluster.operator();
-        let from = client_addr(10 + id);
-        operator
-            .clone()
-            .spawn("person", person(operator, from, server_addr(10 + id), id));
+        let (from, to) = (client_addr(10 + id), server_addr(10 + id));
+        self.types = Arc::new(AtomicBool::new(true));
+        let person = person(operator.clone(), from, to, id, self.types.clone());
+        operator.spawn("person", person);
         mark
     }
+
+    /// The machine of `id` loses its power and comes back `wait` later. Gives what its start finds on the disk.
+    fn finds(&mut self, id: u64, wait: Duration) -> Option<Found> {
+        let (at, config, rules) = (self.places[&id].1, self.file(id), self.rules);
+        let sim = &mut self.cluster.sim;
+        sim.crash(at);
+        sim.set_disk_delay(at, Duration::ZERO, Duration::ZERO);
+        sim.run_for(wait);
+        sim.restart(at);
+        let (env, found) = (sim.env(at), Arc::new(Mutex::new(None)));
+        let finds = found.clone();
+        env.clone().spawn("look", async move {
+            let there = disk(env, &config, rules).look().await;
+            *finds.lock().expect("nobody panics") = Some(there);
+        });
+        sim.run_for(STEP);
+        found.lock().expect("nobody panics").take()
+    }
 }
+
+/// Where a machine loses its power in [`crashes`], by the steps of [`mod@ananke_shard::identity::replacing`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// S2: the new node writes that it asks for the place.
+    Orders,
+    /// S4: this one of the two others writes the new store into its list.
+    Takes(u64),
+    /// S5: the engine of the new node gets the mark of a loss.
+    Marks,
+    /// S6: the new node writes that it has its place.
+    Joins,
+}
+
+impl Place {
+    fn of(seed: u64, first: u64) -> Self {
+        match seed % 5 {
+            0 => Self::Orders,
+            1 => Self::Takes(1 + first % 3),
+            2 => Self::Takes(1 + (first + 1) % 3),
+            3 => Self::Marks,
+            _ => Self::Joins,
+        }
+    }
+
+    /// The node that loses its power, where `first` is the one that is replaced.
+    fn at(self, first: u64) -> u64 {
+        match self {
+            Self::Takes(id) => id,
+            _ => first,
+        }
+    }
+
+    /// Whether a record is the end of this write, where node `first` had the store `lost`. S5 has no record of its
+    /// own, and its end is that of S6.
+    fn ends(self, first: u64, lost: u64) -> impl Fn(&TraceRecord) -> bool {
+        move |record| {
+            let TraceEvent::NodeWritten {
+                node,
+                state,
+                known,
+                stores,
+                ..
+            } = &record.event
+            else {
+                return false;
+            };
+            let has = || {
+                known
+                    .iter()
+                    .zip(stores)
+                    .any(|(id, store)| *id == first && *store != lost)
+            };
+            match self {
+                Self::Orders => (*node, *state) == (first, "replace"),
+                Self::Takes(id) => *node == id && has(),
+                Self::Marks | Self::Joins => (*node, *state) == (first, "member"),
+            }
+        }
+    }
+
+    /// How long before that record the power goes, by the seed. `NODE` is written in eight operations of the disk, the
+    /// last two are its new name and the sync of that, and S5 lies before all eight ([`SLOW`]).
+    fn before(self, seed: u64) -> Duration {
+        let drawn = Duration::from_micros(seed * 7919 % 9_000);
+        match self {
+            Self::Marks => Duration::from_millis(25) + drawn * 4,
+            _ => drawn,
+        }
+    }
+
+    /// Whether the write is in what the next start finds.
+    fn is_in(self, found: &Found, first: u64, lost: u64) -> bool {
+        let Found::There { node, engine } = found else {
+            return false;
+        };
+        let NodeSays::Read(FileSays::Whole(file)) = node else {
+            return false;
+        };
+        match self {
+            Self::Orders => true,
+            Self::Takes(_) => file
+                .peers
+                .get(&first)
+                .is_some_and(|peer| peer.store != lost),
+            Self::Marks => engine.first.as_ref().is_some_and(|it| it.marker.is_some()),
+            Self::Joins => file.standing == Standing::Member,
+        }
+    }
+
+    fn says(self, there: bool) -> &'static str {
+        match (self, there) {
+            (Self::Orders, true) => "the power goes at S2, and the write is there",
+            (Self::Orders, false) => "the power goes at S2, and the write is not there",
+            (Self::Takes(_), true) => "the power goes at S4, and the write is there",
+            (Self::Takes(_), false) => "the power goes at S4, and the write is not there",
+            (Self::Marks, true) => "the power goes at S5, and the mark is there",
+            (Self::Marks, false) => "the power goes at S5, and the mark is not there",
+            (Self::Joins, true) => "the power goes at S6, and the write is there",
+            (Self::Joins, false) => "the power goes at S6, and the write is not there",
+        }
+    }
+}
+
+/// How long an operation of the disk takes at the node that is to lose its power, so that this can come between two.
+const SLOW: (Duration, Duration) = (Duration::from_millis(2), Duration::from_millis(6));
 
 /// What is wrong in `records` with the lists, with the votes of new stores, or with the order for `second`.
 fn against(records: &[TraceRecord], lost: &[u64], first: u64, second: u64) -> Option<String> {
@@ -305,11 +444,21 @@ fn against(records: &[TraceRecord], lost: &[u64], first: u64, second: u64) -> Op
         match &record.event {
             TraceEvent::NodeWritten {
                 node,
+                store,
                 stores,
                 state,
                 ..
             } => {
                 lists.insert(*node, stores.clone());
+                let new =
+                    [first, second].contains(node) && *state == "member" && !lost.contains(store);
+                let lacks =
+                    |(id, stores): &(&u64, &Vec<u64>)| *id != node && !stores.contains(store);
+                if let Some((id, _)) = lists.iter().find(lacks).filter(|_| new) {
+                    return Some(format!(
+                        "the new store of node {node} has its place, and node {id} does not have it on its disk"
+                    ));
+                }
                 if (*node, *state) == (second, "replace") && !settled {
                     return Some(format!(
                         "node {second} writes its order beside node {first}, which is not settled"
@@ -355,9 +504,38 @@ fn against(records: &[TraceRecord], lost: &[u64], first: u64, second: u64) -> Op
 ///
 /// What is wrong, or which step did not come.
 pub fn course(seed: u64, rules: Variant) -> Result<Steps, String> {
-    let (first, stage, last) = (1 + seed % 3, seed / 2 % 3, 1 + seed / 12 % 3);
-    let second = 1 + (first + seed / 3 % 2) % 3;
-    let wait = Duration::from_millis(50 + seed % 11 * 200);
+    runs(seed, rules, false)
+}
+
+/// [`course`], with a crash at one of the writes while the first of the two is replaced.
+///
+/// # Errors
+///
+/// What is wrong, or which step did not come.
+pub fn crashes(seed: u64, rules: Variant) -> Result<Steps, String> {
+    runs(seed, rules, true)
+}
+
+/// The two nodes that `seed` replaces.
+fn both(seed: u64) -> (u64, u64) {
+    let first = 1 + seed % 3;
+    (first, 1 + (first + seed / 3 % 2) % 3)
+}
+
+/// How long a lost machine is away before the new one starts.
+fn away(seed: u64) -> Duration {
+    Duration::from_millis(50 + seed % 11 * 200)
+}
+
+/// Has the client cut the first user range in two, where `seed` has it at this stage of the course.
+fn cuts(seed: u64, wrote: &Mutex<Wrote>, at: u64) {
+    wrote.lock().expect("no client panics").cut |= at == seed / 2 % 3;
+}
+
+/// A cluster with its client, and the first of the two nodes is being replaced. The machine that loses its power at
+/// `place` has a slow disk. Gives where the trace stood as the new one started.
+fn begins(seed: u64, rules: Variant, place: Option<Place>) -> (Course, Arc<Mutex<Wrote>>, usize) {
+    let both = both(seed);
     let cluster = cluster(seed, rules);
     let places = [1, 2, 3].map(|id| (id, (id, cluster.node(id).0)));
     let mut it = Course {
@@ -365,7 +543,8 @@ pub fn course(seed: u64, rules: Variant) -> Result<Steps, String> {
         rules,
         places: places.into(),
         lost: Vec::new(),
-        both: (first, second),
+        both,
+        types: Arc::default(),
     };
     let wrote = Arc::new(Mutex::new(Wrote::default()));
     let (env, writes) = (it.cluster.operator(), wrote.clone());
@@ -381,20 +560,60 @@ pub fn course(seed: u64, rules: Variant) -> Result<Steps, String> {
         };
         client.runs().await;
     });
-    let cuts = |at: u64| wrote.lock().expect("no client panics").cut |= at == stage;
-    let mut steps = Steps::new();
     it.cluster.sim.run_for(FOUNDED);
-    cuts(0);
+    cuts(seed, &wrote, 0);
     it.cluster.sim.run_for(FOUNDED);
 
-    let mark = it.is_replaced(first, wait);
+    let mark = it.is_replaced(both.0, away(seed));
+    if let Some(place) = place {
+        let slow = it.places[&place.at(both.0)].1;
+        it.cluster.sim.set_disk_delay(slow, SLOW.0, SLOW.1);
+    }
     it.cluster.sim.run_for(Duration::from_secs(4));
-    cuts(1);
+    cuts(seed, &wrote, 1);
+    (it, wrote, mark)
+}
+
+fn runs(seed: u64, rules: Variant, crashes: bool) -> Result<Steps, String> {
+    let ((first, second), wait, last) = (both(seed), away(seed), 1 + seed / 12 % 3);
+    let place = crashes.then(|| Place::of(seed, first));
+    let (mut it, mut wrote, mut mark) = begins(seed, rules, place);
+    let mut steps = Steps::new();
+    if let Some(place) = place {
+        let lost = it.lost[0];
+        let ends = comes(&mut it.cluster.sim, mark, place.ends(first, lost));
+        let Some(ends) = ends else {
+            return it.fails(format!("{place:?} is never written"));
+        };
+        // The same seed goes the same way once more, up to shortly before that.
+        (it, wrote, _) = begins(seed, rules, Some(place));
+        let left = ends.duration_since(it.cluster.sim.now());
+        it.cluster
+            .sim
+            .run_for(left.saturating_sub(place.before(seed)));
+        let id = place.at(first);
+        let found = it.finds(id, wait);
+        let there = found.is_some_and(|found| place.is_in(&found, first, lost));
+        *steps.entry(place.says(there)).or_default() += 1;
+        let blank = place == Place::Orders && !there;
+        let typed = blank || (seed / 5).is_multiple_of(2);
+        it.types.store(typed, Ordering::Relaxed);
+        *steps.entry("nobody types it again").or_default() += usize::from(!typed);
+        mark = it.cluster.sim.trace_len();
+        let (at, config) = (it.places[&id].1, it.file(id));
+        if id == first {
+            let env = it.cluster.sim.env(at);
+            env.clone()
+                .spawn("node", founder(env, config, FOUNDING, rules));
+        } else {
+            starts(&it.cluster.sim, at, config, rules);
+        }
+    }
     if comes(&mut it.cluster.sim, mark, has_its_place(first)).is_none() {
         return it.fails(format!("the new store of node {first} gets no place"));
     }
     *steps.entry("the first has its place").or_default() += 1;
-    cuts(2);
+    cuts(seed, &wrote, 2);
     let leads = raft::leader_of_range(&it.cluster.sim, FIRST_RANGE);
     if seed.is_multiple_of(2) && leads != first {
         it.starts_anew(leads);
@@ -406,11 +625,22 @@ pub fn course(seed: u64, rules: Variant) -> Result<Steps, String> {
     }
     *steps.entry("the first is settled").or_default() += 1;
 
-    if (seed / 2).is_multiple_of(2) {
+    let anew = (seed / 2).is_multiple_of(2);
+    if anew {
+        if crashes {
+            let of = |id: u64| it.places[&id].1;
+            let (new, third) = (of(first), of(6 - first - second));
+            it.cluster.sim.partition(&[new], &[third]);
+        }
         it.starts_anew(first);
         *steps.entry("the first starts anew").or_default() += 1;
     }
     let mark = it.is_replaced(second, wait);
+    if anew && crashes {
+        // Longer than the ten seconds in which nobody may hear the lost store.
+        it.cluster.sim.run_for(Duration::from_secs(15));
+        it.cluster.sim.heal();
+    }
     if comes(&mut it.cluster.sim, mark, has_its_place(second)).is_none() {
         return it.fails(format!("the new store of node {second} gets no place"));
     }
