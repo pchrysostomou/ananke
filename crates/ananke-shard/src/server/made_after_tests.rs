@@ -115,7 +115,7 @@ fn takes_it_for_young(held: Held, bug: Option<RangeVariant>) -> bool {
     let (young, _) = on_a_node(move |env: SimEnv| async move {
         let host = rebuilt(&env, held, false, bug).await;
         let mut task = snapshot_task(&env, &host, &Queue::new());
-        let at = install::Identity {
+        let at = Identity {
             term: TERM,
             last_index: 40,
             last_term: 2,

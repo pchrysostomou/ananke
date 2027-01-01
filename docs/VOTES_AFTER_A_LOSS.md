@@ -95,16 +95,18 @@ W. And a store that never had the right half never had one of its right halves e
 
 **A range that was made after the loss** (D-326). It gets no mark from an install, and its
 placeholder votes, where a replica X of this node held a key of it at a lower generation *after the
-loss*: X has its word and had applied the index that the word names, or X has no mark. *Then the lost
-store never had a vote in it.* Call it R. It holds its start key as long as it lives, and along the
-ownership of a key generations strictly rise (SHARD.md §1). If R had been there before X held that
-key, it would have lost it to X, and would have ended. So R was made later, out of what X gave away
-by an entry behind the state in which X held it. That entry lies behind X's fence, as above, or in
-the log of an X that was made after the loss itself. An install that takes keys from X writes down
-which, and X's generation. So this can still be shown once X has let go of them. For a vote, R's key
-and generation come from the meta range. A record there can have lost its front to another range, and
-then it does not begin at R's start. So it counts only where R never gained a key by a merge: then R
-has had each of its keys since it was made.
+loss*: X has its word and had applied the index that the word names, or X has no mark. *Then the
+lost store never had a vote in it.* Call it R. It holds its start key as long as it lives, and along
+the ownership of a key generations strictly rise (SHARD.md §1). If R had been there before X held
+that key, it would have lost it to X, and would have ended. So R was made later, out of what X gave
+away by an entry behind the state in which X held it. That entry lies behind X's fence, as above, or
+in the log of an X that was made after the loss itself. An install that takes keys from X writes
+down which, and X's generation. So this can still be shown once X has let go of them. For a vote,
+R's key and generation come from the node's replica of the meta range, and while that has no record
+of R the node is silent. The meta range hears of R from whoever led R's parent at the split, from
+each leader of R, and from each replica of R that asks for votes in vain. A record there can have
+lost its front to another range, and then it does not begin at R's start. So it counts only where R
+never gained a key by a merge: then R has had each of its keys since it was made.
 
 ## Each part left out
 
@@ -140,19 +142,18 @@ which the model has not.
 
 ## What is held by reading alone
 
-- *A placeholder* holds nothing of the log. It votes only on an engine that never held the range, and
-  that no re-seed built or that shows that the range was made after the loss (D-251, D-326). Its term and vote stand where the replica has its own, and whoever
-  makes the replica reads them. So it is the first store with an empty log. Without a store it says
-  the number 0 and counts nowhere.
+- *A placeholder* holds nothing of the log. It votes only on an engine that never held the range,
+  and that no re-seed built or that shows that the range was made after the loss (D-251, D-326). Its
+  term and vote stand where the replica has its own, and whoever makes the replica reads them. So it
+  is the first store with an empty log. Without a store it says the number 0 and counts nowhere.
 - *An install* makes the term, the vote, the kept tail, the mark, the word with its index and the
   number durable at once. One that kept the word and lost the tail would break the rule.
 - *A replica that was collected and made again* has a new number and, on a rebuilt engine, the mark.
   The word for the one before does not fit it.
 - *That a range was made after the loss* is in no model. Generations, installs and the meta range are
   in none of them.
-- *Merges* are in neither the proof nor the model (D-316 has them by reading), but for what they do to
-  a record of the meta range. That a number is
-  never drawn twice is assumed.
+- *Merges* are in neither the proof nor the model (D-316 has them by reading), but for what they do
+  to a record of the meta range. That a number is never drawn twice is assumed.
 
 ## What rests on what
 
