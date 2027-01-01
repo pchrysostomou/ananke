@@ -504,6 +504,12 @@ fn a_member_goes_by_a_store_that_waits_for_its_write() {
     let both = writes(says(settled, &waiting, 2, 22, [1, 2, 2]));
     let all = Places::from([(1, (1, 11)), (2, (2, 22)), (3, (2, 23))]);
     assert_eq!(both, all, "what waits goes in with it");
+    // The new store that asks is where it has asked from. Where the one that waits is, the list does not say.
+    let Answer::Writes(next) = says(settled, &waiting, 2, 22, [1, 2, 2]) else {
+        panic!("node 1 takes it");
+    };
+    let at = [2, 3].map(|id| next.peers[&id].at.as_str());
+    assert_eq!(at, ["here", "-"], "the addresses of the two new stores");
     for unsettled in [settled, Some(4)] {
         let answer = says(unsettled, &waiting, 3, 23, [1, 1, 2]);
         assert!(

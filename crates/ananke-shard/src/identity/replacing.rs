@@ -73,8 +73,12 @@ pub enum Answer {
 ///
 /// It goes by both lists, joined. Node 1 has heard of a new store of node 3, which waits for its write, and now a
 /// new one of node 2 asks for its place. By `NODE` alone node 1 would take it, and behind both writes it would be
-/// alone beside two stores that have nothing. So whatever is taken here waits there too until it is on the disk,
-/// and whoever writes `NODE` asks this directly before that write: a newer list can have come since the packet.
+/// alone beside two stores that have nothing. So whatever is taken here waits there too until it is on the disk.
+///
+/// Whoever writes `NODE` asks once more directly before that write, since a newer list can have come after the
+/// packet, and what this can say then goes by `waiting`. With the store itself in it the store is decided on: only
+/// a later one of the same node still speaks against it, and no number of ranges does. Without it, as the book of
+/// [`mod@super::named`] asks, each no can still come.
 #[must_use]
 pub fn asked(
     node: &NodeFile,
