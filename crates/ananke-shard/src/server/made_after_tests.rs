@@ -128,6 +128,8 @@ fn takes_it_for_young(held: Held, bug: Option<RangeVariant>) -> bool {
         let staged = completed(&mut task, X, at);
         checkpoint_of(&env, X, 40, Some(&left), &staged).await;
         finished_with(&mut task, X, TERM, async {}).await;
+        // The `raft` task has taken the new core of X, and lets go of the range.
+        host.switching.switched(X);
         placeholder_streamed(&mut task, &held.right(), TERM).await;
         let store = lock(&host.stores).get(&R).cloned();
         !store.expect("a replica of R").quarantined()
