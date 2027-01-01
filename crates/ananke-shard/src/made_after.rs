@@ -246,8 +246,9 @@ pub(crate) async fn recorded<E: Environment>(store: &RaftStore<E>) -> io::Result
 
 #[cfg(test)]
 mod tests {
+    use ananke_env::RangeState;
+
     use super::*;
-    use crate::descriptor::RangeState;
 
     fn descriptor(range: u64, span: [&str; 2], generation: u64, since: u64) -> RangeDescriptor {
         let [start, end] = span.map(|key| Bytes::copy_from_slice(key.as_bytes()));
