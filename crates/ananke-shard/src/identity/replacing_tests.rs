@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use super::super::head::{FORM, Kind, Listed};
+use super::super::head::{Beyond, FORM, Kind, Listed};
 use super::super::step::EngineDir;
 use super::*;
 
@@ -619,4 +619,59 @@ fn a_start_goes_on_only_with_its_own_disk() {
     other.founding = 2;
     assert_eq!(goes(other, &node, &none), Err(End::AnotherFounding));
     assert_eq!(goes(three(3), &node, &foreign), Err(End::AnotherEngine));
+}
+
+/// The three are nodes 1, 3 and 4, and node 2 is beyond them. The counts of a no are of the three alone.
+// D-327
+#[test]
+fn a_no_is_laid_beside_the_lines_of_the_three() {
+    let mut order = in_s3();
+    order.is.three = [1, 3, 4];
+    let peers = &mut order.node.as_mut().expect("behind S2").peers;
+    let other = peers[&2].clone();
+    peers.insert(4, other);
+    let question = asks(&mut order);
+    let no = Refused {
+        question,
+        why: No::AnotherList,
+    };
+    let from = Head {
+        counts: [1, 2, 1],
+        ..head(1, LIST)
+    };
+    order.refused(&from, &no);
+    assert!(order.takes, "node 1 has no newer list");
+    assert_eq!(order.waits(), Some(Waits::Behind(1)));
+}
+
+/// Each of the two others has a line that the other one lacks, and a later store of one node. The new store has them all.
+// D-327
+#[test]
+fn a_new_store_has_the_lines_of_both_others() {
+    let with = |lines: [(u64, u16, u64); 2]| Here {
+        beyond: Some(Vec::from(lines.map(|(node, count, store)| Beyond {
+            listed: Listed {
+                node,
+                count,
+                store,
+                heard: None,
+            },
+            at: None,
+        }))),
+        ..here(LIST)
+    };
+    let (one, two) = (
+        with([(4, 1, 14), (5, 2, 25)]),
+        with([(5, 1, 15), (6, 1, 16)]),
+    );
+    for (one, other) in [(&one, &two), (&two, &one)] {
+        let lines = beyond(one, other);
+        let lines = lines.iter().map(|(id, peer)| (*id, peer.count, peer.store));
+        let lines: Vec<_> = lines.collect();
+        assert_eq!(
+            lines,
+            [(4, 1, 14), (5, 2, 25), (6, 1, 16)],
+            "the lines of both"
+        );
+    }
 }

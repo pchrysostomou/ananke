@@ -226,6 +226,9 @@ pub struct Book {
     /// Whether the server has sent to a name without a line or a place since the three were last asked for one.
     // D-327
     wants: bool,
+    /// What the three have said of a newer list of theirs, where this node is beyond them.
+    // D-327
+    given: lists::Given,
     /// When it last heard each of these stores.
     heard: BTreeMap<u64, Instant>,
     said: BTreeMap<(SocketAddr, Why), Instant>,
@@ -358,6 +361,7 @@ impl Book {
             is,
             there: BTreeMap::new(),
             wants: false,
+            given: lists::Given::default(),
             heard: BTreeMap::new(),
             said: BTreeMap::new(),
             found: BTreeMap::new(),
@@ -480,12 +484,14 @@ impl Book {
     }
 
     /// Joins the list of the member that sent `head`, as [`lists::brings`] says. Where that member has a node beyond the
-    /// three is used at once, if this node does not know it or that one has not answered it yet: an address says nothing
+    /// three is used at once, if this node does not know it or has not heard that one yet: an address says nothing
     /// about who somebody is.
     // D-314, D-318, D-319, D-327
     fn joins(&mut self, at: SocketAddr, head: &Head, here: &Here) {
-        let (own, file) = (self.is.node.node, lists::places(&self.is.node));
-        let brings = lists::brings(own, &file, &self.waiting(), head, here, self.is.rules);
+        let (own, three, rules) = (self.is.node.node, self.three(), self.is.rules);
+        let (file, waiting) = (lists::places(&self.is.node), self.waiting());
+        let (mine, says) = ((&file, &waiting), (head, here));
+        let brings = lists::brings(own, three, mine, &mut self.given, says, rules);
         for (of, told, keeps) in brings.two {
             self.tells_two(TwoStores {
                 of,
@@ -516,8 +522,9 @@ impl Book {
         for one in here.beyond.iter().flatten() {
             let (id, store, heard) = (one.listed.node, one.listed.store, one.listed.heard);
             let same = self.listed(id).is_some_and(|(_, listed)| listed == store);
-            let lacks =
-                !self.places.contains_key(&id) || self.asks.contains(&id) && heard.is_some();
+            // It can have been heard here and not have answered yet.
+            let unheard = self.asks.contains(&id) && !self.heard.contains_key(&store);
+            let lacks = !self.places.contains_key(&id) || unheard && heard.is_some();
             let others = id != own && id != head.node;
             if let Some(there) = one.at.filter(|_| same && lacks && others) {
                 self.places.insert(id, there);
@@ -530,6 +537,17 @@ impl Book {
         if self.said_two.len() < KEPT && self.said_two.insert((two.of, two.told.1)) {
             self.two_stores.push(two);
         }
+    }
+
+    /// Whether `head` has a higher count than this node's list. What is on its way to the disk needs no second question.
+    // D-314
+    fn ahead(&self, head: &Head) -> bool {
+        let mut both = self.three().into_iter().zip(head.counts);
+        both.any(|(id, other)| {
+            let mine = self.listed(id).map_or(0, |(count, _)| short(count));
+            let known = self.joined.get(&id).map_or(0, |(count, _)| short(*count));
+            other > mine.max(known)
+        })
     }
 
     /// Rules 3 and 4 for a packet of the server, and rule 4 for a `Here` that answers no question: it only says
@@ -547,17 +565,14 @@ impl Book {
     ) -> Option<Verdict> {
         let (three, carried) = (self.three(), head.kind == Kind::Carried);
         let mine = three.map(|id| self.listed(id).map_or(0, |(count, _)| short(count)));
-        // What is on its way to the disk needs no second question.
-        let known = three.map(|id| self.joined.get(&id).map_or(0, |(count, _)| short(*count)));
-        let mut both = mine.into_iter().zip(known).zip(head.counts);
-        let ahead = both.any(|((mine, known), other)| other > mine.max(known));
         let newer = |one: &Beyond| {
             let (id, count) = (one.listed.node, one.listed.count);
             let known = self.joined.get(&id).map_or(0, |(count, _)| short(*count));
             self.listed(id)
                 .is_some_and(|(mine, _)| count > known.max(short(mine)))
         };
-        let ahead = ahead || here.is_some_and(|here| here.beyond.iter().flatten().any(newer));
+        let ahead =
+            self.ahead(head) || here.is_some_and(|here| here.beyond.iter().flatten().any(newer));
         let behind = mine
             .into_iter()
             .zip(head.counts)
@@ -600,13 +615,13 @@ impl Book {
     /// Where this node asks now who is there, once a second at most, and under which number: for each of the
     /// others that has not answered yet by the same list, at the place where it was last and at the one of the
     /// configuration, wherever a packet came from that gives a doubt, and at the three where the server has sent to a
-    /// name whose line or place this node does not have.
+    /// name whose line or place this node does not have, or where a node beyond them has heard of a newer list of theirs.
     // D-311, D-327
     pub fn questions(&mut self, now: Instant) -> Vec<(SocketAddr, u64)> {
         let mut all = std::mem::take(&mut self.doubts);
         let at = |id: &u64| [self.places.get(id), self.is.places.get(id)];
         all.extend(self.asks.iter().flat_map(at).flatten());
-        if std::mem::take(&mut self.wants) {
+        if std::mem::take(&mut self.wants) || self.given.waits() {
             let own = self.is.node.node;
             let three = self.three().into_iter().filter(|id| *id != own);
             all.extend(three.filter_map(|id| self.places.get(&id)));
@@ -681,13 +696,18 @@ impl Book {
     }
 
     /// Takes note of where the store that sent `head` is, if it is the one on file for its node. Where there is no
-    /// line for that node, and none waits for its write, this one asks there.
+    /// line for that node, and none waits for its write, this one asks there. A node beyond the three does so too where a
+    /// store that it does not have on file goes by a newer list of theirs, and it asks the three.
     fn hears(&mut self, at: SocketAddr, head: &Head, now: Instant) {
+        // D-327: two of the three have to give it that list, and a new store can be where no file has it.
+        let beyond = head.node != 0 && !self.three().contains(&self.is.node.node);
+        let newer = beyond && self.ahead(head);
+        self.wants |= newer;
         if !self.on_file(head) {
             // D-327: a node that only asks sends nothing else that would bring it on file.
             let node = head.node != 0 && self.is.node.standing == Standing::Member;
             let on_file = self.listed(head.node).is_some() || self.joined.contains_key(&head.node);
-            if node && !on_file && self.doubts.len() < KEPT {
+            if node && (newer || !on_file) && self.doubts.len() < KEPT {
                 self.doubts.insert(at);
             }
             return;

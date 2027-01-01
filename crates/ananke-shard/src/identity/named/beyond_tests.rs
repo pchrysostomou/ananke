@@ -405,3 +405,135 @@ fn a_packet_to_a_name_without_a_line_has_the_three_asked() {
     let each = |second| [1, 2, 3].map(|id| (second, id, Kind::Ask));
     assert_eq!(asked, [each(1), each(2)].concat());
 }
+
+/// Node 1 has the second store of node 4 on file. Node 2 still has the first one, and answers it.
+// D-327
+#[test]
+fn a_line_of_a_node_beyond_does_not_go_back() {
+    let now = at_second(1);
+    let mut one = book(1, &[(4, 2)], Variant::Correct);
+    one.questions(now);
+    answers_it(&mut one, &book(2, &[(4, 1)], Variant::Correct), 2, now);
+    writes(&mut one);
+    assert_eq!(one.listed(4), Some((2, 204)), "an earlier store of node 4");
+}
+
+/// Node 4 has heard node 5 at its new place, and that one has not answered yet. A member that has it at the old one
+/// moves nothing.
+// D-327
+#[test]
+fn a_node_that_was_heard_is_not_moved_by_the_word_of_a_member() {
+    let (now, lines) = (at_second(1), [(4, 1), (5, 1)]);
+    let five = book(5, &lines, Variant::Correct);
+    let mut one = book(1, &lines, Variant::Correct);
+    assert!(hears(&mut one, &five, 5, now));
+    let mut four = book(4, &lines, Variant::Correct);
+    four.questions(now);
+    assert!(hears(&mut four, &five, 8, now));
+    assert!(four.asks.contains(&5), "it has not answered");
+    answers_it(&mut four, &one, 1, now);
+    let there = four.whither(name(ServerId(5))).0;
+    assert_eq!(there, place(8), "where node 4 has heard it");
+}
+
+/// Node 4 has a second store of node 3 on its list. By its word nobody takes that store and node 3 does not end, and its
+/// line for node 5 counts.
+// D-327
+#[test]
+fn a_node_beyond_speaks_for_none_of_the_three() {
+    let mut four = book(4, &[(4, 1), (5, 1)], Variant::Correct);
+    four.is.node.peers.insert(3, line(3, 2));
+    let (head, here) = (
+        four.head(Kind::Here, 0),
+        four.here(0, CLUSTER, at_second(1)),
+    );
+    for own in [1, 3, 6] {
+        let file = lists::places(&who(own, &[(4, 1), (6, 1)], Variant::Correct).node);
+        let brings = lists::brings(
+            own,
+            [1, 2, 3],
+            (&file, &lists::Places::new()),
+            &mut lists::Given::default(),
+            (&head, &here),
+            Variant::Correct,
+        );
+        let only = lists::Brings {
+            newer: lists::Places::from([(5, (1, 105))]),
+            ..lists::Brings::default()
+        };
+        assert_eq!(brings, only, "what node 4 brings node {own}");
+    }
+}
+
+/// Node `id` with the second stores of `new`.
+fn with(id: u64, new: &[u64]) -> Book {
+    let mut with = book(id, &[(4, 1)], Variant::Correct);
+    for of in new {
+        with.is.node.peers.insert(*of, line(*of, 2));
+    }
+    let own = with.is.node.peers[&id].clone();
+    (with.is.node.store, with.is.node.count) = (own.store, own.count);
+    with
+}
+
+/// Whom `one` asks at this time.
+fn asked_by(one: &mut Book, now: Instant) -> Vec<SocketAddr> {
+    one.questions(now).into_iter().map(|(at, _)| at).collect()
+}
+
+/// Node 2 alone has a second store of node 3. Node 4 asks the three from then on, once a second, and has that store on file
+/// once node 1 says the same.
+// D-327
+#[test]
+fn a_node_beyond_takes_a_list_of_the_three_that_two_of_them_give() {
+    let (mut four, all) = (with(4, &[]), [1, 2, 3].map(place));
+    assert_eq!(asked_by(&mut four, at_second(1)), all);
+    for id in [1, 2, 3] {
+        answers_it(&mut four, &with(id, &[]), id, at_second(1));
+    }
+    assert!(asked_by(&mut four, at_second(2)).is_empty(), "they agree");
+    let two = with(2, &[3]);
+    assert!(!hears(&mut four, &two, 2, at_second(3)), "another list");
+    answers_it(&mut four, &two, 2, at_second(3));
+    for second in [4, 5] {
+        writes(&mut four);
+        assert_eq!(four.listed(3), Some((1, 103)), "node 2 alone has said it");
+        assert_eq!(
+            asked_by(&mut four, at_second(second)),
+            all,
+            "no second voice"
+        );
+        answers_it(&mut four, &with(1, &[]), 1, at_second(second));
+    }
+    assert_eq!(asked_by(&mut four, at_second(6)), all);
+    answers_it(&mut four, &with(1, &[3]), 1, at_second(6));
+    assert_eq!(four.listed(3), Some((1, 103)), "not on the disk yet");
+    writes(&mut four);
+    assert_eq!(four.listed(3), Some((2, 203)), "two have said it");
+    assert!(!four.given.waits(), "nobody is asked for that any more");
+    assert!(hears(&mut four, &two, 2, at_second(7)));
+}
+
+/// Nodes 2 and 3 have second stores where no file of node 4 has them, and node 1 is away. They only ask node 4. It asks
+/// them back there, and goes by their list.
+// D-327
+#[test]
+fn a_new_store_that_asks_a_node_beyond_is_asked_back() {
+    let (now, mut four) = (at_second(1), with(4, &[]));
+    let new = [(with(2, &[2, 3]), 7), (with(3, &[2, 3]), 8)];
+    for (new, at) in &new {
+        let verdict = sends(&mut four, new, *at, Kind::Ask, &ask(9), now);
+        assert!(matches!(verdict, Verdict::Answer(Kind::Here, ..)));
+    }
+    let asked = asked_by(&mut four, now);
+    for (new, at) in &new {
+        assert!(
+            asked.contains(&place(*at)),
+            "asked where it speaks: {asked:?}"
+        );
+        answers_it(&mut four, new, *at, now);
+    }
+    writes(&mut four);
+    let has = [2, 3].map(|id| four.listed(id));
+    assert_eq!(has, [Some((2, 202)), Some((2, 203))], "both have said it");
+}

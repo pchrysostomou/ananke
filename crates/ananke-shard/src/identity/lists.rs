@@ -75,12 +75,96 @@ pub struct Brings {
     pub two: Vec<(u64, Place, Place)>,
 }
 
+/// Whether `list` has a later store than `mine` somewhere, and no line of `mine` goes back with it.
+fn newer(list: &Places, mine: &Places) -> bool {
+    let keeps = |(id, mine): (&u64, &Place)| {
+        list.get(id)
+            .is_some_and(|place| place.0 > mine.0 || place == mine)
+    };
+    list != mine && mine.iter().all(keeps)
+}
+
+/// The newer lists of the three that a node beyond them has heard of and does not go by yet: of each of the three the
+/// last one that it gave in an answer, with the store that gave it. In memory alone.
+// D-327
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Given(BTreeMap<u64, (u64, Places)>);
+
+impl Given {
+    /// Whether one of the three has a newer list. Then the node asks each of them for its own, until two agree.
+    #[must_use]
+    pub fn waits(&self) -> bool {
+        !self.0.is_empty()
+    }
+
+    /// The store of `head` has given `list`, and the node goes by `mine`. Gives the newer list that two of the three have
+    /// given alike, where each of the two has its own place on it.
+    fn alike(&mut self, mine: &Places, head: &Head, list: Places) -> Option<Places> {
+        self.0.insert(head.node, (head.store, list));
+        self.0.retain(|id, (store, list)| {
+            list.get(id).map(|(_, on)| on) == Some(store) && newer(list, mine)
+        });
+        let two = self.0.iter().find_map(|(id, (_, list))| {
+            let mut others = self.0.iter().filter(|(other, _)| *other > id);
+            others
+                .any(|(_, (_, other))| other == list)
+                .then(|| list.clone())
+        })?;
+        self.0.retain(|_, (_, list)| newer(list, &two));
+        Some(two)
+    }
+}
+
 /// What the answer `here` of a member, behind `head`, brings node `own`, which has the list `file` on its disk
-/// and has heard of `waiting`, which is not written yet.
+/// and has heard of `waiting`, which is not written yet. `three` founded the cluster.
+///
+/// *Only the three speak for the three.* An answer of a node beyond them has its lines beyond, and nothing else counts.
+/// With a line of its own it stands on every joined list, so by its word one of the three would take what it has refused.
+///
+/// *And a node beyond takes the list of the three as two of them give it alike* ([`Given`]). Then each store on it is on
+/// the disks of both others of its number, and the one before it is heard by neither. By the word of one alone the node
+/// could have a store that the others refuse for good. They would go by other counts than it does, and nobody would hear it.
+// D-327
+#[must_use]
+pub fn brings(
+    own: u64,
+    three: [u64; 3],
+    (file, waiting): (&Places, &Places),
+    given: &mut Given,
+    (head, here): (&Head, &Here),
+    rules: Variant,
+) -> Brings {
+    let one_of_them = three.contains(&head.node);
+    let mut theirs = beyond(here);
+    if one_of_them || rules == Variant::BeyondSpeaksForTheThree {
+        theirs.extend(told(here));
+    }
+    let mut brings = by(own, file, waiting, head, &theirs, rules);
+    let by_one = matches!(
+        rules,
+        Variant::BeyondSpeaksForTheThree | Variant::BeyondGoesByOne
+    );
+    if !three.contains(&own) && !by_one {
+        brings.newer.retain(|id, _| !three.contains(id));
+        if one_of_them {
+            let mut mine = joined(file, waiting);
+            mine.retain(|id, _| three.contains(id));
+            let two = given.alike(&mine, head, told(here)).unwrap_or_default();
+            let later = two
+                .into_iter()
+                .filter(|(id, place)| mine.get(id) != Some(place));
+            brings.newer.extend(later);
+        }
+    }
+    brings
+}
+
+/// What the lines `theirs` bring, which the member of `head` has given.
 ///
 /// Of each node the higher count counts, and a node beyond the three that is not on file yet is taken as it is told.
-/// Nobody is a member before its store is the one of its number, so its own word is enough for that (D-327). A list
-/// that has another store for `own` brings nothing: where the
+/// Nobody is a member before its store is the one of its number, so its own word is enough for that (D-327). That holds
+/// once `add` writes a record by comparison. Until then two machines can both say that they are node 4, and each can be
+/// heard by another node. A list that has another store for `own` brings nothing: where the
 /// store on file for its sender says so, this node has been replaced (D-318). Two stores under one count are
 /// never made, so nothing changes there.
 ///
@@ -89,19 +173,16 @@ pub struct Brings {
 /// disk by now, which has nothing yet. By the old one's list it would take it all the same, and the last store
 /// that has everything would be out.
 // D-314, D-318, D-319
-#[must_use]
-pub fn brings(
+fn by(
     own: u64,
     file: &Places,
     waiting: &Places,
     head: &Head,
-    here: &Here,
+    theirs: &Places,
     rules: Variant,
 ) -> Brings {
-    let mut theirs = beyond(here);
-    theirs.extend(told(here));
     let mut brings = Brings::default();
-    for (id, told) in &theirs {
+    for (id, told) in theirs {
         let Some(keeps) = file.get(id) else {
             if *id != own {
                 brings.newer.insert(*id, *told);
@@ -128,7 +209,7 @@ pub fn brings(
             brings.newer.insert(*id, *told);
         }
     }
-    let all = joined(&joined(file, waiting), &theirs);
+    let all = joined(&joined(file, waiting), theirs);
     if !stands(&all, head) && rules != Variant::ListFromAnyStore {
         brings.newer.clear();
     }

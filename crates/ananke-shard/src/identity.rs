@@ -342,6 +342,14 @@ pub enum Variant {
     /// Known-buggy: what a node knows of the others beyond the three never comes to its disk.
     // D-327
     BeyondNotKept,
+    /// Known-buggy: an answer of a node beyond the three brings its list of the three as well, and such a node takes that
+    /// list from whichever member gives it.
+    // D-327
+    BeyondSpeaksForTheThree,
+    /// Known-buggy: a node beyond the three takes their list from any one of them, also where the two others have refused
+    /// what stands there.
+    // D-327
+    BeyondGoesByOne,
     /// Known-buggy: a node lays every line of its list beside the three counts of a head that asks for a new store's
     /// place, as before D-327.
     // D-327

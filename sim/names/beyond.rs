@@ -12,6 +12,7 @@ use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::types::ServerId;
 use ananke_shard::client::RangedRequest;
+use ananke_shard::identity::head::{Kind, Take};
 use ananke_shard::identity::named::name;
 use ananke_shard::identity::{Identity, Named, Variant};
 use ananke_shard::range::RangeId;
@@ -234,10 +235,10 @@ pub fn two_stores(seed: u64, rules: Variant, count: u64) -> TwoStores {
     }
 }
 
-/// The number of node 4's first store.
+/// The number of the first store of node `id`.
 #[must_use]
-pub fn first_store() -> u64 {
-    store(4)
+pub fn first_store(id: u64) -> u64 {
+    store(id)
 }
 
 /// Node 3 loses its disk, and a person orders `replace 3` at a blank machine, while nodes 1 and 2 have node 4 on file.
@@ -274,4 +275,111 @@ pub fn replaced_beside_a_fourth(seed: u64, rules: Variant) -> Option<(u64, Vec<u
         };
         Some((second, known.clone()))
     })
+}
+
+/// What came of a new store of node 3 that node 2 alone has taken, and that nodes 1 and 3 have refused.
+#[derive(Clone, Debug)]
+pub struct Refused {
+    /// Why the old node 3 ended, if it did.
+    pub ended: Option<String>,
+    /// Which store of each of the three node 4 hears behind a start at the end.
+    pub hears: BTreeMap<u64, u64>,
+    /// What a client heard at the end that wrote in the range on nodes 2, 3 and 4, if node 4 hears node 3.
+    pub wrote: Option<Reply>,
+}
+
+/// Node 4 votes in a range with nodes 2 and 3. Nodes 2 and 4 are cut off from the two others, and a second store of node 3
+/// gets its place at node 2 alone: the test's hand sends that one `Take`. Node 4 hears of it there. Then a person orders
+/// `replace 2` on the other side, and nodes 1 and 3 take the new store of node 2. So the first one has another disk in its
+/// place, and what it says of node 3 is refused. At last all hear each other again, and node 4 starts once more.
+///
+/// # Panics
+///
+/// A step before all hear each other again fails.
+#[must_use]
+pub fn refused(seed: u64, rules: Variant) -> Refused {
+    let mut cluster = cluster(seed, rules, 4);
+    let done = Reply::Outcome(Outcome::Done);
+    let voters = vec![2, 3, 4];
+    let changed = cluster.call(FIRST_RANGE, Command::Change { voters });
+    assert_eq!(changed, done, "seed {seed}: node 4 for node 1");
+    cluster.sim.run_for(FOUNDED);
+    let [one, two, three, four] = [1, 2, 3, 4].map(|id| cluster.node(id));
+    let (taker, new) = (cluster.sim.add_node(), cluster.sim.add_node());
+    let (here, there) = ([two.0, four.0, taker], [one.0, three.0, new]);
+    cluster.sim.partition(&here, &there);
+    let (env, mut config) = (cluster.sim.env(taker), three.1);
+    config.listen = server_addr(13);
+    let mut node = member(&config);
+    (node.count, node.store) = (2, SECOND);
+    let listed = node.peers.get_mut(&3).expect("its own line");
+    (listed.count, listed.store) = (2, SECOND);
+    env.clone().spawn("takes", async move {
+        let is = Identity::new(&config, node, Variant::Correct).expect("three nodes");
+        let sock = env.net().bind(config.listen).await.expect("a socket");
+        let sock = Named::node(env.clone(), sock, is);
+        let take = Take {
+            question: 1,
+            gone: false,
+        };
+        for _ in 0..5 {
+            let body = take.encode();
+            let _ = sock.say(server_addr(2), Kind::Take, store(2), &body).await;
+            env.clock().sleep(Duration::from_millis(200)).await;
+        }
+    });
+    cluster.sim.run_for(Duration::from_secs(5));
+    let mut config = two.1;
+    config.listen = server_addr(12);
+    for (_, there) in config.servers.iter_mut().filter(|(id, _)| id.0 == 2) {
+        *there = server_addr(12);
+    }
+    let (env, mark) = (cluster.sim.env(new), cluster.sim.trace_len());
+    env.clone()
+        .spawn("node", founder(env, config, FOUNDING, rules));
+    let operator = cluster.operator();
+    let types = Arc::new(AtomicBool::new(true));
+    let person = person(operator.clone(), client_addr(12), server_addr(12), 2, types);
+    operator.spawn("person", person);
+    let placed = (1..=60).any(|_| {
+        cluster.sim.run_for(Duration::from_secs(1));
+        cluster.sim.trace_from(mark).iter().any(has_its_place(2))
+    });
+    assert!(
+        placed,
+        "seed {seed}: node 2 has no new store after a minute"
+    );
+    cluster.sim.heal();
+    cluster.sim.run_for(Duration::from_secs(20));
+    let ended = cluster.sim.trace_from(mark);
+    let ended = ended.iter().find_map(|record| match &record.event {
+        TraceEvent::RaftServerFailed { server: 3, reason } if record.node == Some(three.0) => {
+            Some(reason.clone())
+        }
+        _ => None,
+    });
+    let mark = cluster.sim.trace_len();
+    cluster.sim.crash(four.0);
+    cluster.sim.restart(four.0);
+    starts(&cluster.sim, four.0, four.1, rules);
+    cluster.sim.run_for(Duration::from_secs(5));
+    let hears = cluster.sim.trace_from(mark);
+    let hears = hears.iter().filter_map(|record| match record.event {
+        TraceEvent::NodeHears {
+            node: 4,
+            from,
+            store,
+            ..
+        } => Some((from, store)),
+        _ => None,
+    });
+    let hears: BTreeMap<u64, u64> = hears.collect();
+    let wrote = hears
+        .contains_key(&3)
+        .then(|| cluster.call(FIRST_RANGE, put(b"after")));
+    Refused {
+        ended,
+        hears,
+        wrote,
+    }
 }

@@ -706,10 +706,10 @@ impl World {
             let brings = known(&mut said.brings, &asked, || {
                 lists::brings(
                     machine.node.into(),
-                    &places(&file(machine.node, &disk)),
-                    &Places::new(),
-                    &head(other.node, &other.disk),
-                    &here(&other.disk),
+                    [1, 2, 3],
+                    (&places(&file(machine.node, &disk)), &Places::new()),
+                    &mut lists::Given::default(),
+                    (&head(other.node, &other.disk), &here(&other.disk)),
                     scene.rules,
                 )
             });
@@ -1141,3 +1141,8 @@ fn each_rule_of_a_replace_is_needed() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A node beyond the three that hears what they say.
+// D-327
+#[path = "beyond_model.rs"]
+mod beyond;
