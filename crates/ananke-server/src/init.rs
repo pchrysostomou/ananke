@@ -16,9 +16,10 @@ use crate::node::both;
 use crate::order::{self, Asks, DONE, Orders, REFUSED};
 
 /// What the program's help says of the exit codes.
-pub const EXIT_CODES: &str = "Exit codes: 0 the node is a member of its cluster, 1 it refuses, 3 it said \
-                              nothing new for as long as --patience, 10 the file is not right, 20 the \
-                              address of --bind cannot be used";
+pub const EXIT_CODES: &str = "It is for three nodes that have never had data. Where one of them had data before, its \
+                              disk may not be mounted, so look there first. Exit codes: 0 the node is a member of \
+                              its cluster, 1 it refuses, 3 it said nothing new for as long as --patience, 10 the \
+                              file is not right, 20 the address of --bind cannot be used";
 
 /// Orders the node of the file at `path` to found its cluster, and says what comes of it.
 #[must_use]
@@ -113,10 +114,11 @@ impl Init {
             Told::Member(node, cluster) => refused(format!(
                 "node {node} belongs to cluster {cluster}, so no other one is founded with it. If node {id} was \
                  in that cluster and its disk is lost for good, put this new one in its place: ananke-server \
-                 replace {id} --config {path}. Else the two other nodes of that cluster come first: start them \
-                 on their own disks, and node {node} goes on with them. Only where none of them has the list of \
-                 cluster {cluster} any more, move the data directory of node {node} to another place and type \
-                 this again"
+                 replace {id} --config {path}. Else the two other nodes of that cluster come first: their \
+                 disks may not be mounted, so look there and start them on their own disks, and node {node} goes \
+                 on with them. Only where nothing was ever written to cluster {cluster}, and none of them has \
+                 the list of it any more, move the data directory of node {node} to another place and type this \
+                 again"
             )),
             Told::OtherFounding(node) => refused(format!(
                 "the file of node {node} has another part [cluster] than the one of node {id}. Make that part \
@@ -213,6 +215,15 @@ mod tests {
                 false,
                 Some(1),
                 ["none of them has the list", "move"],
+            ),
+            (
+                Told::Member(2, 9),
+                true,
+                Some(1),
+                [
+                    "disks may not be mounted, so look there",
+                    "Only where nothing was ever written to cluster 9",
+                ],
             ),
             (
                 Told::Member(2, 9),

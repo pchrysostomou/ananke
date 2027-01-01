@@ -281,9 +281,9 @@ fn waits(
     if cluster == 0 && one == first {
         let text = format!(
             "there is no data in {at}, so node {node} waits and does nothing else. If it had data before, its \
-             disk is not mounted: stop the node and look. For a new cluster start its three nodes, and {init}. \
-             If its disk is lost for good, this one takes its place once you type here: ananke-server replace \
-             {node} --config {path}"
+             disk is not mounted: stop the node and look. If its disk is lost for good, this one takes its \
+             place once you type here: ananke-server replace {node} --config {path}. Only three nodes that have \
+             never had data are founded as a cluster: start them, and {init}"
         );
         return Some((Level::WARN, text));
     }
@@ -584,6 +584,19 @@ pub(crate) fn tells_nobody_to_delete(says: &str) {
     }
 }
 
+/// Whoever has had a cluster has its data on a disk somewhere. So a text that names `init` says first that a disk may
+/// not be mounted, and then that `init` is for nodes that have never had data.
+// D-324
+#[cfg(test)]
+pub(crate) fn names_init_last(says: &str) {
+    let Some(init) = says.find("ananke-server init") else {
+        return;
+    };
+    let (look, never) = (says.find("mounted: stop"), says.find("never had data"));
+    let last = look.is_some() && look < never && never < Some(init);
+    assert!(last, "it sends somebody to found a second cluster: {says}");
+}
+
 #[cfg(test)]
 mod tests {
     use ananke_env::copy_of;
@@ -698,6 +711,10 @@ mod tests {
                 assert!(said.contains(word), "{word}: {said}");
             }
             tells_nobody_to_delete(&said);
+            // Where the disk is another one's, the text sends nobody to `init` before that is set right.
+            if found.is_none() {
+                names_init_last(&said);
+            }
         }
     }
 

@@ -253,8 +253,9 @@ impl Replace {
                  start the nodes whose files were changed again, and type this again"
             ),
             Waits::NoCluster => format!(
-                "{others} belong to no cluster, so node {id} has no place to take. A new cluster is founded with: \
-                 ananke-server init"
+                "{others} belong to no cluster, so node {id} has no place to take. Both have no data, and their \
+                 disks may not be mounted: stop both nodes and look there. With the disks that they had they are \
+                 members again. Only three nodes that have never had data are founded, with: ananke-server init"
             ),
             Waits::TwoClusters => format!(
                 "{others} are members of two clusters. See which of them runs with a wrong file or on a disk that \

@@ -424,6 +424,11 @@ fn a_replacement_without_a_cluster_ends_at_once() {
     for node in &mut nodes {
         node.starts(WAITS);
     }
-    let none = ["nodes 1 and 2 belong to no cluster", "ananke-server init"];
+    let none = [
+        "nodes 1 and 2 belong to no cluster",
+        "disks may not be mounted: stop both nodes and look there",
+        "Only three nodes that have never had data",
+        "ananke-server init",
+    ];
     nodes[2].replace(3, &[], 1, &none);
 }

@@ -1,7 +1,7 @@
 //! The words of `replace`, each with its exit code (D-324).
 
 use super::*;
-use crate::node::tells_nobody_to_delete;
+use crate::node::{names_init_last, tells_nobody_to_delete};
 
 /// The command for node 3, as it is before the node has said anything.
 fn command() -> Replace {
@@ -30,7 +30,10 @@ const WAITS: [(Waits, [&str; 2]); 13] = [
     ),
     (
         Waits::NoCluster,
-        ["nodes 1 and 2 belong to no cluster", "ananke-server init"],
+        [
+            "nodes 1 and 2 belong to no cluster",
+            "disks may not be mounted: stop both nodes and look there",
+        ],
     ),
     (
         Waits::TwoClusters,
@@ -104,6 +107,9 @@ fn each_reason_to_wait_has_its_words_and_the_word_of_a_lost_disk_its_price() {
             let worthless = said.contains("from here on the old disk of node 3 is worthless");
             assert_eq!(worthless, begun, "{waits:?}: {said}");
             tells_nobody_to_delete(&said);
+            names_init_last(&said);
+            let founds = said.contains("ananke-server init");
+            assert_eq!(founds, waits == Waits::NoCluster, "{waits:?}: {said}");
             // The one place that names the word, behind what it costs.
             let unsettled = matches!(waits, Waits::Unsettled(..));
             let word = said.find("replace 3 --config /etc/node-3.toml --disk-is-gone");

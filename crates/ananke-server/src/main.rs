@@ -283,6 +283,12 @@ mod tests {
             assert!(help.contains(word), "{word}: {help}");
         }
         assert!(!help.contains("may be replaced now"), "{help}");
+        let init = all.find_subcommand_mut("init").expect("the command");
+        let help = init.render_long_help().to_string();
+        let words: Vec<&str> = help.split_whitespace().collect();
+        let first = "for three nodes that have never had data. Where one of them had data before, its disk may \
+                     not be mounted";
+        assert!(words.join(" ").contains(first), "{help}");
     }
 
     #[test]
