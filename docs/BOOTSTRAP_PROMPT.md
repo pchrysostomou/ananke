@@ -2008,7 +2008,8 @@ Move completion, collection and the policy that drains replicas follow.
   measured worst gap of 549.359683 ms.
 - Released (2026-09-14): Phase 2 tagged `v0.3.0` on the merge of the release
   commit, with `ananke`, `ananke-env`, `ananke-storage` and `ananke-raft` at 0.3.0
-  (`ananke-raft`'s first version), published by the owner. Evidence: ten thousand
+  (`ananke-raft`'s first version), published by the owner. (Corrected on 2027-01-01:
+  only the tag was made, and 0.3.0 was never on crates.io, D-322.) Evidence: ten thousand
   seeds green on `cd411b4` (run 34839613587) and on `a8656e8` with D-049 (run
   34852980174), the tree of `main` at 94c6a54; D-049's ten-thousand-seed record and
   the version bump follow it.
