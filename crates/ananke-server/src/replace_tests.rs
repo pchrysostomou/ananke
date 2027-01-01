@@ -64,7 +64,10 @@ const WAITS: [(Waits, [&str; 2]); 13] = [
     ),
     (
         Waits::OldRuns(1),
-        ["the old node 3 still runs: node 1 has heard it", "stop it"],
+        [
+            "node 1 has heard the old node 3 less than ten seconds ago",
+            "stop it",
+        ],
     ),
     (
         Waits::Quiet,

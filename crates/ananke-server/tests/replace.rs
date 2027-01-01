@@ -49,7 +49,13 @@ impl Node {
 
     /// Types it and waits for its end: it has to end with `code` and to say each of `says`, one behind the other.
     fn replace(&self, id: usize, more: &[&str], code: i32, says: &[&str]) {
-        let more = [&["--patience", "50"], more].concat();
+        // Less than the minute that a test waits for an end.
+        let patient: &[&str] = if more.contains(&"--patience") {
+            &[]
+        } else {
+            &["--patience", "50"]
+        };
+        let more = [patient, more].concat();
         let (ended, said) = heard(self.types(id, &more));
         assert_eq!(ended, Some(code), "replace {id} {more:?}: {said}");
         let mut rest = said.as_str();
@@ -160,7 +166,7 @@ fn an_order_waits_for_who_is_away_and_says_what_is_not_right() {
         &node.dir.join("engine"),
         false,
     );
-    let (code, said) = runs(&node.dir, "exec \"$0\" node --config \"$1\" 2>&1");
+    let (code, said) = runs(&node.dir, "exec \"$0\" node --config \"$1\"");
     assert_eq!(code, Some(15), "{said}");
     let back = format!(
         "type here: ananke-server replace 3 --config {}",
@@ -252,7 +258,10 @@ fn an_order_waits_as_long_as_the_old_node_still_runs() {
     );
     new.addr = places[0];
     new.loses_its_disk("copy");
-    let words = ["the old node 3 still runs: node ", "nothing new for"];
+    let words = [
+        "has heard the old node 3 less than ten seconds ago",
+        "nothing new for",
+    ];
     new.replace(3, &["--patience", "8"], 3, &words);
     let stands = new.dir.join("data/NODE");
     assert_eq!(

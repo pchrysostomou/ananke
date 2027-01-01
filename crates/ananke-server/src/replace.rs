@@ -263,8 +263,8 @@ impl Replace {
                 )
             }
             Waits::OldRuns(node) => format!(
-                "the old node {id} still runs: node {node} has heard it less than ten seconds ago. Look for it and \
-                 stop it, and node {id} goes on"
+                "node {node} has heard the old node {id} less than ten seconds ago. If that one still runs, look for \
+                 it and stop it: node {id} goes on once nobody has heard it for ten seconds"
             ),
             Waits::Quiet => format!(
                 "{others} have answered, and node {id} listens for ten seconds whether the old node {id} still runs"

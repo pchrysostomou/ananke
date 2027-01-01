@@ -124,7 +124,7 @@ The command says how far the node is. It can be stopped and typed again at any t
 | It says | That means |
 |---|---|
 | asks nodes 1 and 2, and listens for ten seconds | nothing is written yet, and the old disk can still be put back |
-| the old node 3 still runs | node 1 or 2 has heard it less than ten seconds ago. Stop it, and the new one goes on |
+| node 1 has heard the old node 3 less than ten seconds ago | if that one still runs, stop it. The new one goes on once nobody has heard it for ten seconds |
 | waits for an answer of node 2 | see that node 2 runs. Before both have answered nothing is written |
 | from here on the old disk of node 3 is worthless | the new store has its number. Do not put the old disk back any more |
 | has its place with a new store | nodes 1 and 2 have it on their lists, and fill it |
