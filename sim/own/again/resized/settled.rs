@@ -9,7 +9,7 @@
 //! Three more courses stand for one thing each: a settled node that hears nobody ([`silent`]), one from which an install
 //! takes a right half ([`behind`]), and one to which some ranges do not come for a while ([`kept_away`]).
 //!
-//! In a fifth one a client asks a settled node whose machine stood still with its clock ([`stood_still`]).
+//! In a fourth one a client asks a settled node whose machine stood still with its clock ([`stood_still`]).
 // D-320
 
 use std::collections::{BTreeMap, BTreeSet};
