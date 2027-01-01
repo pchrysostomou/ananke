@@ -317,6 +317,9 @@ pub enum Variant {
     /// Known-buggy: a node that has the new store already counts for a no while it is not settled.
     // D-319
     UnsettledSaysNo,
+    /// Known-buggy: a node says that it has the new store before that is on its disk.
+    // D-323
+    TakenBeforeWritten,
     /// Known-buggy: a new store asks for its place on without asking whether both are still settled.
     // D-319
     TakesUnasked,

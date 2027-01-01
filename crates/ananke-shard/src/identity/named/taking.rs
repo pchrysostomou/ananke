@@ -12,11 +12,11 @@ use std::net::SocketAddr;
 use ananke_env::Instant;
 use bytes::Bytes;
 
-use super::super::NodeFile;
 use super::super::head::{Head, Kind, Refused, Take};
 use super::super::lists::{self, Place, Places};
 use super::super::replacing::{Answer, asked};
-use super::{Book, Verdict, Why};
+use super::super::{NodeFile, Variant};
+use super::{Book, Verdict, Why, short};
 
 /// A new store that this node takes, until `NODE` has it.
 #[derive(Clone, Copy, Debug)]
@@ -98,6 +98,12 @@ impl Book {
         if let Answer::Writes(next) = answer {
             it.place.0 = next.peers.get(&head.node).map_or(0, |peer| peer.count);
             (self.taking, self.woken) = (Some(it), true);
+            if self.is.rules == Variant::TakenBeforeWritten {
+                let mut here = self.here(take.question, head.cluster, now);
+                let its = here.list.iter_mut().filter(|it| it.node == head.node);
+                its.for_each(|its| (its.count, its.store) = (short(it.place.0), head.store));
+                return Verdict::Answer(Kind::Here, head.store, here.encode());
+            }
         }
         Verdict::Done
     }
