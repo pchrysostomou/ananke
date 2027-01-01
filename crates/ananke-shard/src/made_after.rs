@@ -304,6 +304,9 @@ pub(crate) async fn recorded<E: Environment>(store: &RaftStore<E>) -> io::Result
 }
 
 #[cfg(test)]
+mod orders;
+
+#[cfg(test)]
 mod tests {
     use ananke_env::RangeState;
 
