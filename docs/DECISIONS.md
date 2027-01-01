@@ -55338,4 +55338,66 @@ a node that was filled again confirms no read any more. It does so again in each
 
 ---
 
-_Next entry: D-323. Add one before implementing anything not covered above._
+## D-323 — A node with a blank disk does the steps by which it takes the place of a lost one
+
+**Question** (on D-318, D-319 and D-320). D-319 has the steps by which a new store takes the place of a lost one, and a
+model of them. Nothing did them: a start ended on a `joining replace` in `NODE`, and a member dropped each `Take`, by
+which a new store asks.
+
+**Decision**
+1. *Who owns what.* The steps of D-319 stay without a disk and a socket and decide everything. `ordered.rs` tells them
+   what happens: a second, an answer, a no, the end of a write. The code that founds a node does what they say.
+2. *The order.* A node takes it on a blank disk alone, and for its own number. To another number it says which node it
+   is, since its file may be another node's. One that comes again goes on with the store that was drawn, which the
+   others may have on their lists, and so does a start behind the first write. It lasts until the node's server runs.
+3. *An end without a place.* Where waiting brings nothing, as with two others that have no cluster, the order ends as
+   long as nothing is written. Behind its first write the node asks on, whatever it hears.
+4. *A member says `Here` only behind its write.* It keeps a store that it says yes to beside the lists that others have
+   told it, and until the write neither lands beside the other. Directly before it writes `NODE` it asks the same once
+   more, since a newer list can have come meanwhile.
+5. *A member goes by the number of unsettled ranges that it has at hand.* D-320 turned this down for whoever asks, since
+   such a number can be older than the question. Here the asker has had its answer: before each `Take` the new store has
+   heard from both others a number counted behind its question. The `Take` is a new question, and to that a rebuilt node
+   says "not known" until it has asked the others again. So two rebuilt members would refuse every `Take`: with such a
+   number a third node that is lost gets no place, on 24 of 24 seeds (run 53140456286). The number at hand is the one
+   that the new store has gone by or a later one, and it counts only while it holds (D-320).
+6. *The trace* says for what an order waits, and for which node, once a second and as it changes (`NodeReplaceWaits`).
+7. *What a node says in the middle of it:* behind its first write, that it is `joining`, with its new store under the
+   count that it has drawn. An `init` is refused meanwhile.
+
+**Turned down:** `Here` before the write. On 24 of 60 seeds a new store has its place while a member does not have it on
+its disk, and on 14 of 60 where it goes on behind the `Here` of one member (run 53169237962).
+
+**Tests in the simulator.** A client writes and reads all the time, and goes on reading what it wrote once before the
+first order. No answered write may be lost, no term may have two leaders, and each range has to go on without a third
+node at the end. Each course is green on 1,000 seeds (run 53169237962).
+- Two nodes are lost one after the other, on half of the seeds a third one behind them.
+- The power goes at a write of the new node or of a member (done or not), and three times while two are replaced.
+- The old store runs on, or is back at one of eight places from the new one's first write on, and ends each time. What
+  it says to a node with the new store on its disk counts for nothing. What it said before may count a moment later,
+  where the node's own write of the entry ends behind that (seed 9249 of run 53184848881): the proof of D-321 allows it.
+- Two machines get one order: one gets the place on 841 seeds, and on 159 the one left once the other is stopped.
+
+**Tests without the simulator.** For the order and for the member's side alone 15 planted faults are red (runs
+53064555397, 53066211865 and 53167235137). The driver runs against the books of two members too, each packet given by
+hand (run 53160655862): the whole way, each packet three times, the power gone at three places between the new store's
+two writes, and a `Take` from before node 2 was replaced as well. Node 1 says no to that one, and node 3 begins its
+questions anew and gets its place.
+
+**Broken nodes that these courses catch,** of 60 seeds each (run 53169237962): the old store stays on 60, and a new one
+asks while the old one is heard on 8; one count for two stores on 30; a member that is not settled takes a store on 30;
+a new store votes before it is told so on 59; a store is filled without the keys of its ranges on 50. No course saw the
+last one as long as the client read each key only behind its write (run 53169279721). None catches a member that does
+not compare how many stores the other one has had (`TakeWithoutCompare`): by reading, that shows only where a second
+node is replaced while the first order is under way. The model of D-319 and the last test above catch it.
+
+**The night.** A seed of these courses costs one to two CPU seconds, so each course has two tests with half of the
+night's seeds each. The table has 33 shards and not 27, the last one for the thousand ranges, and a job may last 180
+minutes and not 150: the slowest took 144 on 1 January. Runs 53170928201 and 53170982284 weighed the new rows.
+
+**What it leaves.** The command for a person is D-324. No course gives the word that the lost disk cannot be read any
+more, and no run here has real processes. The digests of 185 families of sweeps are as before (run 53159745533).
+
+---
+
+_Next entry: D-324. Add one before implementing anything not covered above._

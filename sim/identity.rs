@@ -54,7 +54,8 @@ pub fn member(config: &ServerConfig) -> NodeFile {
 
 /// The disk of the node of `config`. Its engine begins with the first state of the cluster where the
 /// node is one of the three, and with nothing elsewhere.
-fn disk<E: Environment>(env: E, config: &ServerConfig, variant: Variant) -> Disk<E> {
+/// What a start of the node of `config` reads and writes.
+pub(crate) fn disk<E: Environment>(env: E, config: &ServerConfig, variant: Variant) -> Disk<E> {
     let is = Identity::new(config, member(config), variant).expect("three nodes with addresses");
     let first = is.first_state(config);
     Disk::new(env, config.engine.clone(), first, variant)

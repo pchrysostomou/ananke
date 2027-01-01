@@ -198,6 +198,9 @@ impl Asks {
                 "node {id} has given up as many clusters as it can keep in {data}/NODE, and founds no other \
                  one"
             )),
+            Told::OtherNode(node) => refused(format!(
+                "this is node {node}, and the order is for another one"
+            )),
             Told::Unknown => refused(format!(
                 "node {id} runs a version that does not know this order. Take the ananke-server of that \
                  version"
@@ -315,6 +318,12 @@ mod tests {
                 false,
                 Some(1),
                 ["given up as many", "/disk/ananke/NODE"],
+            ),
+            (
+                Told::OtherNode(3),
+                false,
+                Some(1),
+                ["this is node 3", "for another one"],
             ),
             (
                 Told::Unknown,
