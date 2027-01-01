@@ -3,7 +3,7 @@
 //!
 //! | Kind | Its body, little-endian |
 //! |---|---|
-//! | `Ask`, `Here`, `Found` | as in [`super::head`] |
+//! | `Ask`, `Here`, `Found`, `Take`, `Refused` | as in [`super::head`] |
 //! | `Order` | the order (1), and the founding that it gives up (8) or 0 |
 //! | `Told` | what the order comes to (1), and two numbers (8 each) that say more, or 0 |
 //!
@@ -251,6 +251,10 @@ impl<'a, E: Environment> Wire<'a, E> {
 
     /// Sends `packet`. One that is lost is asked for again a second later.
     pub(super) async fn send(&self, to: To, packet: Packet) {
+        let node = match to {
+            To::Node(id) => Some(id),
+            To::Place(_) => None,
+        };
         let at = match to {
             To::Place(at) => at.parse().ok(),
             To::Node(id) => {
@@ -264,8 +268,15 @@ impl<'a, E: Environment> Wire<'a, E> {
             Packet::Ask(question, _) => (Kind::Ask, ask(question)),
             Packet::Here(question, here) => (Kind::Here, self.here(question, &here).encode()),
             Packet::Found => (Kind::Found, Bytes::new()),
+            Packet::Take(take) => (Kind::Take, take.encode()),
         };
-        let _ = self.socket.say(at, kind, 0, &body).await;
+        // D-319: a `Take` is for the store that the list has. One that has come into its place since does not
+        // hear it.
+        let store = match node.filter(|_| kind == Kind::Take) {
+            Some(id) => self.is.node.peers.get(&id).map_or(0, |peer| peer.store),
+            None => 0,
+        };
+        let _ = self.socket.say(at, kind, store, &body).await;
     }
 
     fn here(&self, question: u64, here: &Here) -> head::Here {

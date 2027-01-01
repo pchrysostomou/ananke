@@ -24,7 +24,9 @@ pub mod file;
 pub mod founding;
 pub mod head;
 mod keep;
+pub mod lists;
 pub mod named;
+pub mod replacing;
 pub mod step;
 pub mod wire;
 
@@ -32,6 +34,7 @@ pub use disk::{Began, Disk};
 pub use file::{NodeFile, Order, Peer, Run, Standing};
 pub use founding::{Asked, Here, Packet, To, Told};
 pub use named::Named;
+pub use replacing::Replacing;
 pub use step::{Action, Configured, End, Event, Failure, State};
 pub use wire::Wire;
 
@@ -282,6 +285,42 @@ pub enum Variant {
     /// Known-buggy: a node runs on whose number has another store by now, as before D-318.
     // D-318
     OldStoreStays,
+    /// Known-buggy: a node takes the list of a member also where another store has that one's place by now.
+    // D-319
+    ListFromAnyStore,
+    /// Known-buggy: a new store has its place once one of the two others has it on its list.
+    // D-319
+    RunsAfterOneAnswer,
+    /// Known-buggy: a new store asks for its place once one of the two others has answered.
+    // D-319
+    AsksOne,
+    /// Known-buggy: the answer of a store counts whose place another one has by now.
+    // D-319
+    OldStoreAnswers,
+    /// Known-buggy: a new store is a member before its engine is marked as lost.
+    // D-319
+    MemberBeforeLost,
+    /// Known-buggy: a new store begins with an engine that is whole and has nothing.
+    // D-319
+    ReplacedOpensFresh,
+    /// Known-buggy: a node takes a new store also where it has other counts for the two others.
+    // D-319
+    TakeWithoutCompare,
+    /// Known-buggy: a node takes a second store under a count that it has given already.
+    // D-319
+    OneCountTwice,
+    /// Known-buggy: a new store is asked for and taken also where a node is not settled.
+    // D-319
+    UnsettledTakes,
+    /// Known-buggy: a node that has the new store already counts for a no while it is not settled.
+    // D-319
+    UnsettledSaysNo,
+    /// Known-buggy: a new store asks for its place on without asking whether both are still settled.
+    // D-319
+    TakesUnasked,
+    /// Known-buggy: only before its first write does a new store ask whether somebody hears the old one.
+    // D-319
+    TakesBesideTheOld,
 }
 
 impl Variant {
