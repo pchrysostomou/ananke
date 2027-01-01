@@ -3619,11 +3619,13 @@ impl<E: Environment> Task<E> {
         // a node that has left the range promises nothing of it.
         // D-251
         let (term, vote) = self.switching.hard_state(range, hard, self.range_variants);
+        // D-326
+        let young = self.on_a_reseed && self.is_young(&descriptor);
         let repair = Repair {
             term,
             vote,
             tail: Vec::new(),
-            quarantined: self.on_a_reseed && !self.is_young(&descriptor),
+            quarantined: self.on_a_reseed && !young,
             // The word belongs to the store that was told it, and this one is new (D-212).
             settled: false,
             votes_again: None,
@@ -3708,6 +3710,7 @@ impl<E: Environment> Task<E> {
         }
         // D-326
         self.switching.made_after.set(range, Vec::new());
+        self.switching.made_after.makes(range, young);
         // A split that waited, of the range's parent or of a range before it, finds the range
         // here now (D-214).
         drop(inside);

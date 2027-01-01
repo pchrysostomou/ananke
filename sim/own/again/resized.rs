@@ -169,6 +169,9 @@ struct Seen {
     /// The nodes and ranges whose log has thrown that split away.
     // D-320
     thrown_away: BTreeSet<(u64, u64)>,
+    /// Through which entry a node's log was thrown away last, by the node and the range.
+    // D-326
+    compacted: BTreeMap<(u64, u64), u64>,
     /// Where the last fence for the new store of a node lies in the log of its leader, by the range and the node.
     // D-326
     fences: BTreeMap<(u64, u64), u64>,
@@ -264,6 +267,7 @@ impl Seen {
                     self.found += usize::from(self.held.contains(&(on, *right)));
                 }
                 TraceEvent::RaftCompacted { range, through, .. } => {
+                    self.compacted.insert((on, *range), *through);
                     let split = self.split_at.get(&(on, *range));
                     if split.is_some_and(|split| split <= through) {
                         self.thrown_away.insert((on, *range));

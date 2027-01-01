@@ -103,9 +103,26 @@ struct State {
     looks: bool,
     /// The ranges whose placeholder has said what it promised.
     said: BTreeSet<RangeId>,
+    /// The ranges whose replica an install made here without a mark, on an engine that a re-seed built.
+    young: BTreeSet<RangeId>,
 }
 
 impl MadeAfter {
+    /// An install makes the replica of `range`, without a mark if it is `young`.
+    pub(crate) fn makes(&self, range: RangeId, young: bool) {
+        let mut state = lock(&self.0);
+        if young {
+            state.young.insert(range);
+        } else {
+            state.young.remove(&range);
+        }
+    }
+
+    /// Whether the replica of `range` that an install made has no mark. The core that takes it asks this.
+    pub(crate) fn is_young(&self, range: RangeId) -> bool {
+        lock(&self.0).young.contains(&range)
+    }
+
     /// What `range` keeps once its span is that of `new` and no more that of `old`, of which the replica speaks if there
     /// is one.
     pub(crate) fn after(

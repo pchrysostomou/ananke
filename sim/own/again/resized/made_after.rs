@@ -115,7 +115,11 @@ impl Stage {
             self.cuts_off(FIRST);
             self.sim.set_net(self.net.clone());
             self.until_done("the split", Seen::is_split)?;
-            return self.until("node 1 throws the split away", thrown_away);
+            self.until("node 1 throws the split away", thrown_away)?;
+            // And all that the log of node 3 ends with, or node 3 goes on by its own log and applies the split itself.
+            return self.until("node 1 throws away what node 3 has", |seen| {
+                seen.compacted.get(&(WELL, user)) > seen.ends.get(&(FIRST, user))
+            });
         }
         self.loses_its_engine(FIRST, "the first loss")?;
         self.until("the first node's votes", Seen::all_vote)?;
@@ -192,6 +196,8 @@ pub struct Report {
     pub late: Option<&'static str>,
     /// Whether the run came as far as node 3 hearing the others again.
     pub came: bool,
+    /// Whether the meta range was told of the right half before node 3 heard the others again, and at all.
+    pub named: [bool; 2],
     /// Whether node 3 gave the right half a mark.
     pub marked: bool,
     /// The ranges that stand still since node 3 hears the others again, each with how many nodes vote there.
@@ -264,6 +270,15 @@ pub fn run(seed: u64, course: Course, bug: Option<RangeVariant>) -> Report {
         right: right.map(|right| (right, [1, 2, 3].map(|node| stands(node, right)))),
         late,
         came: back.is_some(),
+        named: [back.unwrap_or_default(), records.len()].map(|to| {
+            let names = |record: &TraceRecord| match &record.event {
+                TraceEvent::MetaApplied { descriptors, .. } => {
+                    descriptors.iter().any(|of| Some(of.range) == right)
+                }
+                _ => false,
+            };
+            records[..to].iter().any(names)
+        }),
         marked: records.iter().any(|record| {
             let of = |range| right.is_some_and(|right| right == range);
             matches!(record.event, TraceEvent::RaftReseeded { server: FIRST, range } if of(range))
@@ -304,8 +319,8 @@ impl Report {
     #[must_use]
     pub fn figures(&self) -> String {
         format!(
-            "seed {}, {:?}, late: {:?}, still: {:?}, marked: {}, the right half: {:?}",
-            self.seed, self.course, self.late, self.still, self.marked, self.right
+            "seed {}, {:?}, late: {:?}, still: {:?}, marked: {}, in meta: {:?}, the right half: {:?}",
+            self.seed, self.course, self.late, self.still, self.marked, self.named, self.right
         )
     }
 
