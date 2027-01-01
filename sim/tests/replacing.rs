@@ -12,6 +12,58 @@ const BROKEN: u64 = 60;
 /// How many seeds are said at most where a course is red.
 const SAID: usize = 12;
 
+/// How often the first course has come to each of its steps on 1,000 seeds (run 53071116586).
+const COURSE: [(&str, u64); 11] = [
+    ("a range is cut in two", 1000),
+    ("the first has its place", 1000),
+    ("a leader starts anew beside it", 500),
+    ("the first is settled", 1000),
+    ("the first starts anew", 500),
+    ("the second order waits for the first store", 1000),
+    ("the second has its place", 1000),
+    ("the second is settled", 1000),
+    ("each range goes on without a third", 1000),
+    ("writes", 5_047_842),
+    ("reads", 5_047_470),
+];
+
+/// The same of the second course, and what it has beside the steps of the first.
+const CRASHES: [(&str, u64); 16] = [
+    ("the power goes at S2", 200),
+    ("the power goes at S2, and the write is there", 60),
+    ("the power goes at S2, and the write is not there", 140),
+    ("the power goes at S4", 400),
+    ("the power goes at S4, and the write is there", 90),
+    ("the power goes at S4, and the write is not there", 310),
+    ("the power goes at S5", 200),
+    ("the power goes at S5, and the mark is there", 60),
+    ("the power goes at S5, and the mark is not there", 140),
+    ("the power goes at S6", 200),
+    ("the power goes at S6, and the write is there", 20),
+    ("the power goes at S6, and the write is not there", 180),
+    ("nobody types it again", 420),
+    (
+        "the second order waits while the first store is cut off",
+        500,
+    ),
+    ("writes", 4_008_660),
+    ("reads", 4_008_220),
+];
+
+/// Asks that a course came to each step of `shown` at least half as often as that says, by the number of seeds.
+fn came(steps: &Steps, shown: &[(&str, u64)]) {
+    let times = |step| steps.get(step).copied().unwrap_or_default() as u64;
+    let seldom: Vec<_> = shown
+        .iter()
+        .map(|&(step, of)| (step, times(step), seeds() * of / 2000))
+        .filter(|(_, times, least)| times < least)
+        .collect();
+    assert!(
+        seldom.is_empty(),
+        "the course comes too seldom to a step, which is said with its times and the least: {seldom:?}"
+    );
+}
+
 /// Runs `course` on every seed, and gives how often it came to each of its steps.
 fn sweeps(course: impl Fn(u64) -> Result<Steps, String> + Sync + Send) -> Steps {
     let runs = sweep(seeds(), course);
@@ -54,21 +106,19 @@ fn is_caught(course: impl Fn(u64) -> Result<Steps, String> + Sync + Send, words:
     assert!(times > 0, "no seed of {all} sees that {words:?}");
 }
 
-/// Each step has to come on some seed, or the course asks nothing of it.
+/// Each step has to come often enough, or the course asks nothing of it.
 #[test]
 fn two_lost_nodes_are_replaced_one_after_the_other() {
     let steps = sweeps(|seed| course(seed, Variant::Correct));
-    let some = ["a leader starts anew beside it", "the first starts anew"];
-    assert!(
-        seeds() < 4 || some.iter().all(|step| steps.contains_key(step)),
-        "the course never comes to one of {some:?}"
-    );
+    came(&steps, &COURSE);
 }
 
 /// The same, and while the first of the two is replaced a machine loses its power at one of the writes.
 #[test]
 fn a_node_is_replaced_over_a_crash_at_each_of_its_writes() {
-    sweeps(|seed| crashes(seed, Variant::Correct));
+    let steps = sweeps(|seed| crashes(seed, Variant::Correct));
+    came(&steps, &COURSE[..9]);
+    came(&steps, &CRASHES);
 }
 
 /// A node says that it has the new store before that is on its disk. So the store has its place while one list is

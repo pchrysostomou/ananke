@@ -419,6 +419,15 @@ impl Place {
         }
     }
 
+    fn step(self) -> &'static str {
+        match self {
+            Self::Orders => "the power goes at S2",
+            Self::Takes(_) => "the power goes at S4",
+            Self::Marks => "the power goes at S5",
+            Self::Joins => "the power goes at S6",
+        }
+    }
+
     fn says(self, there: bool) -> &'static str {
         match (self, there) {
             (Self::Orders, true) => "the power goes at S2, and the write is there",
@@ -594,6 +603,7 @@ fn runs(seed: u64, rules: Variant, crashes: bool) -> Result<Steps, String> {
         let id = place.at(first);
         let found = it.finds(id, wait);
         let there = found.is_some_and(|found| place.is_in(&found, first, lost));
+        *steps.entry(place.step()).or_default() += 1;
         *steps.entry(place.says(there)).or_default() += 1;
         let blank = place == Place::Orders && !there;
         let typed = blank || (seed / 5).is_multiple_of(2);
@@ -639,6 +649,12 @@ fn runs(seed: u64, rules: Variant, crashes: bool) -> Result<Steps, String> {
     if anew && crashes {
         // Longer than the ten seconds in which nobody may hear the lost store.
         it.cluster.sim.run_for(Duration::from_secs(15));
+        let waits = !it.cluster.sim.trace_from(mark).iter().any(
+            |record| matches!(record.event, TraceEvent::NodeWritten { node, .. } if node == second),
+        );
+        *steps
+            .entry("the second order waits while the first store is cut off")
+            .or_default() += usize::from(waits);
         it.cluster.sim.heal();
     }
     if comes(&mut it.cluster.sim, mark, has_its_place(second)).is_none() {
