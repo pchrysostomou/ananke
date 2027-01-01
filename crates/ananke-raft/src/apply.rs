@@ -694,6 +694,13 @@ impl Command {
         encoded.first() == Some(&18)
     }
 
+    /// Whether `encoded` is a [`Split`](Self::Split). Its first byte tells, as for a merge.
+    // D-320: a node looks for a split in what its logs hold and it has not applied.
+    #[must_use]
+    pub fn encodes_split(encoded: &[u8]) -> bool {
+        encoded.first() == Some(&9)
+    }
+
     /// Parses a command.
     ///
     /// # Errors

@@ -47,6 +47,8 @@ pub(super) fn level(event: &TraceEvent) -> Level {
         // Who the node is, or what it waits for (D-306).
         | TraceEvent::NodeIs { .. }
         | TraceEvent::NodeWaits { .. }
+        // Whether another node's disk may be replaced now (D-320).
+        | TraceEvent::NodeUnsettled { loud: true, .. }
         | TraceEvent::PeerReached { .. }
         | TraceEvent::RaftLeader { .. }
         | TraceEvent::RaftReseedSettled { .. }
@@ -156,6 +158,15 @@ pub(super) fn words(event: &TraceEvent) -> Option<String> {
             "node {of} has another store by what {at} says: its store number {count} is {store:016x}, and here \
              its store number {kept_count} is {kept:016x}"
         )),
+        TraceEvent::NodeUnsettled {
+            node,
+            ranges: Some(ranges),
+            ..
+        } => Some(match ranges {
+            0 => format!("node {node} is settled"),
+            1 => format!("node {node} waits for its word in 1 range"),
+            _ => format!("node {node} waits for its word in {ranges} ranges"),
+        }),
         _ => None,
     }
 }
@@ -386,6 +397,42 @@ mod tests {
              000000000000002a, and here its store number 4 is 000000000000001b",
             "WARN NodeTwoStores { node: 2, of: 3, at: 10.0.0.1:7101, count: 5, store: 42, \
              kept_count: 4, kept: 27 }",
+        ];
+        assert_eq!(*lines.lock().expect("the lines"), expected);
+    }
+
+    #[test]
+    fn whether_a_node_is_settled_is_told_in_words() {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&lines);
+        let say = move |level: Level, text: &str| {
+            let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+            kept.push(format!("{level} {text}"));
+        };
+        let most = Level::INFO;
+        tracing::subscriber::with_default(Log { most, say }, || {
+            RealEnv::run(|env| async move {
+                let said = [
+                    (Some(41), true),
+                    (Some(40), false),
+                    (None, false),
+                    (Some(1), true),
+                    (Some(0), true),
+                ];
+                for (at, (ranges, loud)) in said.into_iter().enumerate() {
+                    let node = 3;
+                    let event = TraceEvent::NodeUnsettled { node, ranges, loud };
+                    env.trace_at(Instant::from_nanos(at as u64 + 1), event);
+                }
+            });
+        });
+        let expected = [
+            "INFO node 3 waits for its word in 41 ranges",
+            "INFO NodeUnsettled { node: 3, ranges: Some(41), loud: true }",
+            "INFO node 3 waits for its word in 1 range",
+            "INFO NodeUnsettled { node: 3, ranges: Some(1), loud: true }",
+            "INFO node 3 is settled",
+            "INFO NodeUnsettled { node: 3, ranges: Some(0), loud: true }",
         ];
         assert_eq!(*lines.lock().expect("the lines"), expected);
     }

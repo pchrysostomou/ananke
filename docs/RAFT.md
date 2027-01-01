@@ -144,6 +144,8 @@ does not count, unless that one has been silent for twice the minimum election t
 without a store: a server that is gone, or has no store, does not hold up the change that takes
 it out. What such a change waits for is below (D-317). So a leader whose follower has just
 lost a store that voted loses its office if no other majority answers it.
+[VOTES_AFTER_A_LOSS.md](VOTES_AFTER_A_LOSS.md) has the rule by itself, the proof that it is safe,
+and what goes wrong without each of its parts.
 
 *The word keeps an index* (D-316): the one at which the store's own log ended as the word came. It is
 stored in the batch of the word, and it does not lie before the fence, since the store holds that by

@@ -24,7 +24,9 @@ pub mod file;
 pub mod founding;
 pub mod head;
 mod keep;
+pub mod lists;
 pub mod named;
+pub mod replacing;
 pub mod step;
 pub mod wire;
 
@@ -32,6 +34,7 @@ pub use disk::{Began, Disk};
 pub use file::{NodeFile, Order, Peer, Run, Standing};
 pub use founding::{Asked, Here, Packet, To, Told};
 pub use named::Named;
+pub use replacing::Replacing;
 pub use step::{Action, Configured, End, Event, Failure, State};
 pub use wire::Wire;
 
@@ -270,11 +273,13 @@ pub enum Variant {
     // D-314
     ListFromAnyHere,
     /// Known-buggy: any answer ends the asking, also one by another list. Who gave it may not have the
-    /// asker's store on file.
-    // D-314
+    /// asker's store on file. This node asks nobody for the count of its ranges either: both others would hear it by
+    /// those questions, whatever ends the asking, and nobody would see the fault.
+    // D-314, D-320
     AnyAnswerEnds,
-    /// Known-buggy: a node answers who asks from a new address before that address is on its disk.
-    // D-314
+    /// Known-buggy: a node answers who asks from a new address before that address is on its disk. It asks nobody for
+    /// the count of its ranges either, since those questions would hide the fault as with [`Self::AnyAnswerEnds`].
+    // D-314, D-320
     AnswersBeforeKept,
     /// Known-buggy: every order that has begun on a disk is taken for a founding, as before D-318.
     // D-318
@@ -282,6 +287,56 @@ pub enum Variant {
     /// Known-buggy: a node runs on whose number has another store by now, as before D-318.
     // D-318
     OldStoreStays,
+    /// Known-buggy: a node takes the list of a member also where another store has that one's place by now.
+    // D-319
+    ListFromAnyStore,
+    /// Known-buggy: a new store has its place once one of the two others has it on its list.
+    // D-319
+    RunsAfterOneAnswer,
+    /// Known-buggy: a new store asks for its place once one of the two others has answered.
+    // D-319
+    AsksOne,
+    /// Known-buggy: the answer of a store counts whose place another one has by now.
+    // D-319
+    OldStoreAnswers,
+    /// Known-buggy: a new store is a member before its engine is marked as lost.
+    // D-319
+    MemberBeforeLost,
+    /// Known-buggy: a new store begins with an engine that is whole and has nothing.
+    // D-319
+    ReplacedOpensFresh,
+    /// Known-buggy: a node takes a new store also where it has other counts for the two others.
+    // D-319
+    TakeWithoutCompare,
+    /// Known-buggy: a node takes a second store under a count that it has given already.
+    // D-319
+    OneCountTwice,
+    /// Known-buggy: a new store is asked for and taken also where a node is not settled.
+    // D-319
+    UnsettledTakes,
+    /// Known-buggy: a node that has the new store already counts for a no while it is not settled.
+    // D-319
+    UnsettledSaysNo,
+    /// Known-buggy: a new store asks for its place on without asking whether both are still settled.
+    // D-319
+    TakesUnasked,
+    /// Known-buggy: only before its first write does a new store ask whether somebody hears the old one.
+    // D-319
+    TakesBesideTheOld,
+    /// Known-buggy: a rebuilt node counts its own replicas alone, and asks nobody which ranges it lacks.
+    // D-320
+    RangeNotComeIsSettled,
+    /// Known-buggy: a rebuilt node that does not know in how many ranges it is not settled says 0.
+    // D-320
+    UnknownIsSettled,
+    /// Known-buggy: a rebuilt node answers whoever asks with the number that it has, and not only with one for which it
+    /// asked the others after that question.
+    // D-320
+    NumberAtHandAnswers,
+    /// A rebuilt node asks nobody which ranges it lacks, and never knows in how many it is not settled. Everything else
+    /// goes by the rules. So a test sees what they do without those questions, which both others hear.
+    // D-320
+    CountAsksNobody,
 }
 
 impl Variant {
@@ -294,5 +349,16 @@ impl Variant {
             Variant::MarkerSumNotCompared => MarkerVariant::SumNotCompared,
             _ => MarkerVariant::Correct,
         }
+    }
+
+    /// Whether a rebuilt node asks the others which ranges it lacks. By those questions they hear it every two seconds.
+    // D-320
+    pub(crate) fn asks_for_the_count(self) -> bool {
+        let silent = [
+            Variant::CountAsksNobody,
+            Variant::AnyAnswerEnds,
+            Variant::AnswersBeforeKept,
+        ];
+        !silent.contains(&self)
     }
 }

@@ -3,6 +3,8 @@ use ananke_raft::apply::Command;
 use ananke_raft::client::Request;
 
 use super::*;
+use crate::identity::head::{No, Take};
+use crate::identity::replacing::{self, Answer};
 use crate::identity::{NodeFile, Order, Peer, Run};
 use crate::range::RangeId;
 
@@ -1222,4 +1224,314 @@ fn an_old_store_at_the_place_of_the_new_one_is_not_taken_for_it() {
     assert_eq!(book.judge(place(3), &new, &list, now), Verdict::Done);
     assert_eq!(book.whither(three), (place(3), Some(203)), "it is heard");
     assert!(!asked(&mut book, 2), "and asked for no more");
+}
+
+/// What a node says on the wire of whether it is settled is what its server said last, and nothing before that.
+// D-320
+#[test]
+fn a_node_says_in_how_many_ranges_it_is_not_settled() {
+    for (rules, unknown) in [
+        (Variant::Correct, None),
+        (Variant::UnknownIsSettled, Some(0)),
+    ] {
+        let mut book = Book::new(is(Standing::Member, rules), 5);
+        let said = |book: &Book| {
+            let here = book.here(5, CLUSTER, Instant::ZERO).encode();
+            Here::decode(&here).expect("it reads").unsettled
+        };
+        assert_eq!(said(&book), None, "nobody has counted");
+        for (counted, expected) in [(Some(41), Some(41)), (None, unknown), (Some(0), Some(0))] {
+            book.counts(counted.map(|ranges| (ranges, None)), Instant::ZERO);
+            assert_eq!(said(&book), expected, "{rules:?}, {counted:?}");
+        }
+    }
+}
+
+/// The log has a line of the first number, then of another one a minute later at the soonest, and of 0 at once, but
+/// not twice in a row. The trace has each change.
+// D-320
+#[test]
+fn the_log_says_once_a_minute_in_how_many_ranges_a_node_is_not_settled() {
+    let mut book = Book::new(is(Standing::Member, Variant::Correct), 5);
+    let quiet = |ranges| Some((ranges, false));
+    let loud = |ranges| Some((Some(ranges), true));
+    for (second, ranges, expected) in [
+        (0, None, None),
+        (1, Some(41), loud(41)),
+        (2, Some(41), None),
+        (3, Some(40), quiet(Some(40))),
+        (60, Some(39), quiet(Some(39))),
+        (61, Some(39), loud(39)),
+        (62, Some(0), loud(0)),
+        (63, None, quiet(None)),
+        (64, Some(0), quiet(Some(0))),
+        (65, Some(2), quiet(Some(2))),
+        (66, Some(0), quiet(Some(0))),
+        (122, Some(2), loud(2)),
+    ] {
+        let now = Instant::ZERO + Duration::from_secs(second);
+        let counted = ranges.map(|ranges| (ranges, None));
+        assert_eq!(book.counts(counted, now), expected, "second {second}");
+    }
+}
+
+/// Whoever asks `book` by `question` at `now` hears in how many ranges the node is not settled.
+// D-320
+fn hears_of(book: &mut Book, question: u64, now: Instant) -> Option<u32> {
+    let head = Head {
+        kind: Kind::Ask,
+        ..client(CLUSTER)
+    };
+    let answer = book.judge(place(9), &head, &ask(question), now);
+    let Verdict::Answer(Kind::Here, _, here) = answer else {
+        panic!("no answer: {answer:?}");
+    };
+    let here = Here::decode(&here).expect("it reads");
+    assert_eq!(here.question, question);
+    here.unsettled
+}
+
+/// A number counts for a question once every answer in it is one to a round that began after that question had come for
+/// the first time. A question that was forgotten is a new one, and so is each after a start.
+// D-320
+#[test]
+fn a_number_counts_for_a_question_only_where_the_others_were_asked_after_it() {
+    let now = Instant::ZERO;
+    let until = now + Duration::from_secs(60);
+    let rests = |round| Some((0, Some(Rests { round, until })));
+    let mut book = Book::new(is(Standing::Member, Variant::Correct), 5);
+    book.round = 2;
+    book.counts(rests(2), now);
+    assert_eq!(
+        hears_of(&mut book, 7, now),
+        None,
+        "it comes for the first time"
+    );
+    book.round = 3;
+    assert_eq!(
+        hears_of(&mut book, 7, now),
+        None,
+        "the others are asked, and nobody has counted"
+    );
+    // The answer is a late one to the round before, or the other node's is still that of the round before.
+    book.counts(rests(2), now);
+    assert_eq!(
+        hears_of(&mut book, 7, now),
+        None,
+        "an answer to the round before"
+    );
+    book.counts(rests(3), now);
+    assert_eq!(
+        hears_of(&mut book, 7, now),
+        Some(0),
+        "all were asked behind it"
+    );
+    assert_eq!(
+        hears_of(&mut book, 8, now),
+        None,
+        "another question comes behind that round"
+    );
+
+    // Eight questions are kept, those that came last.
+    let come = |book: &mut Book, others: std::ops::Range<u64>| {
+        for other in others {
+            assert_eq!(hears_of(book, other, now), None, "question {other}");
+        }
+    };
+    come(&mut book, 11..17);
+    assert_eq!(
+        hears_of(&mut book, 7, now),
+        Some(0),
+        "it is kept beside seven others"
+    );
+    come(&mut book, 21..28);
+    assert_eq!(
+        hears_of(&mut book, 7, now),
+        Some(0),
+        "it came again before the last seven"
+    );
+    come(&mut book, 31..39);
+    assert_eq!(
+        hears_of(&mut book, 7, now),
+        None,
+        "it was forgotten, and is a new one"
+    );
+
+    // The node starts anew. It knows no question of before, and one that comes before its first round counts from there.
+    let mut book = Book::new(is(Standing::Member, Variant::Correct), 5);
+    assert_eq!(
+        hears_of(&mut book, 7, now),
+        None,
+        "nobody has counted since the start"
+    );
+    book.round = 1;
+    book.counts(rests(1), now);
+    assert_eq!(
+        hears_of(&mut book, 7, now),
+        Some(0),
+        "the first round after the start"
+    );
+
+    // A node whose engine was never rebuilt needs no answer. Whoever asks for the first time hears its number at once.
+    book.counts(Some((0, None)), now);
+    assert_eq!(
+        hears_of(&mut book, 9, now),
+        Some(0),
+        "a number that rests on no answer"
+    );
+}
+
+/// A number ends with the five seconds of the oldest answer in it, where the server has not counted anew by then too.
+// D-320
+#[test]
+fn a_number_is_not_given_any_more_once_its_oldest_answer_is_too_old() {
+    let at = |millis| Instant::ZERO + Duration::from_millis(millis);
+    let mut book = Book::new(is(Standing::Member, Variant::Correct), 5);
+    assert_eq!(hears_of(&mut book, 7, at(0)), None);
+    let rests = Rests {
+        round: 1,
+        until: at(5_000),
+    };
+    book.round = 1;
+    book.counts(Some((0, Some(rests))), at(100));
+    assert_eq!(hears_of(&mut book, 7, at(4_999)), Some(0), "it holds");
+    assert_eq!(
+        hears_of(&mut book, 7, at(5_000)),
+        None,
+        "its five seconds are over"
+    );
+}
+
+/// Node `node` with its store on file, and with `two` and `three` as the places of nodes 2 and 3.
+fn listing(node: u64, rules: Variant, two: (u64, u64), three: (u64, u64)) -> Book {
+    let mut who = is(Standing::Member, rules);
+    for (id, place) in [(2, two), (3, three)] {
+        let peer = who.node.peers.get_mut(&id).expect("on the list");
+        (peer.count, peer.store) = place;
+    }
+    let peer = &who.node.peers[&node];
+    (who.node.count, who.node.store) = (peer.count, peer.store);
+    who.node.node = node;
+    Book::new(who, 5)
+}
+
+/// The places of nodes 2 and 3 as `node` has them.
+fn two_and_three(node: &NodeFile) -> [(u64, u64); 2] {
+    [2, 3].map(|id| (node.peers[&id].count, node.peers[&id].store))
+}
+
+/// `one` asks where `by` runs, which answers with its list. Gives what goes into `NODE` of `one` by then.
+fn told_by(one: &mut Book, by: &Book) -> Option<[(u64, u64); 2]> {
+    let at = place(by.is.node.node);
+    let question = one.asks_at(at, Instant::ZERO).expect("asked");
+    let (head, list) = (by.head(Kind::Here, 101), answers(by, question));
+    assert_eq!(one.judge(at, &head, &list, Instant::ZERO), Verdict::Done);
+    one.unwritten().map(|node| two_and_three(&node))
+}
+
+const OLD_TWO: (u64, u64) = (1, 102);
+const NEW_TWO: (u64, u64) = (2, 202);
+const OLD_THREE: (u64, u64) = (1, 103);
+const NEW_THREE: (u64, u64) = (2, 203);
+
+/// Two orders, and no disk was lost. Node 3 is not heard for a while, and its new store lands at node 2. Then
+/// node 2 is not heard, and its own new store lands at node 1, by node 1 and the old node 3. Node 1 refuses the
+/// new store of node 3, and the old node 2, which has it, answers a question of node 1. With that list node 1
+/// would be alone beside two stores that have nothing.
+// D-319
+#[test]
+fn a_store_that_is_out_does_not_bring_what_the_node_has_refused() {
+    let lands = |book: &mut Book, node: u64, (count, store): (u64, u64)| {
+        let mut counts = [1; 3];
+        counts[usize::try_from(node).expect("small") - 1] = short(count);
+        let head = Head {
+            store,
+            counts,
+            ..from(node, Kind::Take, 0)
+        };
+        let take = Take {
+            question: 1,
+            gone: false,
+        };
+        let (file, waiting) = (book.is.node.clone(), book.joined.clone());
+        let rules = Variant::Correct;
+        let answer = replacing::asked(&file, &waiting, Some(0), "-", &head, &take, rules);
+        if let Answer::Writes(file) = &answer {
+            book.wrote(file.clone());
+        }
+        answer
+    };
+    for (rules, brings) in [
+        (Variant::Correct, None),
+        (Variant::ListFromAnyStore, Some([NEW_TWO, NEW_THREE])),
+    ] {
+        let mut one = listing(1, rules, OLD_TWO, OLD_THREE);
+        let mut two = listing(2, rules, OLD_TWO, OLD_THREE);
+        lands(&mut two, 3, NEW_THREE);
+        assert_eq!(two_and_three(&two.is.node), [OLD_TWO, NEW_THREE]);
+        lands(&mut one, 2, NEW_TWO);
+        assert_eq!(two_and_three(&one.is.node), [NEW_TWO, OLD_THREE]);
+        let no = Answer::Refuses(No::AnotherList);
+        assert_eq!(lands(&mut one, 3, NEW_THREE), no, "it refuses the other");
+        assert_eq!(
+            told_by(&mut one, &two),
+            brings,
+            "{rules:?}: what the list of a store that is out brings"
+        );
+    }
+}
+
+/// Of the giver's place the highest count speaks: that on file, one that waits for its write, or the one in the
+/// list itself.
+// D-319
+#[test]
+fn a_list_counts_where_its_giver_stands_on_the_joined_one() {
+    let old = listing(2, Variant::Correct, OLD_TWO, NEW_THREE);
+    // Node 3 has told of the new node 2, and that is not written yet when the old one answers.
+    let mut one = listing(1, Variant::Correct, OLD_TWO, OLD_THREE);
+    let three = listing(3, Variant::Correct, NEW_TWO, OLD_THREE);
+    let waits = Some([NEW_TWO, OLD_THREE]);
+    assert_eq!(told_by(&mut one, &three), waits, "node 3 is on file");
+    assert_eq!(
+        told_by(&mut one, &old),
+        waits,
+        "the old node 2 is out by what waits for its write"
+    );
+    // A node with an older list takes the newer one from a store that it did not know.
+    let mut one = listing(1, Variant::Correct, OLD_TWO, OLD_THREE);
+    let new = listing(2, Variant::Correct, NEW_TWO, NEW_THREE);
+    assert_eq!(
+        told_by(&mut one, &new),
+        Some([NEW_TWO, NEW_THREE]),
+        "a new store says itself that it is one"
+    );
+    // Two stores under one count: the one on file stays, and the log tells of the other.
+    let mut one = listing(1, Variant::Correct, NEW_TWO, OLD_THREE);
+    let second = listing(2, Variant::Correct, (2, 212), NEW_THREE);
+    assert_eq!(told_by(&mut one, &second), None, "not the one on file");
+    let told = one.two_stores.iter().map(|it| (it.of, it.told, it.keeps));
+    assert_eq!(told.collect::<Vec<_>>(), [(2, (2, 212), NEW_TWO)]);
+}
+
+/// A version that does not know how a store is replaced drops both packets, as a member and before it is one.
+// D-319
+#[test]
+fn a_node_that_cannot_replace_drops_a_take_and_the_no_to_it() {
+    let begins = Standing::Joining(Order::Init);
+    for standing in [Standing::Member, begins] {
+        for kind in [Kind::Take, Kind::Refused] {
+            let is = is(standing, Variant::Correct);
+            let verdict = judged(
+                is,
+                place(3),
+                from(3, kind, 101),
+                &Bytes::from_static(&[1; 13]),
+            );
+            assert_eq!(
+                verdict,
+                Verdict::Drop(Why::NotYet),
+                "{standing:?}, {kind:?}"
+            );
+        }
+    }
 }

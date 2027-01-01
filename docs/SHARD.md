@@ -19,8 +19,9 @@ precondition at apply, where every replica sees the same state. RAFT.md's own
 assumption, a disk honest about `fsync`, holds for every group, and the sweeps keep
 `p_durable = 1` for the same reason (D-026).
 
-**What this document does not inherit.** Phase 2 is released: tagged `v0.3.0` on
-0d30df5, with `ananke-raft` published at 0.3.0 (D-011; BOOTSTRAP_PROMPT.md:209-212).
+**What this document does not inherit.** Phase 2 has ended: tagged `v0.3.0` on
+0d30df5, with `ananke-raft` at 0.3.0 (D-011). 0.3.0 has only the tag and was never on
+crates.io (D-322).
 Checking RAFT.md against the tree found three places where it describes what the code
 lacks. RAFT.md §4 describes `Scan(range)` and a scan
 check; `ClientOp` has `Put`, `Get`, `Delete` and `Cas` only
@@ -4336,8 +4337,8 @@ to #47 record what an answer does not accept silently or leaves for later.
 0d30df5). The first Phase 3 commit corrects RAFT.md where it describes what the code
 lacks (`Scan`, `VoteBeforePersist`, `ApplyNotAtomicWithIndex`, the frame's field order
 `kind | from | term`, `src/read.rs`), with forward pointers as D-048 did, and SHARD.md's
-stale "not tagged / unpublished" lines. Reason: Phase 2 was tagged and `ananke-raft`
-published at 0.3.0 on 2026-09-14 (BOOTSTRAP_PROMPT.md:209-212), so only the drift, which
+stale "not tagged / unpublished" lines. Reason: Phase 2 was tagged on
+2026-09-15, with `ananke-raft` at 0.3.0 (never published, D-322), so only the drift, which
 has no entry, remains before code relies on RAFT.md. SHARD.md's stale lines were
 corrected with the approval (the preamble).
 

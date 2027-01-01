@@ -44,7 +44,7 @@
 //! each address and reason ([`TraceEvent::NodeDrops`]).
 // D-308, D-311, D-314, D-318
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroU64;
@@ -60,7 +60,7 @@ use ananke_raft::types::ServerId;
 use bytes::Bytes;
 
 use super::head::{self, HEAD_LEN, Head, Here, Is, Kind, Listed, Read, ask, asked};
-use super::{Identity, NodeFile, Peer, Run, Standing, Told, Variant};
+use super::{Identity, NodeFile, Peer, Run, Standing, Told, Variant, lists};
 use crate::client::{RANGED_RESPONSE_TAG, RangedRequest, RangedResponse};
 use crate::server::lock;
 
@@ -173,6 +173,21 @@ pub enum Verdict {
     Done,
 }
 
+/// How many questions who is there a node keeps. Whoever asks repeats its question each second, and few ask at a time.
+/// One that is forgotten is a new one when it comes again.
+// D-320
+const QUESTIONS: usize = 8;
+
+/// What a number of ranges in which a node is not settled rests on, where the others have answered for it.
+// D-320
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Rests {
+    /// The round in which this node asked for the oldest of these answers.
+    pub(crate) round: u64,
+    /// Until when the number holds.
+    pub(crate) until: Instant,
+}
+
 /// What a node knows of itself and of the others, and what it goes by with each packet.
 #[derive(Debug)]
 pub struct Book {
@@ -216,6 +231,18 @@ pub struct Book {
     /// How many stores this node's number has had by now, where another disk has its place.
     // D-318
     replaced: Option<u64>,
+    /// In how many ranges the node is not settled, as its server last said, and `None` while nobody knows. A number that
+    /// rests on no answer is one of a node that needs none, and holds for each question.
+    // D-320
+    unsettled: Option<(u32, Option<Rests>)>,
+    /// The last round in which the node asked the others for that number.
+    // D-320
+    round: u64,
+    /// The last questions who is there, each with that round as it first came.
+    // D-320
+    came: VecDeque<(u64, u64)>,
+    /// What the log last said of that number, and when.
+    unsettled_line: Option<(Instant, u32)>,
     /// Whether the node has ended ([`Named::ends`]).
     // D-311
     ended: bool,
@@ -324,6 +351,10 @@ impl Book {
             two_stores: Vec::new(),
             said_two: BTreeSet::new(),
             replaced: None,
+            unsettled: None,
+            round: 0,
+            came: VecDeque::new(),
+            unsettled_line: None,
             ended: false,
         }
     }
@@ -425,51 +456,23 @@ impl Book {
         listed.or(beyond) == Some(head.store)
     }
 
-    /// Joins the list of the member that sent `head`, node by node by the higher count. One that says that another
-    /// store has this node's own number is not taken: where the store on file for its sender says so, this node
-    /// has been replaced (D-318). Two stores under one count are never made, so nothing changes there.
-    // D-314
+    /// Joins the list of the member that sent `head`, as [`lists::brings`] says.
+    // D-314, D-318, D-319
     fn joins(&mut self, at: SocketAddr, head: &Head, here: &Here) {
-        let (own, lower) = (self.is.node.node, self.is.rules == Variant::LowerCountWins);
-        let mut newer = Vec::new();
-        for other in &here.list {
-            let Some(peer) = self
-                .is
-                .node
-                .peers
-                .get(&other.node)
-                // `NODE` cannot say a store 0.
-                .filter(|_| other.count > 0 && other.store != 0)
-            else {
-                continue;
-            };
-            let (told, keeps) = (
-                (u64::from(other.count), other.store),
-                (peer.count, peer.store),
-            );
-            let replaced = other.node == own && told.0 > keeps.0;
-            if replaced || told.0 == keeps.0 && told.1 != keeps.1 {
-                self.tells_two(TwoStores {
-                    of: other.node,
-                    at,
-                    told,
-                    keeps,
-                });
-            }
-            if replaced {
-                // D-318: a stranger's word is not enough, and no equal count is.
-                let on_file = self.listed(head.node).map(|(_, store)| store) == Some(head.store);
-                let ends = on_file && told.1 != keeps.1;
-                if ends && self.is.rules != Variant::OldStoreStays {
-                    (self.replaced, self.woken) = (Some(told.0), true);
-                }
-                return;
-            }
-            if other.node != own && (told.0 > keeps.0 || lower && told.0 < keeps.0) {
-                newer.push((other.node, told));
-            }
+        let (own, file) = (self.is.node.node, lists::places(&self.is.node));
+        let brings = lists::brings(own, &file, &self.joined, head, here, self.is.rules);
+        for (of, told, keeps) in brings.two {
+            self.tells_two(TwoStores {
+                of,
+                at,
+                told,
+                keeps,
+            });
         }
-        for (id, told) in newer {
+        if brings.ends.is_some() {
+            (self.replaced, self.woken) = (brings.ends, true);
+        }
+        for (id, told) in brings.newer {
             let known = self.joined.get(&id).map_or(0, |(count, _)| *count);
             if told.0 > known {
                 self.joined.insert(id, told);
@@ -757,10 +760,58 @@ impl Book {
             reads: head::FORM,
             given_up: of != 0 && node.gave_up.contains(&of),
             founding: node.founding,
-            // Nobody counts them yet.
-            unsettled: None,
+            unsettled: self.says(question, now),
             list,
         }
+    }
+
+    /// Keeps of `question` in which round of its own this node was as that one first came.
+    // D-320
+    fn comes(&mut self, question: u64) {
+        let known = self.came.iter().position(|(number, _)| *number == question);
+        let first = known.and_then(|at| self.came.remove(at));
+        if self.came.len() >= QUESTIONS {
+            self.came.pop_front();
+        }
+        self.came.push_back(first.unwrap_or((question, self.round)));
+    }
+
+    /// In how many ranges the node is not settled, for whoever asks by `question`. A number that rests on answers counts
+    /// for that one only where this node asked for each of them after the question had come, and only as long as it
+    /// holds. So whoever hears a number knows that nothing in it is older than its question, whatever the clocks say.
+    // D-320
+    fn says(&self, question: u64, now: Instant) -> Option<u32> {
+        let (ranges, rests) = self.unsettled?;
+        let came = self.came.iter().find(|(number, _)| *number == question);
+        let came = came.map_or(self.round, |(_, round)| *round);
+        let at_hand = self.is.rules == Variant::NumberAtHandAnswers;
+        let counts = |rests: Rests| (rests.round > came || at_hand) && now < rests.until;
+        rests.is_none_or(counts).then_some(ranges)
+    }
+
+    /// Takes the number of the ranges in which the node is not settled, with what it rests on. Gives it with whether the
+    /// log says it, where it is another one than before or the log has not said it yet and does now.
+    // D-320
+    fn counts(
+        &mut self,
+        counted: Option<(u32, Option<Rests>)>,
+        now: Instant,
+    ) -> Option<(Option<u32>, bool)> {
+        let unknown = (self.is.rules == Variant::UnknownIsSettled).then_some((0, None));
+        let counted = counted.or(unknown);
+        let ranges = counted.map(|(ranges, _)| ranges);
+        let changed = self.unsettled.map(|(ranges, _)| ranges) != ranges;
+        self.unsettled = counted;
+        let line = self.unsettled_line;
+        let loud = ranges.is_some_and(|ranges| match line {
+            None => true,
+            Some((_, last)) if ranges == 0 => last != 0,
+            Some((at, last)) => last != ranges && now.duration_since(at) >= SAID,
+        });
+        if let Some(ranges) = ranges.filter(|_| loud) {
+            self.unsettled_line = Some((now, ranges));
+        }
+        (changed || loud).then_some((ranges, loud))
     }
 
     /// What the node does with the packet of `head` and `body` that came from `at`.
@@ -794,6 +845,7 @@ impl Book {
             if !member {
                 return Verdict::Take(at);
             }
+            self.comes(question);
             let here = self.here(question, head.cluster, now);
             // D-311: who asks is where the question comes from, as with every other packet.
             if head.cluster == cluster && self.is.rules != Variant::AskMovesNothing {
@@ -1026,6 +1078,51 @@ impl<E: Environment> Named<E> {
     // D-314
     pub(super) async fn new_list(&self) {
         self.wakes.pop().await;
+    }
+
+    /// Says from now on in how many ranges the node is not settled, with what that rests on, and `None` where it does
+    /// not know ([`Here::unsettled`]).
+    // D-320
+    pub(crate) fn unsettled(&self, counted: Option<(u32, Option<Rests>)>) {
+        let Speaks::Node(book) = &self.speaks else {
+            return;
+        };
+        let (node, said) = {
+            let mut book = lock(book);
+            let now = self.env.clock().now();
+            (book.is.node.node, book.counts(counted, now))
+        };
+        if let Some((ranges, loud)) = said {
+            self.env
+                .trace(TraceEvent::NodeUnsettled { node, ranges, loud });
+        }
+    }
+
+    /// The node is about to ask the others for that number, in the round `round`. Each question that has come by now
+    /// waits for the answers to a later one.
+    // D-320
+    pub(crate) fn begins_round(&self, round: u64) {
+        if let Speaks::Node(book) = &self.speaks {
+            lock(book).round = round;
+        }
+    }
+
+    /// The rules that a node goes by, and the right ones where the socket is of none.
+    // D-320
+    pub(crate) fn rules(&self) -> Variant {
+        match &self.speaks {
+            Speaks::Node(book) => lock(book).is.rules,
+            _ => Variant::Correct,
+        }
+    }
+
+    /// Says from now on that the node is settled, since its engine was never rebuilt. No replica of it can wait for
+    /// a word then, and it needs no answer for that. Nothing is traced: it was so from the start.
+    // D-320
+    pub(crate) fn never_rebuilt(&self) {
+        if let Speaks::Node(book) = &self.speaks {
+            lock(book).unsettled = Some((0, None));
+        }
     }
 
     /// The node has ended. Some tasks of its server live on where its process does (D-294), and from here on

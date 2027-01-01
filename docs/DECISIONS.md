@@ -55124,4 +55124,218 @@ replaces a store yet.
 
 ---
 
-_Next entry: D-319. Add one before implementing anything not covered above._
+## D-319 — The steps that put a new store in the place of a lost one, and whose list a node takes
+
+A node whose disk is lost for good had no way back into its cluster. **The steps** for it stand in
+`identity/replacing.rs`, without a disk or a socket. Node 3 has lost its store Y, and Z is its new one.
+- *S1.* It asks nodes 1 and 2 until both are members of one cluster with its `[cluster]`, each speaks for the store that
+  stands on their joined list, both are settled, and for ten seconds neither has heard Y. *S2.* It draws Z, takes a
+  count that no other store has had, and writes the joined list with it.
+- *S3.* It asks on. As long as both say that they are settled and have not heard Y for ten seconds, it says `Take` to
+  whoever lacks Z, each time by answers to a question that was opened after the last `Take`. *S4.* Who is asked compares
+  the counts of all three, writes Z into its list, and then answers. It goes by `NODE` and by what waits for its write.
+  By `NODE` alone it could take a new store of node 2 beside one of node 3 that it has only heard of, and be alone with
+  two that have nothing. Who has Z already says so, settled or not.
+- *S5 and S6.* Once both have Z by this very list, its engine gets the mark of a loss, and node 3 is a member.
+- A person's word that the disk is gone stands in for "settled". Versions before drop the packets `Take` and `Refused`.
+
+**The ten seconds hold for each `Take`,** and begin anew with a start. They are ten on end in which both have answered,
+counted whole, and only the answers to a question that is opened behind them decide. An answer counts for three. So
+whoever was away, has just started or falls silent begins them anew. It has not listened yet when it says that it has
+never heard Y. Who has Z tells Y that it was replaced, and Y ends (D-318). Where Y does not reach that node, the other
+one says that it hears Y, and the order waits. And a member that was cut off may not know of a range that the two others
+have split off. That split needs Y, so it lies before the ten seconds, and the question to that member behind them.
+
+**Whose list counts. This changes the rule of D-314.** A node took the list of any member that answered its question,
+also of a store whose place another one has. With two orders under way, and no disk lost, that brought back what it had
+refused: Z lands at node 2, which is then not heard for a while. By 1 and Y node 2 gets a new store W, and node 1
+refuses Z, which was asked for by another list. Then the old node 2 answers node 1 and has Z on its list. Node 1 took Z
+from it, so its list was itself and two stores that have nothing, and Y, which has everything, was out. Now a list
+counts only where the store that gives it stands for its node on the joined list: by the file, by what waits for its
+write, and by the list itself, the highest count of the three. Under one count the one on file stays (`lists::brings`,
+which the node and the model both call). *Turned down:* to take a list only from a store on file, since a node with an
+older list would learn nothing from a new store.
+
+**What the first design had wrong besides,** with the course that the model showed
+- *It said `Take` each second without asking.* Both are settled when node 3 writes its order. Then node 1 is filled
+  again. The next `Take` goes to node 2, which is settled and takes Z, so its list has two stores that have nothing.
+- *A node that has Z and is not settled any more said no.* Then the order waits for ever, and Y is out already.
+
+**The model** (`replacing_model.rs`) tries every order of events on these functions themselves, 14 scenes, each whole. A
+process ends behind each write, a `Take` is heard at any later time and any number of times, answers are as old as the
+open question. Orders are typed again, on two machines, and for two nodes. Disks are lost, lists spread, and a member is
+filled again and keeps its disk. In each world one store for one node and count has its place, both others have written
+it before, no new store has a whole engine, no `Take` lands beside another list than its own, and no step leaves two
+stores of one list that are not settled (what was decided before a member was filled again is that mishap's doing). An
+order that waits says a reason that is so. And no order goes round for ever: by the steps alone no world comes back and
+no count rises twice on one way. Where two machines have the order for one node they do raise it for ever, by the
+design. That is left out, and a test shows that the check sees it. *It leaves out* time (the ten seconds are always
+over, and nobody says that it has heard Y); the answers from before a member was filled again, which the code counts for
+three seconds at most; the time between hearing a list and writing it, for which what drives the steps owes a test on
+the real `Book`; a member's older list; an older copy of a disk (ananke#460); a file with another `[cluster]`; counts
+above 3 but in one scene; and two orders with two lost disks.
+
+**How it was tested.** Run 53063355550: all 118 tests of `identity::` green, with twelve broken rules in them. Sixteen
+plants, each red at the words written down before its run, there, in 53062459115 and in 53047867685. Run 53048892032,
+before the last changes of these steps: all 1,221 tests of ananke-shard, `names`, `own`, `again` and `founding` with
+1,000 seeds, and the model by itself in 34 s. Run 53051551983, also before them: the digests of the 185 families as on
+30 December. No program calls the steps, so both stand.
+
+**What it leaves.** A start still ends on `joining replace` (D-318). How a node knows that it is settled, the driver of
+the steps, and the command each come by themselves.
+
+---
+
+## D-320 — A node says in how many ranges it is not settled
+
+**Question** (#457, #459). A new disk may take the place of a lost one (D-319) only if both other nodes are *settled*:
+they hold every range that is placed on them, and none of their replicas waits for its word that it votes again (D-316).
+Otherwise a range can be left with one store without a mark, and stands still for good. How does a node know?
+
+**Decided.**
+- *Its own replicas.* One waits until its word is on the disk, and then until it has applied the index that the word
+  keeps: a split below that index still makes a right half with a mark.
+- *What never came to it* it does not know (D-225). So a rebuilt node asks both others every two seconds what they hold,
+  and counts each range that it lacks: with three nodes every range is on each. A gap between its own counts too.
+- *The asked node gives no value* while a log of its own holds a split that it has yet to apply, committed or not, or a
+  right half has its store and no core yet.
+- *A number counts for the question that it answers.* Whoever wants it draws a number for the question and repeats that
+  each second. The node keeps of its last eight questions in which round of its own it was as each first came, and says
+  "not known" until every answer that counts, of either node, is one to a later round. So a 0 says: this node has asked
+  the others after that question, and lacks nothing of what they named. No clock is in that sentence.
+- *Not known* is also what it says before an answer since its start, from five seconds behind the oldest question that
+  the number rests on, and from the beginning of an install until the next count.
+- *A node whose engine was never rebuilt* says 0 at once and asks nobody.
+- *The others hear a rebuilt node by these questions,* and that hid what ends its questions who is there (D-314). The
+  two broken nodes of that rule ask nobody for the count, and `CountAsksNobody` shows the rule by itself.
+
+**Why that is enough.** `replace 2` goes on only by what nodes 1 and 3 answer to a question that it opened behind ten
+seconds in which neither heard the old node 2 (D-319). The danger is a split that nodes 1 and 2 have committed without
+node 3 and whose entry is thrown away. Node 3 then gets the right half by an install, with a mark. By reading:
+
+1. Without node 3 a split needs the old node 2, since a store whose fence is not committed counts for no commit (D-315).
+   So node 1 took the entry before that question.
+2. A 0 of node 3 rests on what node 1 said after the question had come, and so after it took the entry. If it rests on
+   the old node 2 alone, the same answer says that this one was heard.
+3. If node 1 had applied it, it named the right half, and node 3 counts that until its word. If not, it gave no value.
+4. A later split needs node 3, which makes the right half from its own log, behind the index of its word and without a
+   mark (D-316). An install waits for a split that the log holds (D-262).
+
+**Turned down.** *That an answer counts for a time,* as at first: a machine that stood still with its clock (D-296)
+takes an old one for fresh. *A look up to the commit index alone:* a committed split can lie behind it.
+
+**Shown.** Node 3 loses its engine. Whenever it says 0, the check asks by the trace that each range of the others is on
+it or in the span of one there that has yet to apply its split, and that none there waits.
+- *Right on 1,000 seeds of six courses* (run 53070307997). Without a client the number is 0 after 2.0 seconds with one
+  user range and after 6.0 to 14.0 with 24. Cut off from both others a node says 0 for 3.0 to 4.9 seconds more. An
+  install takes the 0 back on 28 of 60 seeds. Without that, 20 of them say 0 and lack the right half (run 53049632631).
+- *A machine that stood still.* Nodes 1 and 2 split meanwhile, node 1 throws the entry away, and node 2 goes for good.
+  Only then a client asks. The right node says 0 on 20 of 40 seeds: there node 3 has made the right half from packets
+  that waited at its socket, and it votes. A node that gives the number at hand says 0 on all 40 while that range has
+  one store (run 53069815412).
+- *The broken ways:* a node that counts its own marks alone is caught on 13 of 20 seeds, and one that says 0 for "not
+  known" on 60 of 60. One that stops at any answer (D-314) is caught on 135 of 200, and on none if it asks for the
+  count.
+- *Plants,* each red at its words: the count, the asked node and the log in runs 53048337702, 53049632631 and
+  53053609496, a late answer and the questions in 53059456366, 53059956884, 53060378231 and 53069815412.
+- *The digests* of 185 families are what they were (run 53072892555). In the courses of D-316 a rebuilt node asks now,
+  and their figures move (run 53050308792).
+
+**Left out.** No run shows the four steps as a whole, and only a unit test that a replica waits for the index of its
+word. One that was never rebuilt says 0 also while it lacks a range. By reading that is right: a placeholder there votes
+(D-251), and what an install brings it has no mark (D-109). A 0 is of its moment: the old node 2 can come back behind
+the question, split again with node 1 while node 3 is cut off, and be gone before the list of `replace` lands (#520).
+
+---
+
+## D-321 — A model searches the orders around a store that votes again, and real cores play its shortest faults
+
+**Decided 2027-01-01**, for the program that runs real nodes (D-292). It changes no line of the product.
+
+**Question.** A store that was built after a loss votes again (D-315, D-316). Why that is safe stood in a proof and a
+model outside this repository. Whoever changes the rule finds neither. What stays here, and what ties it to the code?
+
+**Decided.** Three things, and each rests on the one before.
+
+1. *The document.* `docs/VOTES_AFTER_A_LOSS.md` has the rule by itself, the proof for the rule as it is built, what goes
+   wrong without each part, and what is held by reading alone. The proof covers any number of servers, terms, losses and
+   changes.
+2. *The model.* `crates/ananke-raft/tests/votes_after_a_loss.rs` searches the orders of events of a small group. It has
+   one thread and no clock, and nothing in it is random. The whole rule holds, and without any one of nine parts the
+   test finds what goes wrong. The number of states is asserted, so that a search that leaves more out is seen.
+3. *The tie.* `votes_after_a_loss/cores.rs` plays the shortest courses on real cores, once with the part left out in the
+   core and once with nothing left out. After each act but the last, the terms, the leaders and the entries of the cores
+   are compared with the model's. Five parts are played there; five courses are in `sim/cores/tests/votes_again.rs`
+   already, by hand.
+
+**What the model leaves out.** Time, snapshots, splits, merges, placeholders that become replicas, a third loss, and a
+start without a loss, which by reading adds nothing: all but the role is on the disk. Its one change of the voters waits
+only for the commit of the last configuration, the code for more (D-231, D-317). So for this change and at this size it
+allows what the code allows and more. It has no switch for D-317.
+
+**What the search leaves out.** Orders where another one that it tries does no less: a loss, a word and an entry wait
+until somebody can tell, and who stands waits until it has won. A test compares it with a search that leaves out no
+order, for eleven rules on seven sizes (at most 3 servers with 2 terms and 3 entries or 3 and 2, or 4 servers with 2 and
+2; two of the sizes below 1,000 seeds), and from the course of the slow answer. It asks whether something is wrong, not
+what. In both an answer arrives at once, what nobody can ask for is forgotten, and servers that differ in name alone are
+one, so it shows nothing of these (run 53059167560 tried the last two). With no order left out the whole rule also held
+at the first size below (22,075,053 states) and beside the change (76,457,976), in runs 53053139982 and 53054569174.
+
+**Measured** (run 53054569174; the whole rule, one thread, the sweep profile):
+
+| Group | States | Time | Memory |
+|---|---|---|---|
+| 3 servers, 3 terms, 3 entries, 2 losses | 3,833,964 | 20.7 s (256.1 s without optimization) | 203 MB |
+| the same with 4 entries | 20,774,487 | 110.4 s | 892 MB |
+| 4 servers, a change of the voters, 2 terms, 1 loss | 14,427,915 | 59.3 s | 754 MB |
+| 5 servers, 2 terms, 3 entries, 2 losses | 32,097,402 | 211.1 s | 1,786 MB |
+
+The last three run from 1,000 seeds on. The first runs at the gate, and not at CI's 100 seeds, whose shard builds
+without optimization. The whole binary takes 17 s at 20 seeds and 256 s at 1,000, and without optimization 71 s at 100
+seeds and 240 s at 20, as the night's run of that build has it (run 53056050732).
+
+**Shown red** beside green controls. In the model: a marked store that votes, the fence asked where the rule leaves it
+out, and four faults of the reduced search: no store lost, no entry before a loss, the slow answer dropped, the fence
+asked where the full search does not. In the driver: a store that is not lost (runs 53056089353 and 53056050732). In the
+core (run 53049482276): a marked store that votes, a rebuilt store that counts at once, a word taken for another store.
+
+**What the runs showed.**
+- *The word for another store breaks one act earlier on the cores than in the model.* The store that takes it does not
+  look into its own log, so the third one takes it with an empty log. With the number in the word it cannot.
+- *An order was missing.* An entry that was under way when its leader lost its store was never taken after the loss.
+  With it the first size has 3,833,964 states for 2,971,334, and none is wrong. No course of a broken rule changed.
+- *From four servers on the count hangs on the hash that orders them,* since one state can count twice. With all orders
+  of like servers tried it is 14,427,119 and 32,088,891 under two hashes (run 53056050732).
+
+**Not decided here.** What the core does where a number is drawn twice. The proof takes it that none is.
+
+---
+
+## D-322 — What the checklist of a release asks besides, and that 0.3.0 has only a tag
+
+**Decided 2027-01-01** on D-292 (the checklist) and D-202 (several pull requests in one).
+
+**The checklist.**
+- *The last night runs on the very commit that goes out,* also before a beta and before 1.0. That stood there for an
+  alpha alone, so a beta could have gone out by the nights of an earlier commit.
+- *Each crate that a release depends on* is in the version that the tests ran with, and none of them was withdrawn.
+  `ananke-storage` 0.2.0 was withdrawn on 31 December 2026 for #468. The same can happen to a crate that we use, and
+  nobody tells us.
+- *The label `data`* is also for a fault that needs a disk that lies or a person's mistake first. #23 and #460 are such,
+  so the "none" of a beta means them too.
+
+**Several pull requests in one.** Where a check of the combined head is red, the pull request that caused it may come
+back with a new approved head, in a new branch. The rule had only the branch without it.
+
+**0.3.0** has the tag `v0.3.0` of 15 September 2026 and was never on crates.io, as RELEASES.md says since 0.4.0.
+SHARD.md said in two places that it was published, and BOOTSTRAP_PROMPT.md in its status of September. SHARD.md is put
+right, and the old status has a note.
+
+**The notes of the next release** left out what the entries of the last days had decided: what a server with an identity
+does on an empty disk (D-306), what a copy that is needed holds up (D-301), a rebuilt store that votes again (D-316,
+D-317), and the one thread and the closed connections of `ananke-env` (D-298, D-302). `docs/RUNNING.md` still said that
+a node that was filled again confirms no read any more. It does so again in each range where it votes again (D-316).
+
+---
+
+_Next entry: D-323. Add one before implementing anything not covered above._

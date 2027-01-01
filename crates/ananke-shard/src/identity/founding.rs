@@ -30,6 +30,7 @@
 
 use std::collections::BTreeMap;
 
+use super::head::Take;
 use super::step::{Action, At, State};
 use super::{NodeFile, Order, Peer, Run, Standing, Variant};
 
@@ -89,6 +90,9 @@ pub enum Packet {
     Here(u64, Here),
     /// Ask me.
     Found,
+    /// Take this store in the place of my node's last one ([`mod@super::replacing`]).
+    // D-319
+    Take(Take),
 }
 
 /// Where a packet goes.
@@ -256,7 +260,7 @@ impl State {
             {
                 self.hear(at, here, fresh)
             }
-            Packet::Here(..) | Packet::Found => Vec::new(),
+            Packet::Here(..) | Packet::Found | Packet::Take(_) => Vec::new(),
         }
     }
 

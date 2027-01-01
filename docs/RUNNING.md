@@ -51,12 +51,12 @@ before you write again. To begin anew, delete the directory `three-nodes`.
 
 ## When the log has `RaftReadsFull`
 
-A leader answers a read once a second node has confirmed that it still leads. In that range 4,096 reads wait for this, so the
-node refuses each further one and tells its client to ask again. The log has this line once, as it begins. A later line, `has
-refused no read of range`, says how many they were. The node is in order and has lost nothing. Mostly one node of the three
-was filled again after a loss (its log has `RaftRefused` at the start that found the loss, and `RaftReseeded` at each start
-since). Such a node confirms no read any more. If the other one is away or slow then, bring that one back. It can also be that
-this node is far behind with what it has to apply.
+A leader answers a read once a second node has confirmed that it still leads. In that range 4,096 reads wait for this, so
+the node refuses each further one and tells its client to ask again. The log has this line once, as it begins. A later line,
+`has refused no read of range`, says how many they were. The node is in order and has lost nothing. Mostly one node of the
+three was filled again after a loss (its log has `RaftRefused` at the start that found the loss, and `RaftReseeded` at each
+start since). Such a node confirms no read of a range until its log has `RaftVotesAgain` for that range. If the other one is
+away or slow then, bring that one back. It can also be that this node is far behind with what it has to apply.
 
 ## When a node ends with exit code 21
 
@@ -75,6 +75,11 @@ have to run. Once it has caught up, the leader of each range tells it that it vo
 `RaftReseeded`, 0, 1 and 2 among them. That goes for a range too that a split makes on the node meanwhile: if the log says
 `RaftReseeded` of it, its own line comes later. If not, it votes at once, and no line says so. Once the last of these lines
 is there, another node may be away. Nobody has to do anything for it.
+
+The log also says in how many ranges the node still waits, or lacks what the others hold: "node 3 waits for its word in 41
+ranges", once a minute at most, and at the end "node 3 is settled". At that line the others hold nothing that this node
+lacks, and it votes in each range. A node that hears neither of the others does not know, and says nothing until it does. So
+look at the last of these lines and at the node's connections before you take another node away.
 
 **If several nodes end so at the same time,** look for one cause that they share. Nothing is lost by that, unless a log has
 `RaftRefused`. Do not empty a directory and do not start a node on a new one: put the cause right first.
