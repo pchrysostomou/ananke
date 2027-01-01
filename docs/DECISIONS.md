@@ -55460,6 +55460,8 @@ Two older tests are mended. `Cluster::new` waits until each of the three is a me
 
 Two machines with one order are shown by the simulator (D-323). Two clusters have their words in the library alone.
 
+---
+
 ## D-327 — A node has a line for each node beyond the three, and hears it by the store on that line alone
 
 **Decided 2027-01-01** as the first piece of `add`, in the program that runs real nodes (D-292, #43, #459).
