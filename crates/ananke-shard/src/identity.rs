@@ -321,6 +321,16 @@ pub enum Variant {
     /// Known-buggy: only before its first write does a new store ask whether somebody hears the old one.
     // D-319
     TakesBesideTheOld,
+    /// Known-buggy: a rebuilt node counts its own replicas alone, and asks nobody which ranges it lacks.
+    // D-320
+    RangeNotComeIsSettled,
+    /// Known-buggy: a rebuilt node that does not know in how many ranges it is not settled says 0.
+    // D-320
+    UnknownIsSettled,
+    /// Known-buggy: a rebuilt node answers whoever asks with the number that it has, and not only with one for which it
+    /// asked the others after that question.
+    // D-320
+    NumberAtHandAnswers,
 }
 
 impl Variant {

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use ananke_shard::identity::Variant;
 use ananke_shard::variant::NodeVariant;
+use ananke_sim::own::again::resized::settled::{self, Report as Settled, Stood};
 use ananke_sim::own::again::resized::{self, Course};
 use ananke_sim::own::again::{Report, run};
 use ananke_sim::{seeds, sweep, write_trace};
@@ -184,4 +185,146 @@ fn a_right_half_that_trusts_its_parents_word_votes_too_early() {
 #[test]
 fn a_merged_range_goes_on_by_the_votes_of_two_rebuilt_stores() {
     right("merge", Course::Merge, &MERGES);
+}
+
+/// The first `seeds` runs of a rebuilt node that says in how many ranges it is not settled, on nodes that go by `rules`.
+// D-320
+fn settled(name: &str, seeds: u64, rules: Variant) -> Vec<Settled> {
+    let runs = sweep(seeds, |seed| settled::run(seed, rules));
+    for course in settled::COURSES {
+        let of: Vec<_> = runs.iter().filter(|run| run.course == course).collect();
+        let took: Vec<_> = of.iter().filter(|run| run.checked.is_ok()).collect();
+        let most = took.iter().map(|run| run.took).max();
+        println!(
+            "{name}, {course:?}: {} seeds, {} right, at most {most:?}",
+            of.len(),
+            took.len()
+        );
+    }
+    runs
+}
+
+/// Whenever a rebuilt node says that it is settled, it holds what the others hold, and none of its replicas waits for its
+/// word. It comes to say so by itself, whatever happens meanwhile and without a client too.
+#[test]
+fn a_rebuilt_node_says_that_it_is_settled_only_where_it_is() {
+    let runs = settled("settled", seeds().max(60), Variant::Correct);
+    let wrong: Vec<_> = runs
+        .iter()
+        .filter_map(|run| run.checked.as_ref().err())
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "{} seeds, the first: {}",
+        wrong.len(),
+        wrong[0]
+    );
+}
+
+/// How many of the runs say that node 3 is settled where a range is as `what` has it.
+fn says_too_early<'a>(
+    name: &str,
+    wrong: impl Iterator<Item = &'a String>,
+    of: usize,
+    what: &str,
+) -> usize {
+    let early = |why: &&String| {
+        why.contains("node 3 says that it is settled, and range") && why.contains(what)
+    };
+    let caught = wrong.filter(early).count();
+    println!("{name}: caught on {caught} of {of} seeds");
+    caught
+}
+
+/// A node that counts its own replicas alone says that it is settled while ranges have not come to it, since it does not
+/// hear the one that leads them. On the same seeds one that asks waits for them.
+#[test]
+fn a_node_that_counts_its_own_replicas_alone_says_too_early_that_it_is_settled() {
+    let away = |rules| sweep(20, |seed| settled::kept_away(seed, rules));
+    all_right(away(Variant::Correct));
+    let runs = away(Variant::RangeNotComeIsSettled);
+    let wrong = runs.iter().filter_map(|run| run.as_ref().err());
+    let caught = says_too_early("own", wrong, runs.len(), "is not there");
+    assert!(caught > runs.len() / 2, "caught on {caught} seeds alone");
+}
+
+/// A node that says 0 where it does not know says so at the start on its new engine.
+#[test]
+fn a_node_that_takes_not_known_for_none_says_too_early_that_it_is_settled() {
+    let runs = settled("unknown", 60, Variant::UnknownIsSettled);
+    let wrong = runs.iter().filter_map(|run| run.checked.as_ref().err());
+    let caught = says_too_early("unknown", wrong, runs.len(), "waits for its word");
+    assert!(caught > runs.len() / 2, "caught on {caught} seeds alone");
+}
+
+/// What each of `runs` gives, where all of them are right.
+fn all_right<T>(runs: Vec<Result<T, String>>) -> Vec<T> {
+    let wrong: Vec<_> = runs.iter().filter_map(|run| run.as_ref().err()).collect();
+    assert!(
+        wrong.is_empty(),
+        "{} seeds, the first: {}",
+        wrong.len(),
+        wrong[0]
+    );
+    runs.into_iter().flatten().collect()
+}
+
+/// A settled node that is cut off from both others knows no more once the last answer is five seconds old.
+#[test]
+fn a_settled_node_that_hears_nobody_does_not_know_after_five_seconds() {
+    let said_for = all_right(sweep(20, settled::silent));
+    let (least, most) = (said_for.iter().min(), said_for.iter().max());
+    println!("silent: it went on for {least:?} to {most:?}");
+}
+
+/// An install can take the right half of a split from a node that said so far that it is settled. From its beginning the
+/// node does not know.
+#[test]
+fn an_install_takes_back_that_a_node_is_settled() {
+    let taken_back = all_right(sweep(60, settled::behind));
+    let of = taken_back.len();
+    let taken_back = taken_back.into_iter().filter(|taken| *taken).count();
+    println!("behind: an install took it back on {taken_back} of {of} seeds");
+    assert!(
+        taken_back > of / 4,
+        "an install came to a settled node on {taken_back} seeds alone"
+    );
+}
+
+/// A machine that stood still with its clock has an old answer that it takes for a fresh one. Whoever asks its node by a
+/// new question hears no 0 that rests on such an answer. A node that gives the number at hand says 0, and the right half
+/// of a split has one store in the whole cluster.
+#[test]
+fn a_settled_node_that_stood_still_gives_no_number_from_before_the_question() {
+    let stood = |rules| sweep(40, |seed| settled::stood_still(seed, rules));
+    let right = all_right(stood(Variant::Correct));
+    let on = |is: fn(&Stood) -> bool| right.iter().filter(|stood| is(stood)).count();
+    let (answered, number) = (on(|stood| stood.answers > 0), on(|stood| stood.numbers > 0));
+    println!(
+        "stood still: {} seeds split the range and threw the split away, node 3 answered behind that on {answered}, \
+         with a number on {number}, and the right half came to vote there on {}",
+        right.len(),
+        on(|stood| stood.came)
+    );
+    assert_eq!(answered, right.len(), "no answer behind the standstill");
+    assert!(number > right.len() / 2, "a number on {number} seeds alone");
+    let runs = stood(Variant::NumberAtHandAnswers);
+    let wrong = runs.iter().filter_map(|run| run.as_ref().err());
+    let caught = says_too_early(
+        "at hand",
+        wrong,
+        runs.len(),
+        "has no replica there that votes",
+    );
+    assert!(caught > runs.len() / 4, "caught on {caught} seeds alone");
+}
+
+/// A node without a client is settled by itself, and with more ranges too. The times are in the log of the run.
+#[test]
+fn an_idle_node_is_settled_by_itself_with_many_ranges() {
+    for ranges in [1, 8, 24] {
+        let took = all_right(sweep(20, |seed| settled::idle(seed, ranges)));
+        let (least, most) = (took.iter().min(), took.iter().max());
+        println!("idle, {ranges} user ranges: settled after {least:?} to {most:?}");
+    }
 }

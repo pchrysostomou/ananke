@@ -230,7 +230,9 @@ pub struct Here {
     pub given_up: bool,
     /// The digest of its configuration of the cluster.
     pub founding: u32,
-    /// How many of its replicas are not settled yet. `None` is a node that does not know.
+    /// In how many ranges it is not settled. `None` is a node that does not know, or has no answer of the others yet to
+    /// what it asked them after this question had come for the first time.
+    // D-320
     pub unsettled: Option<u32>,
     /// The list, in the order of the nodes' numbers.
     pub list: [Listed; 3],

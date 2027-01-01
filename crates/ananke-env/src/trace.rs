@@ -984,6 +984,17 @@ pub enum TraceEvent {
         /// The store on file.
         kept: u64,
     },
+    /// In how many ranges a node is not settled has changed, on one whose engine was built after a loss: it lacks
+    /// them, or its replica there waits for its word (ananke#43).
+    // D-320
+    NodeUnsettled {
+        /// The node.
+        node: u64,
+        /// How many. `None` is a node that does not know.
+        ranges: Option<u32>,
+        /// Whether the log has a line of it: once a minute at most, and as the node is settled.
+        loud: bool,
+    },
     /// A node drops packets of an address for this reason. It says so once a minute (ananke#43).
     // D-308
     NodeDrops {
