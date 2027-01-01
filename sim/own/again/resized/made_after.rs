@@ -17,10 +17,11 @@ use std::time::Duration;
 use ananke_env::TraceEvent;
 use ananke_env::sim::{NetFaults, RunHeader, TraceRecord};
 use ananke_shard::identity::Variant;
+use ananke_shard::range_variant::{RangeVariant, RangeVariants};
 use ananke_shard::system::FIRST_USER_RANGE;
-use ananke_shard::variant::NodeVariant;
+use ananke_shard::variant::NodeVariants;
 
-use super::{CLIENTS, FIRST, Late, Seen, Stage, holds, split, staged};
+use super::{CLIENTS, FIRST, Late, Seen, Stage, holds, split, staged_with};
 use crate::own::{NODES, pick};
 use crate::tally;
 
@@ -41,6 +42,10 @@ pub enum Course {
     /// Before the split. Node 3 is cut off as the fence for the new store of node 2 is committed, so that store counts
     /// and does not vote yet. Its log takes the split before its word comes, so its right half has a mark.
     Before,
+    /// Never. Node 3 is cut off once it was filled and before its word, or as the word comes and before it has applied
+    /// the split that lies in front of it. So nothing shows it that the right half was made after its loss, and the right
+    /// half waits for a word there. In the end the one that leads the right half goes down.
+    Early,
 }
 
 impl Stage {
@@ -91,13 +96,33 @@ impl Stage {
         self.until("the start", |seen| {
             seen.leaders.contains_key(&FIRST_USER_RANGE) && seen.all_vote()
         })?;
+        let thrown_away = |seen: &Seen| seen.thrown_away.contains(&(WELL, FIRST_USER_RANGE));
+        if course == Course::Early {
+            self.has_node_1_lead()?;
+            self.sim.set_net(NetFaults {
+                delay_max: Duration::from_millis(3),
+                ..self.net.clone()
+            });
+            self.loses_its_engine(FIRST, "the first loss")?;
+            self.closely("the fence", |seen| seen.fences.contains_key(&(user, FIRST)))?;
+            self.asks(split());
+            let told = self.drawn.below(2) == 0;
+            self.closely("the first node's range", |seen| {
+                let at = (FIRST, user);
+                seen.held.contains(&at) && (!told || seen.told.contains(&at))
+            })?;
+            self.cuts_off(FIRST);
+            self.sim.set_net(self.net.clone());
+            self.until_done("the split", Seen::is_split)?;
+            return self.until("node 1 throws the split away", thrown_away);
+        }
         self.loses_its_engine(FIRST, "the first loss")?;
         self.until("the first node's votes", Seen::all_vote)?;
         let pause = self.drawn.below(1_000);
         self.sim.run_for(Duration::from_millis(pause));
         self.first_goes_down_again();
-        let thrown_away = |seen: &Seen| seen.thrown_away.contains(&(WELL, FIRST_USER_RANGE));
         match course {
+            Course::Early => {}
             Course::Behind => {
                 self.cuts_off(FIRST);
                 self.asks(split());
@@ -186,15 +211,28 @@ pub enum Stands {
 ///
 /// If the settings do not fit, or a disk does not take what a start needs.
 #[must_use]
-pub fn run(seed: u64, course: Course, bug: Option<NodeVariant>) -> Report {
+pub fn run(seed: u64, course: Course, bug: Option<RangeVariant>) -> Report {
     let rules = Variant::Correct;
-    let mut stage = staged(seed, super::Course::Split, bug, rules, CLIENTS, Some(FEW));
+    let bugs = (NodeVariants::default(), RangeVariants::of(bug.as_slice()));
+    let sizes = super::Course::Split;
+    let mut stage = staged_with(seed, sizes, bugs, rules, CLIENTS, Some(FEW));
     let mut back = None;
     let mut goes = || -> Result<(), Late> {
         stage.is_made_without_node_3(course)?;
         stage.sim.heal();
         back = Some(stage.sim.trace_len());
         stage.until(STILL, Seen::all_vote)?;
+        if course == Course::Early {
+            let right = stage.seen.right().ok_or("a right half")?;
+            stage.sim.run_for(stage.timeout * 2);
+            stage.seen.read(&stage.sim, &stage.nodes);
+            let down = stage.seen.leaders[&right].1;
+            stage.goes_down(down);
+            stage.until("another leader of the right half", |seen| {
+                seen.leaders[&right].1 != down
+            })?;
+            stage.comes_back(down);
+        }
         tally(&stage.shared).stop = true;
         let shared = stage.shared.clone();
         stage.until("the clients", |_| tally(&shared).ended == CLIENTS)

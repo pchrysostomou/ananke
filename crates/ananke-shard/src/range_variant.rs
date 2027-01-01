@@ -507,6 +507,22 @@ pub enum RangeVariant {
     /// for a whole election timeout. An instrument outside §10's count.
     // D-251
     VoteRequestNotKept,
+    /// The node before D-326: one whose engine a re-seed built gives a mark to each range that an install brings, and its
+    /// placeholders vote for nobody, also where the range was made after the loss. An instrument outside §10's count, as
+    /// the next three are.
+    // D-326
+    YoungRangeMarked,
+    /// A replica shows that a range was made after the loss as soon as it has its word, whatever it has applied. A split
+    /// from before the loss can still lie ahead of it.
+    // D-326
+    WordProvesAtOnce,
+    /// The proof does not look at the generations. So a range from before the loss that was merged away since passes for a
+    /// new one.
+    // D-326
+    ProofAtAnyGeneration,
+    /// A replica that waits for its word itself shows that a range was made after the loss.
+    // D-326
+    MarkedReplicaProves,
     /// **No fault, but a run by hand.** The node carries no attempt of a merge on: it makes no
     /// coordinator for a range that it leads, and the leader of a frozen range does not ask what became
     /// of the attempt (SHARD.md §6). It applies the entries of a merge as every node does. Whoever
@@ -688,6 +704,10 @@ impl RangeVariant {
         RangeVariant::PlaceholderVoteNotDurable,
         RangeVariant::ReplicaForgetsPromise,
         RangeVariant::VoteRequestNotKept,
+        RangeVariant::YoungRangeMarked,
+        RangeVariant::WordProvesAtOnce,
+        RangeVariant::ProofAtAnyGeneration,
+        RangeVariant::MarkedReplicaProves,
         RangeVariant::RebalancerIgnoresTheCap,
         RangeVariant::RebalancerIgnoresDrains,
         RangeVariant::RebalancerIgnoresQuarantine,
@@ -802,6 +822,11 @@ impl RangeVariant {
             RangeVariant::PlaceholderVoteNotDurable => 1 << 41,
             RangeVariant::ReplicaForgetsPromise => 1 << 42,
             RangeVariant::VoteRequestNotKept => 1 << 43,
+            // D-326
+            RangeVariant::YoungRangeMarked => 1 << 69,
+            RangeVariant::WordProvesAtOnce => 1 << 70,
+            RangeVariant::ProofAtAnyGeneration => 1 << 71,
+            RangeVariant::MarkedReplicaProves => 1 << 72,
             // D-262
             RangeVariant::OpenSplitsUnnamed => 1 << 44,
             // D-261
@@ -897,6 +922,10 @@ impl RangeVariant {
             | RangeVariant::PlaceholderVoteNotDurable
             | RangeVariant::ReplicaForgetsPromise
             | RangeVariant::VoteRequestNotKept
+            | RangeVariant::YoungRangeMarked
+            | RangeVariant::WordProvesAtOnce
+            | RangeVariant::ProofAtAnyGeneration
+            | RangeVariant::MarkedReplicaProves
             | RangeVariant::MergesByHand
             | RangeVariant::ReplicaInTheWayWaits
             | RangeVariant::OpenSplitsUnnamed
@@ -966,6 +995,10 @@ impl RangeVariant {
             RangeVariant::PlaceholderVoteNotDurable => "PlaceholderVoteNotDurable",
             RangeVariant::ReplicaForgetsPromise => "ReplicaForgetsPromise",
             RangeVariant::VoteRequestNotKept => "VoteRequestNotKept",
+            RangeVariant::YoungRangeMarked => "YoungRangeMarked",
+            RangeVariant::WordProvesAtOnce => "WordProvesAtOnce",
+            RangeVariant::ProofAtAnyGeneration => "ProofAtAnyGeneration",
+            RangeVariant::MarkedReplicaProves => "MarkedReplicaProves",
             RangeVariant::MergesByHand => "MergesByHand",
             RangeVariant::ReplicaInTheWayWaits => "ReplicaInTheWayWaits",
             RangeVariant::OpenSplitsUnnamed => "OpenSplitsUnnamed",
@@ -1208,6 +1241,10 @@ mod tests {
                 "PlaceholderVoteNotDurable",
                 "ReplicaForgetsPromise",
                 "VoteRequestNotKept",
+                "YoungRangeMarked",
+                "WordProvesAtOnce",
+                "ProofAtAnyGeneration",
+                "MarkedReplicaProves",
                 "RebalancerIgnoresTheCap",
                 "RebalancerIgnoresDrains",
                 "RebalancerIgnoresQuarantine",

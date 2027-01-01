@@ -35,11 +35,14 @@ use ananke_storage::WriteBatch;
 
 use super::{ServerHost, lock};
 use crate::collection::Marks;
+use crate::descriptor::RangeDescriptor;
+use crate::made_after::{Gone, speaks};
 use crate::node::Answer;
 use crate::promise::{Past, Promise};
 use crate::range::RangeId;
 use crate::range_variant::RangeVariant;
 use crate::round::Unheld;
+use crate::system::META_RANGE;
 
 /// What a node's placeholders vote by, beside what the host has.
 pub(super) struct Votes<E: Environment> {
@@ -53,6 +56,9 @@ pub(super) struct Votes<E: Environment> {
     unread: BTreeSet<RangeId>,
     /// A minimum election timeout.
     timeout: Duration,
+    /// Whether a store that was built after a loss can vote again here.
+    // D-326
+    again: bool,
     /// No pre-vote is granted before this: one timeout after the node's start, as at any server
     /// (D-215).
     quiet: Instant,
@@ -74,6 +80,7 @@ impl<E: Environment> Votes<E> {
             marks,
             unread,
             timeout,
+            again: raft.votes_again(),
             quiet: env.clock().now() + timeout,
             heard: Mutex::default(),
         }
@@ -145,10 +152,77 @@ impl<E: Environment> ServerHost<E> {
         }
     }
 
+    /// Whether `range`, which has no replica here, was made after the loss of this node's engine
+    /// ([`crate::made_after`]). Where the node does not know the range it looks for it in the meta range, and answers by
+    /// what it found once it is asked again.
+    ///
+    /// A replica here that still has the key shows it too, under its hold: a split or an install changes what the table
+    /// says of it a moment after its store.
+    // D-326
+    fn is_young(&self, votes: &Votes<E>, range: RangeId) -> bool {
+        let (variants, made_after) = (self.range_variants, &self.switching.made_after);
+        if !votes.again || variants.contains(RangeVariant::YoungRangeMarked) {
+            return false;
+        }
+        let Some(known) = made_after.known(range) else {
+            self.looks_for(range, votes.timeout);
+            return false;
+        };
+        if made_after.proves(&known, variants) {
+            return true;
+        }
+        let has = |of: &RangeDescriptor| Gone {
+            start: of.start.clone(),
+            end: of.end.clone(),
+            generation: of.generation,
+        };
+        let shows = |of: &RangeDescriptor| has(of).proves(&known, variants);
+        let by = {
+            let table = lock(&self.descriptors);
+            let by = table.iter().find(|&(_, of)| shows(of));
+            by.map(|(by, _)| *by)
+        };
+        let hold = by.and_then(|by| self.switching.try_enter(by));
+        let (Some(by), Some(_hold)) = (by, hold) else {
+            return false;
+        };
+        let still = lock(&self.descriptors).get(&by).is_some_and(shows);
+        let store = lock(&self.stores).get(&by).cloned();
+        still && store.is_some_and(|store| speaks(&store, variants))
+    }
+
+    /// Looks for `range` in this node's replica of the meta range, beside what else it does.
+    // D-326
+    fn looks_for(&self, range: RangeId, pause: Duration) {
+        let now = self.env.clock().now();
+        let Some(store) = lock(&self.stores).get(&META_RANGE).cloned() else {
+            return;
+        };
+        if self.switching.made_after.wants(range, now, pause) {
+            let switching = self.switching.clone();
+            self.env.spawn("made-after", async move {
+                let now = store.engine().snapshot();
+                let records = crate::meta::records(store.engine(), &now).await;
+                let records = records.unwrap_or_default();
+                switching.made_after.found(records.values());
+            });
+        }
+    }
+
     /// What the placeholder of a range answers a candidate. It is silent where the node may not
     /// vote ([`Past`]), and as any server is, but for its trace, where a request for a vote comes
     /// while it hears a leader. Another message gets no answer.
+    ///
+    /// On an engine that a re-seed built it says what it has promised before its first answer, and not as it is made.
     pub(super) fn candidate_asks(&self, asked: &Unheld) -> Answer {
+        let mut said = Vec::new();
+        let mut answer = self.answers(asked, &mut said);
+        said.append(&mut answer.early);
+        answer.early = said;
+        answer
+    }
+
+    fn answers(&self, asked: &Unheld, said: &mut Vec<Output>) -> Answer {
         let (range, from) = (asked.range, asked.from);
         let (term, pre, transfer, asker) = match &asked.message {
             Message::PreVote { term, .. } => (*term, true, false, None),
@@ -171,7 +245,16 @@ impl<E: Environment> ServerHost<E> {
         if held {
             self.waits_for_the_replica(asked);
         }
-        if !self.past(votes, range, held).may_vote() {
+        let mut past = self.past(votes, range, held);
+        // D-326
+        if past.rebuilt && !past.left && !past.held && self.is_young(votes, range) {
+            past.rebuilt = false;
+            if self.switching.made_after.says(range) {
+                let promise = self.switching.promise(range);
+                said.push(Output::Trace(promised(range, promise)));
+            }
+        }
+        if !past.may_vote() {
             return Answer::default();
         }
         let server = self.id.0;

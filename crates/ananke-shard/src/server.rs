@@ -88,6 +88,7 @@ use crate::identity::{Named, named};
 use crate::ids::{self, IdBlocks};
 use crate::inbox::{Inbox, Received};
 use crate::install::{self, SnapAnswer, SnapJob};
+use crate::made_after;
 use crate::merge::{AbortRecord, Entry as MergeEntry, Question};
 use crate::meta;
 use crate::node::{
@@ -6721,6 +6722,7 @@ pub(crate) async fn run_at<E: Environment>(
     // The splits that the ranges here have on record as open (SHARD.md §5).
     // D-262
     let mut open: Vec<(RangeId, Vec<OpenSplit>)> = Vec::new();
+    let mut gone: Vec<(RangeId, Vec<made_after::Gone>)> = Vec::new();
     // The initialised replicas this start restated, for `RangesRestated` (§8).
     let mut restated: Vec<u64> = Vec::new();
     for (range, store, recovered) in opened {
@@ -6739,6 +6741,11 @@ pub(crate) async fn run_at<E: Environment>(
         if !range_variants.contains(RangeVariant::OpenSplitsUnnamed) {
             let recorded = open_splits::recorded(&store).await;
             open.push((id_of, recorded.map_err(failed)?));
+        }
+        // D-326
+        if rebuilt_before && raft.votes_again() {
+            let recorded = made_after::recorded(&store).await;
+            gone.push((id_of, recorded.map_err(failed)?));
         }
         // Q13, D-057: each core seeded from `n{id}/r{range}/protocol`, so two ranges
         // on one node draw different election timeouts — and so that range r's
@@ -6890,6 +6897,10 @@ pub(crate) async fn run_at<E: Environment>(
     }
     // D-262
     open_splits::start(&switching.open, open, &stores, &marks);
+    // D-326
+    for (range, gone) in gone {
+        switching.made_after.set(range, gone);
+    }
     let votes = (!range_variants.contains(RangeVariant::PlaceholderNeverVotes))
         .then(|| votes::Votes::new(&env, anchor.clone(), marks.clone(), unread, &raft));
     let resend = Duration::from_nanos(raft.tick_nanos.saturating_mul(raft.election_ticks.0));

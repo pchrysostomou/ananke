@@ -32,6 +32,7 @@ use ananke_server::settings::Settings;
 use ananke_shard::client::RangedRequest;
 use ananke_shard::identity::{Named, Variant};
 use ananke_shard::range::RangeId;
+use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::ServerConfig;
 use ananke_shard::system::FIRST_USER_RANGE;
 use ananke_shard::variant::{NodeVariant, NodeVariants};
@@ -578,6 +579,20 @@ fn staged(
     clients: usize,
     entries: Option<u64>,
 ) -> Stage {
+    let (bug, ranges) = (NodeVariants::of(bug.as_slice()), RangeVariants::default());
+    staged_with(seed, course, (bug, ranges), rules, clients, entries)
+}
+
+/// The same with what is wrong with the nodes and with their ranges.
+// D-326
+fn staged_with(
+    seed: u64,
+    course: Course,
+    bugs: (NodeVariants, RangeVariants),
+    rules: Variant,
+    clients: usize,
+    entries: Option<u64>,
+) -> Stage {
     let file = file(seed);
     let timeout = Duration::from_millis(file.election_timeout_ms);
     let mut drawn = moirae_sched::stream(seed, "again-resized");
@@ -604,9 +619,7 @@ fn staged(
         if course == Course::Merge {
             own.merge_wait = NonZeroU64::new(WAIT);
         }
-        if let Some(bug) = bug {
-            own.node = NodeVariants::of(&[bug]);
-        }
+        (own.node, own.range_variants) = bugs;
         if let Some(entries) = entries {
             own.raft.snapshot_threshold = entries;
         }

@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use ananke_shard::identity::Variant;
+use ananke_shard::range_variant::RangeVariant;
 use ananke_shard::variant::NodeVariant;
 use ananke_sim::own::again::resized::made_after::{self, Course as Made};
 use ananke_sim::own::again::resized::settled::{self, Report as Settled, Stood};
@@ -337,7 +338,7 @@ fn made_after(
     name: &str,
     seeds: u64,
     course: Made,
-    bug: Option<NodeVariant>,
+    bug: Option<RangeVariant>,
 ) -> Vec<(made_after::Report, Result<(), String>)> {
     let runs = sweep(seeds, |seed| {
         let mut report = made_after::run(seed, course, bug);
@@ -386,4 +387,59 @@ fn a_range_that_was_made_after_the_first_loss_goes_on_after_the_second() {
 #[test]
 fn a_range_that_was_made_before_the_word_of_the_second_store_goes_on() {
     goes_on("made-before", Made::Before);
+}
+
+/// Node 3 hears of a right half of which it cannot tell that it was made after its loss: the left range had no word there
+/// when it was cut off, or had not applied what lies before the word. It waits for a word there as before.
+// D-326
+#[test]
+fn a_range_whose_age_nothing_shows_waits_for_its_word() {
+    goes_on("made-early", Made::Early);
+}
+
+/// The nodes before D-326. The right half stands still on each seed, though node 1 has all of it.
+// D-326
+#[test]
+fn a_rebuilt_node_that_marks_every_new_range_leaves_a_young_one_standing_still() {
+    let old = Some(RangeVariant::YoungRangeMarked);
+    for course in [Made::Behind, Made::Before] {
+        for (_, checked) in made_after("made-old", seeds(), course, old) {
+            let why = checked.expect_err("a range without a leader was not missed");
+            let still = "stands still with nodes 1, 2 and 3 alive, and 1 of them votes there";
+            assert!(why.starts_with("range ") && why.contains(still), "{why}");
+        }
+    }
+}
+
+/// How many seeds a node that believes too much runs, in every tier.
+const BELIEVES: u64 = 150;
+
+/// Nodes with `bug` have node 3 vote in a range that its lost store may have voted in, on some of the first seeds. No
+/// other check speaks before that.
+fn votes_too_early(name: &str, bug: RangeVariant) {
+    let runs = made_after(name, BELIEVES, Made::Early, Some(bug));
+    let wrong: Vec<&String> = runs
+        .iter()
+        .filter_map(|(_, is)| is.as_ref().err())
+        .collect();
+    println!("{name}: wrong on {} of {} seeds", wrong.len(), runs.len());
+    assert!(!wrong.is_empty(), "no run of {name} was wrong");
+    let lost = "a lost store: server 3 lost its store and then";
+    for why in wrong {
+        assert!(why.starts_with(lost), "{why}");
+    }
+}
+
+/// The word is there, and what lies before it is not applied.
+// D-326
+#[test]
+fn a_replica_with_its_word_alone_shows_nothing_of_a_ranges_age() {
+    votes_too_early("made-word", RangeVariant::WordProvesAtOnce);
+}
+
+/// The replica that gave the span away waits for its word itself.
+// D-326
+#[test]
+fn a_replica_with_a_mark_shows_nothing_of_a_ranges_age() {
+    votes_too_early("made-marked", RangeVariant::MarkedReplicaProves);
 }

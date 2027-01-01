@@ -77,6 +77,7 @@ use bytes::Bytes;
 use crate::collection::{Collection, Mark, Marks};
 use crate::descriptor::RangeDescriptor;
 use crate::identity::Named;
+use crate::made_after::{self, Gone, Known, MadeAfter, speaks};
 use crate::merge::{self, Rules};
 use crate::offices::{Office, Offices};
 use crate::open_splits::{self, OpenSplit, OpenSplits};
@@ -939,6 +940,9 @@ pub struct SwitchOrSplit {
     /// The open splits of every range here. Whoever writes a range's record holds the range.
     // D-262
     pub(crate) open: OpenSplits,
+    /// What shows that a range was made after the loss of this node's engine.
+    // D-326
+    pub(crate) made_after: MadeAfter,
 }
 
 /// The ranges a [`SwitchOrSplit`] holds, and of those the switched ones the host lets go of
@@ -3074,6 +3078,18 @@ impl<E: Environment> Task<E> {
         if let Some(named) = &named {
             open_splits::record_into(store.prefix(), named, &mut batch);
         }
+        // The part that the range gives away here shows later that what comes there was made after the loss. The sender's
+        // own record tells of another loss, so it goes in any case.
+        // D-326
+        let gone = self.config.votes_again().then(|| {
+            let speaks = self.on_a_reseed && speaks(&store, self.range_variants);
+            let old = in_force.as_ref().filter(|_| speaks);
+            let made_after = &self.switching.made_after;
+            made_after.after(range, old, &streamed, |gone| self.is_needed(gone))
+        });
+        if let Some(gone) = &gone {
+            made_after::record_into(store.prefix(), gone, &mut batch);
+        }
         // Phase 2's `SnapshotWithoutCurrentLast` on the node's install path, by its own
         // bit (Q37). RAFT.md:694 has it break "the staged `CURRENT` written last, after
         // the repair"; on the node the commit point of an install is this manifest
@@ -3200,6 +3216,10 @@ impl<E: Environment> Task<E> {
         }
         if let Some(named) = named {
             self.switching.open.set(range, named);
+        }
+        // D-326
+        if let Some(gone) = gone {
+            self.switching.made_after.set(range, gone);
         }
         if let Ok(mut applied) = self.applied.lock() {
             let kept = applied
@@ -3457,6 +3477,32 @@ impl<E: Environment> Task<E> {
         self.make_replica(range, asker, install, cores).await;
     }
 
+    /// Whether the range of `descriptor` was made after the loss of this node's engine, as what installs took from the
+    /// replicas here shows. No replica here has its start key any more, since this install waited for that.
+    // D-326
+    fn is_young(&self, descriptor: &RangeDescriptor) -> bool {
+        let variants = self.range_variants;
+        let known = Known::of_descriptor(descriptor);
+        self.config.votes_again()
+            && !variants.contains(RangeVariant::YoungRangeMarked)
+            && self.switching.made_after.proves(&known, variants)
+    }
+
+    /// Whether `gone` can still show something: until one replica here that speaks covers it all. A range that is found
+    /// there later and is younger than that one is shown by it.
+    // D-326
+    fn is_needed(&self, gone: &Gone) -> bool {
+        let covers = |of: &RangeDescriptor| of.start <= gone.start && gone.end <= of.end;
+        let over = {
+            let table = lock(&self.descriptors);
+            let over = table.iter().find(|&(_, of)| covers(of));
+            over.map(|(range, of)| (*range, of.generation))
+        };
+        let by = over.filter(|(_, generation)| *generation >= gone.generation);
+        let by = by.and_then(|(range, _)| lock(&self.stores).get(&range).cloned());
+        !by.is_some_and(|store| speaks(&store, self.range_variants))
+    }
+
     /// The install that makes a replica, with the cores that it has so far of the replicas that it
     /// ends (`install/ended.rs`).
     async fn make_replica(&mut self, range: RangeId, asker: Asker, install: Install, cores: Cores) {
@@ -3577,7 +3623,7 @@ impl<E: Environment> Task<E> {
             term,
             vote,
             tail: Vec::new(),
-            quarantined: self.on_a_reseed,
+            quarantined: self.on_a_reseed && !self.is_young(&descriptor),
             // The word belongs to the store that was told it, and this one is new (D-212).
             settled: false,
             votes_again: None,
@@ -3595,6 +3641,10 @@ impl<E: Environment> Task<E> {
         let named = self.named(range, from);
         if let Some(named) = &named {
             open_splits::record_into(&prefix, named, &mut batch);
+        }
+        // D-326: what the sender has there tells of its own loss.
+        if self.config.votes_again() {
+            made_after::record_into(&prefix, &[], &mut batch);
         }
         let spans = vec![
             prefix.span(),
@@ -3656,6 +3706,8 @@ impl<E: Environment> Task<E> {
         if let Some(named) = named {
             self.switching.open.set(range, named);
         }
+        // D-326
+        self.switching.made_after.set(range, Vec::new());
         // A split that waited, of the range's parent or of a range before it, finds the range
         // here now (D-214).
         drop(inside);
