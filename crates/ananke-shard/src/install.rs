@@ -77,7 +77,7 @@ use bytes::Bytes;
 use crate::collection::{Collection, Mark, Marks};
 use crate::descriptor::RangeDescriptor;
 use crate::identity::Named;
-use crate::made_after::{self, Gone, Known, MadeAfter, speaks};
+use crate::made_after::{self, Gone, Known, MadeAfter, shown};
 use crate::merge::{self, Rules};
 use crate::offices::{Office, Offices};
 use crate::open_splits::{self, OpenSplit, OpenSplits};
@@ -3082,8 +3082,8 @@ impl<E: Environment> Task<E> {
         // own record tells of another loss, so it goes in any case.
         // D-326
         let gone = self.config.votes_again().then(|| {
-            let speaks = self.on_a_reseed && speaks(&store, self.range_variants);
-            let old = in_force.as_ref().filter(|_| speaks);
+            let old = in_force.as_ref().filter(|_| self.on_a_reseed);
+            let old = old.and_then(|old| shown(&store, old, self.range_variants));
             let made_after = &self.switching.made_after;
             made_after.after(range, old, &streamed, |gone| self.is_needed(gone))
         });
@@ -3488,19 +3488,20 @@ impl<E: Environment> Task<E> {
             && self.switching.made_after.proves(&known, variants)
     }
 
-    /// Whether `gone` can still show something: until one replica here that speaks covers it all. A range that is found
-    /// there later and is younger than that one is shown by it.
+    /// Whether `gone` can still show something: until one replica here shows as much. A range that is found there later and
+    /// is younger than that one is shown by it.
     // D-326
     fn is_needed(&self, gone: &Gone) -> bool {
-        let covers = |of: &RangeDescriptor| of.start <= gone.start && gone.end <= of.end;
-        let over = {
+        let over: Vec<(RangeId, RangeDescriptor)> = {
             let table = lock(&self.descriptors);
-            let over = table.iter().find(|&(_, of)| covers(of));
-            over.map(|(range, of)| (*range, of.generation))
+            let over = table.iter().filter(|(_, of)| gone.lies_in(of));
+            over.map(|(range, of)| (*range, of.clone())).collect()
         };
-        let by = over.filter(|(_, generation)| *generation >= gone.generation);
-        let by = by.and_then(|(range, _)| lock(&self.stores).get(&range).cloned());
-        !by.is_some_and(|store| speaks(&store, self.range_variants))
+        !over.into_iter().any(|(range, of)| {
+            let store = lock(&self.stores).get(&range).cloned();
+            let shown = store.and_then(|store| shown(&store, &of, self.range_variants));
+            shown.is_some_and(|shown| shown.stands_for(gone))
+        })
     }
 
     /// The install that makes a replica, with the cores that it has so far of the replicas that it

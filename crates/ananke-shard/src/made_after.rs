@@ -7,7 +7,7 @@
 //!
 //! - **A replica speaks** for what it holds after the loss: one without a mark, since it was made after the loss itself,
 //!   and one that has its word and has applied the index that the word names. Before that index a split from before the
-//!   loss can still lie ahead of it ([`speaks`]).
+//!   loss can still lie ahead of it. And it is not frozen for a merge, which can be older than the loss ([`shown`]).
 //! - **What an install takes away is written down.** The new range comes here only once the replica has let go of its keys.
 //!   So the install keeps the part that went and the generation that the replica had there, in the same batch ([`Gone`]).
 //!   It stands under the replica's own keys and names the replica's store. What the sender of an install had there tells of
@@ -22,7 +22,7 @@ use std::io;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use ananke_env::{Environment, Instant};
+use ananke_env::{Environment, Instant, RangeState};
 use ananke_raft::store::{KeyPrefix, PURPOSE_GONE, RaftStore};
 use ananke_storage::WriteBatch;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -36,20 +36,32 @@ use crate::system::MetaRecord;
 /// How many parts one range keeps at most. The oldest goes first, and a range that is found there later gets a mark.
 const MOST: usize = 32;
 
-/// A part of its span that a replica here had until an install took it away, and its generation then.
+/// Keys that a replica here held after the loss, and its generation then: what it still has ([`shown`]), or a part that an
+/// install took away.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Gone {
-    pub(crate) start: Bytes,
-    pub(crate) end: Bytes,
-    pub(crate) generation: u64,
+    start: Bytes,
+    end: Bytes,
+    generation: u64,
 }
 
 impl Gone {
-    /// Whether `range` was made after the replica held this part.
+    /// Whether `range` was made after the replica held these keys.
     pub(crate) fn proves(&self, range: &Known, variants: RangeVariants) -> bool {
         let earlier = self.generation < range.generation;
         let any = variants.contains(RangeVariant::ProofAtAnyGeneration);
         self.start <= range.key && range.key < self.end && (earlier || any)
+    }
+
+    /// Whether the span of `of` has all these keys.
+    pub(crate) fn lies_in(&self, of: &RangeDescriptor) -> bool {
+        of.start <= self.start && self.end <= of.end
+    }
+
+    /// Whether this shows all that `other` can still show.
+    pub(crate) fn stands_for(&self, other: &Self) -> bool {
+        let over = self.start <= other.start && other.end <= self.end;
+        over && self.generation >= other.generation
     }
 }
 
@@ -78,10 +90,35 @@ impl Known {
             generation: record.generation,
         })
     }
+
+    /// Whether the span of `of` has the key.
+    pub(crate) fn lies_in(&self, of: &RangeDescriptor) -> bool {
+        of.start <= self.key && self.key < of.end
+    }
 }
 
-/// Whether what the replica in `store` holds now it holds after the loss of this node's engine.
-pub(crate) fn speaks<E: Environment>(store: &RaftStore<E>, variants: RangeVariants) -> bool {
+/// What the replica in `store` shows, of which `of` is the descriptor: the keys that it holds, if it holds them after the
+/// loss of this node's engine. A vote, a note of what an install takes away and the end of an older note all ask here.
+///
+/// A frozen one shows nothing. The merge that it is frozen for can have been committed before the loss. Then its keys
+/// went by an entry in the log of its left neighbour, and ranges were made there that it knows nothing of. Its own log
+/// goes on behind the freeze, so its fence and its word can lie behind all that.
+pub(crate) fn shown<E: Environment>(
+    store: &RaftStore<E>,
+    of: &RangeDescriptor,
+    variants: RangeVariants,
+) -> Option<Gone> {
+    let believed = variants.contains(RangeVariant::FrozenReplicaProves);
+    let frozen = matches!(of.state, RangeState::Subsumed { .. }) && !believed;
+    (!frozen && speaks(store, variants)).then(|| Gone {
+        start: of.start.clone(),
+        end: of.end.clone(),
+        generation: of.generation,
+    })
+}
+
+/// Whether the replica in `store` has applied its log up to what was there after the loss of this node's engine.
+fn speaks<E: Environment>(store: &RaftStore<E>, variants: RangeVariants) -> bool {
     let at_once = variants.contains(RangeVariant::WordProvesAtOnce);
     let told = store.told_at();
     let applied = told.is_some_and(|told_at| at_once || store.applied() >= told_at);
@@ -130,12 +167,11 @@ impl MadeAfter {
         lock(&self.0).young.contains(&range)
     }
 
-    /// What `range` keeps once its span is that of `new` and no more that of `old`, of which the replica speaks if there
-    /// is one.
+    /// What `range` keeps once its span is that of `new`. Until then its replica showed `old`.
     pub(crate) fn after(
         &self,
         range: RangeId,
-        old: Option<&RangeDescriptor>,
+        old: Option<Gone>,
         new: &RangeDescriptor,
         needed: impl Fn(&Gone) -> bool,
     ) -> Vec<Gone> {
@@ -144,8 +180,7 @@ impl MadeAfter {
         if let Some(old) = old.filter(|old| new.end < old.end) {
             gone.push(Gone {
                 start: new.end.clone(),
-                end: old.end.clone(),
-                generation: old.generation,
+                ..old
             });
         }
         gone.drain(..gone.len().saturating_sub(MOST));
@@ -291,13 +326,22 @@ mod tests {
         Known::of_descriptor(&descriptor(9, [key, "z"], generation, 0))
     }
 
+    /// What a replica with `descriptor` holds.
+    fn held(descriptor: &RangeDescriptor) -> Gone {
+        Gone {
+            start: descriptor.start.clone(),
+            end: descriptor.end.clone(),
+            generation: descriptor.generation,
+        }
+    }
+
     /// A replica over `a` to `z` at generation 3 gives the part from `k` on away.
     fn gave_away() -> Vec<Gone> {
         let (old, new) = (
             descriptor(2, ["a", "z"], 3, 0),
             descriptor(2, ["a", "k"], 4, 0),
         );
-        MadeAfter::default().after(RangeId(2), Some(&old), &new, |_| true)
+        MadeAfter::default().after(RangeId(2), Some(held(&old)), &new, |_| true)
     }
 
     #[test]
@@ -337,11 +381,11 @@ mod tests {
         let made_after = MadeAfter::default();
         let after = |old, new| made_after.after(RangeId(2), old, new, |_| true);
         assert_eq!(after(None, &new), Vec::new(), "no word");
-        assert_eq!(after(Some(&old), &old), Vec::new(), "the same span");
-        assert_eq!(after(Some(&new), &old), Vec::new(), "a merge");
+        assert_eq!(after(Some(held(&old)), &old), Vec::new(), "the same span");
+        assert_eq!(after(Some(held(&new)), &old), Vec::new(), "a merge");
         // It keeps the last ones, and none that is covered.
         made_after.set(RangeId(2), vec![gave_away().remove(0); MOST]);
-        assert_eq!(after(Some(&old), &new).len(), MOST);
+        assert_eq!(after(Some(held(&old)), &new).len(), MOST);
         let none = made_after.after(RangeId(2), None, &new, |_| false);
         assert_eq!(none, Vec::new());
     }
@@ -393,9 +437,8 @@ mod tests {
         let known = known.expect("asked above");
         for (generation, shows) in [(6, false), (4, false), (3, true)] {
             let held = Gone {
-                start: new.start.clone(),
-                end: new.end.clone(),
                 generation,
+                ..held(&new)
             };
             let proves = held.proves(&known, RangeVariants::default());
             assert_eq!(proves, shows, "{generation}");

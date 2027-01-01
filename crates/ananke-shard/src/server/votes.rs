@@ -35,8 +35,7 @@ use ananke_storage::WriteBatch;
 
 use super::{Local, ServerHost, lock};
 use crate::collection::Marks;
-use crate::descriptor::RangeDescriptor;
-use crate::made_after::{Gone, speaks};
+use crate::made_after::shown;
 use crate::node::Answer;
 use crate::promise::{Past, Promise};
 use crate::range::RangeId;
@@ -171,24 +170,19 @@ impl<E: Environment> ServerHost<E> {
         if made_after.proves(&known, variants) {
             return true;
         }
-        let has = |of: &RangeDescriptor| Gone {
-            start: of.start.clone(),
-            end: of.end.clone(),
-            generation: of.generation,
-        };
-        let shows = |of: &RangeDescriptor| has(of).proves(&known, variants);
-        let by = {
+        let over: Vec<RangeId> = {
             let table = lock(&self.descriptors);
-            let by = table.iter().find(|&(_, of)| shows(of));
-            by.map(|(by, _)| *by)
+            let over = table.iter().filter(|(_, of)| known.lies_in(of));
+            over.map(|(by, _)| *by).collect()
         };
-        let hold = by.and_then(|by| self.switching.try_enter(by));
-        let (Some(by), Some(_hold)) = (by, hold) else {
-            return false;
-        };
-        let still = lock(&self.descriptors).get(&by).is_some_and(shows);
-        let store = lock(&self.stores).get(&by).cloned();
-        still && store.is_some_and(|store| speaks(&store, variants))
+        over.into_iter().any(|by| {
+            let hold = self.switching.try_enter(by);
+            let of = lock(&self.descriptors).get(&by).cloned();
+            let store = lock(&self.stores).get(&by).cloned();
+            let held = store.zip(of);
+            let shown = held.and_then(|(store, of)| shown(&store, &of, variants));
+            hold.is_some() && shown.is_some_and(|shown| shown.proves(&known, variants))
+        })
     }
 
     /// Looks for `range` in this node's replica of the meta range, beside what else it does. That is one range, which is
