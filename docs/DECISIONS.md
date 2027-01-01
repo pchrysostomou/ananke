@@ -55338,4 +55338,190 @@ a node that was filled again confirms no read any more. It does so again in each
 
 ---
 
-_Next entry: D-323. Add one before implementing anything not covered above._
+## D-323 — A node with a blank disk does the steps by which it takes the place of a lost one
+
+**Question** (on D-318, D-319 and D-320). D-319 has the steps by which a new store takes the place of a lost one, and a
+model of them. Nothing did them: a start ended on a `joining replace` in `NODE`, and a member dropped each `Take`, by
+which a new store asks.
+
+**Decision**
+1. *Who owns what.* The steps of D-319 stay without a disk and a socket and decide everything. `ordered.rs` tells them
+   what happens: a second, an answer, a no, the end of a write. The code that founds a node does what they say.
+2. *The order.* A node takes it on a blank disk alone, and for its own number. To another number it says which node it
+   is, since its file may be another node's. One that comes again goes on with the store that was drawn, which the
+   others may have on their lists, and so does a start behind the first write. It lasts until the node's server runs.
+3. *An end without a place.* Where waiting brings nothing, as with two others that have no cluster, the order ends as
+   long as nothing is written. Behind its first write the node asks on, whatever it hears.
+4. *A member says `Here` only behind its write.* It keeps a store that it says yes to beside the lists that others have
+   told it, and until the write neither lands beside the other. Directly before it writes `NODE` it asks the same once
+   more, since a newer list can have come meanwhile.
+5. *A member goes by the number of unsettled ranges that it has at hand.* D-320 turned this down for whoever asks, since
+   such a number can be older than the question. Here the asker has had its answer: before each `Take` the new store has
+   heard from both others a number counted behind its question. The `Take` is a new question, and to that a rebuilt node
+   says "not known" until it has asked the others again. So two rebuilt members would refuse every `Take`: with such a
+   number a third node that is lost gets no place, on 24 of 24 seeds (run 53140456286). The number at hand is the one
+   that the new store has gone by or a later one, and it counts only while it holds (D-320).
+6. *The trace* says for what an order waits, and for which node, once a second and as it changes (`NodeReplaceWaits`).
+7. *What a node says in the middle of it:* behind its first write, that it is `joining`, with its new store under the
+   count that it has drawn. An `init` is refused meanwhile.
+
+**Turned down:** `Here` before the write. On 24 of 60 seeds a new store has its place while a member does not have it on
+its disk, and on 14 of 60 where it goes on behind the `Here` of one member (run 53169237962).
+
+**Tests in the simulator.** A client writes and reads all the time, and goes on reading what it wrote once before the
+first order. No answered write may be lost, no term may have two leaders, and each range has to go on without a third
+node at the end. Each course is green on 1,000 seeds (run 53169237962).
+- Two nodes are lost one after the other, on half of the seeds a third one behind them.
+- The power goes at a write of the new node or of a member (done or not), and three times while two are replaced.
+- The old store runs on, or is back at one of eight places from the new one's first write on, and ends each time. What
+  it says to a node with the new store on its disk counts for nothing. What it said before may count a moment later,
+  where the node's own write of the entry ends behind that (seed 9249 of run 53184848881): the proof of D-321 allows it.
+- Two machines get one order: one gets the place on 841 seeds, and on 159 the one left once the other is stopped.
+
+**Tests without the simulator.** For the order and for the member's side alone 15 planted faults are red (runs
+53064555397, 53066211865 and 53167235137). The driver runs against the books of two members too, each packet given by
+hand (run 53160655862): the whole way, each packet three times, the power gone at three places between the new store's
+two writes, and a `Take` from before node 2 was replaced as well. Node 1 says no to that one, and node 3 begins its
+questions anew and gets its place.
+
+**Broken nodes that these courses catch,** of 60 seeds each (run 53169237962): the old store stays on 60, and a new one
+asks while the old one is heard on 8; one count for two stores on 30; a member that is not settled takes a store on 30;
+a new store votes before it is told so on 59; a store is filled without the keys of its ranges on 50. The first course
+did not see the last one as long as the client read each key only behind its write (run 53169279721). None catches a
+member that does not compare how many stores the other one has had (`TakeWithoutCompare`): by reading, that shows only
+where a second node is replaced while the first order is under way. The model of D-319 and the last test above catch it.
+
+**The night.** A seed of these courses costs one to two CPU seconds, so each course has two tests with half of the
+night's seeds each. The table has 33 shards and not 27, the last one for the thousand ranges, and a job may last 180
+minutes and not 150: the slowest took 144 on 1 January. Runs 53170928201 and 53170982284 weighed the new rows.
+
+**What it leaves.** The command for a person is D-324. No course gives the word that the lost disk cannot be read any
+more, and no run here has real processes. The digests of 185 families of sweeps are as before (run 53159745533).
+
+---
+
+## D-324 — A person types `replace`, and the node says how far it is
+
+**Question** (#43, #459). A node with a blank disk can take the place of a lost one (D-319, D-323). Nobody could type
+that order yet, or hear how far it is. What does a person type, and what does he hear?
+
+**Decided.**
+- *`ananke-server replace 3 --config FILE`* at the machine of node 3. The number has to be the one in the file: with the
+  wrong file nothing is sent. Its codes are those of `init`, and 0 means that this node is *settled* (D-320). Another
+  disk may go once the command has ended with 0 at the machine of the node that was replaced last. Only a command that
+  has seen its node on the way there says so: one that has lost nothing is settled too, and knows nothing of the others.
+- *The node says each second* for what it waits, each reason with its node, and whether its new store is written. That
+  the old disk is worthless is said before the first `Take`. `Told` has the codes 9 and 10 for this. An older version
+  passes over them. An order that ends since waiting is of no use says so to who typed it.
+- *A member that hears `replace` with its number* answers in how many ranges it is not settled, or that it does not
+  know. The command draws one number and sends it with each order, and the member counts for that one. So no 0 of before
+  the command ends it. The answer carries the number back, and a command passes over one to another number.
+- *`--disk-is-gone`* is named only beside a node that says in how many ranges it is not settled, and behind its price.
+  With it the command says the price again as the new store is written and at its end, which is 3 where ranges stand
+  still.
+- *The ends with 15* name the command whole, and so does a node that waits on a blank disk. `init` beside members names
+  `replace`. An `init` during a `replace` hears of that one, and a `replace` at a founding of the founding.
+- *Nobody who has had a cluster is sent to found a second one.* Where both others are blank, their disks may not be
+  mounted. So the command says to look there first, and names `init` only for nodes that have never had data. So do the
+  words of a node on a blank disk, the help of `init`, and each answer that could lead on to a founding.
+- *SHARD.md §2 is edited* under the owner's delegation of 2026-12-10.
+
+**Turned down.** That each order hears it: the simulator's orders carry no question and hear what they did before. The
+digests of its 185 families are the same as before this entry, all 1,850 lines (run 53158549075, before the review). An
+address beside "the old node still runs": no answer has the one of a store that it has heard, and it needs a new field.
+
+**Tests.** With three processes (`tests/replace.rs`): node 3 and then node 2 lose their disks, `replace` ends with 0 for
+each, and all that was written is read with each node away once. The old disk of node 3 ends with 16, and no range gets
+another leader. Node 3 is killed seven times, three of them as soon as something of the new store stands on its disk,
+and the order typed again ends with 0. One kill at least has to fall between the first write and the place: in run
+53159704777 it was four. An order waits for a node that is away and goes on by itself, and a second disk waits until the
+first new one is settled. Nothing is written while a node is away or the old one is heard. Without a cluster, and where
+the file has another part `[cluster]`, the order ends with 1. With two disks gone and `--disk-is-gone` node 2 gets its
+place, and nobody hears a value, "no such key" or "done": not before the order nor behind it, not from the two new
+stores alone nor behind their new start, and not with node 1 again (run 53162164031).
+
+In the library: the packets there and back, the words of each reason, what a node says when, and that an order without a
+question hears its end alone. Each new test was red with a fault at words written down before, beside a green control
+(runs 53141016273, 53154258605, 53155752354, 53159704777, 53160378536, 53160879746, 53161297699, 53162164031 and
+53162786667, and for the library alone 53154675585, 53156625623, 53157051559 and 53158956679). With a new store that
+counts at once a `get` had its answer and the test was red, while a put was not confirmed within five seconds, and no
+log shows why. What the test asks of a put was red with a client that tells a refused one as done (run 53162786667). No
+fault can show that nothing is written beside another part `[cluster]`: the third node that it names never answers.
+
+The review had seven points. With the old words the 0 of node 1, which had lost nothing, let the next disk go beside
+node 3, which was not settled. That was red (run 53167315879). The faults of the other points were red too (runs
+53169593012, 53170780731, 53171278090 and 53172370546), among them a node that goes on telling the first who typed the
+order, and a command that takes the answer to another number. Of the older cases two of run 53159704777 and one each of
+53160378536 and 53162164031 did not end at their words, and two did not compile: 53160879746, 53161297699 and
+53162786667 have what replaced them.
+
+Two older tests are mended. `Cluster::new` waits until each of the three is a member: a test that stopped node 3 behind
+`init` found it joining (run 53160879746). That of a directory that is not the node's own asks for the way back.
+
+Two machines with one order are shown by the simulator (D-323). Two clusters have their words in the library alone.
+
+---
+
+## D-325 — Three real nodes are killed and stopped, and the checker of the simulator judges their answers
+
+**What was missing.** The simulator runs the code of a node on a clock, a network and a disk of its own. Nobody had
+looked whether real processes keep the promise that all answers fit one order of all operations.
+
+**What is done.** `crates/ananke-server/tests/outside.rs` starts three processes of the built program. Nine clients of
+the library write, read and delete three keys at a time. Six know all three nodes, and three know one each. Besides,
+each node is asked by hand all the time. Each key's operations go to `lin::check` in the crate of `sim/`, by a
+dev-dependency. Cargo takes the circle, and a crate of its own would have moved more. A write that is *not done* is left
+out of the history. One whose end nobody knows stays open, and the clients leave its key.
+
+**The faults.** A seed draws a plan of nine. In eight of them the node that leads, or another one, is stopped (SIGSTOP,
+SIGCONT) or killed (SIGKILL), for 0.2 to 1.5 s or for 3 to 10 s, each kind once. In the ninth the node that leads is
+left alone: both others are stopped or killed for 0.5 to 3 s, then it is stopped or killed itself, and right behind it
+both others run again. The load begins when all three are members, which is a moment after the end of `init` (run
+53174312053). A fault begins when the node of the one before has been handed the lead, since whoever hands it over
+brings that node up to date first. Each run draws a new seed and prints it. `ANANKE_OUTSIDE_SEED` repeats the plan, and
+not the run.
+
+**What is asked**
+- Each key's answers fit one order, with a read of each key from each node at the end.
+- No write that began while a node was alone is done before another one runs again.
+- A write is answered within 10 s of each fault and of each return. The longest in forty runs was 3.1 s.
+- A node that stood still says within 10 s whom it takes for the leader. To a `get` it says nothing if it does not lead
+  (`server.rs`), so the question who leads stands behind the others.
+- Somebody leads, and each node can be handed the lead, in a minute. Each node gives each key. No process ends by
+  itself, and no log has a panic.
+
+**Shown red,** each fault beside green runs of the right program but where it says otherwise:
+- *Each node answers a `get` from its own copy.* In run 53164548039 one answer only was wrong, to a question by hand,
+  and the clients that know one node did not meet the fault. Since each node is asked by hand all the time it shows at
+  558 keys in the dev profile and at 782 in the sweep profile (run 53166779376), and late answers are judged too (run
+  53174312053).
+- *A leader takes its own copy for a majority.* With both others killed: red at writes that were done while it was
+  alone, and at two keys with a lost write (run 53164548039). With both others stopped: at the first alone, beside
+  controls that were red by a fault of the test (run 53163022089). Why no write was missing there has not been looked
+  up.
+- *A write is done when it is proposed, a leader panics, nobody stands for election for 12 s:* run 53159877827.
+- *A node refuses one key, a node does not say whom it follows:* run 53164548039. *Nobody says that it leads:* run
+  53168829198. *A node ends by itself just before a fault, a task of the test panics:* run 53174312053. The run then
+  goes on to its end and prints all that was wrong.
+- The second test has a wrong history by hand for each kind: an old value, a lost write, a value that was not done.
+
+**What it cannot show: an old leader that goes on answering.** With a leader that asks nobody before it answers a read,
+the test stayed green in runs 53158527409, 53159877827 and 53164548039. By the log of the last one its own clock had
+taken the lead from it as it went on (`RaftQuorumLost`), and it said that it knows no leader. With that clock switched
+off too, and with long stops of the leader only, one of two runs was red (run 53165247042). One of 17 stops gave old
+values, in 15 the node named the new leader, and in one it knew none. This fault takes a network that is cut, which is
+not built yet. **Nor does it show a missing sync.** SIGKILL is no loss of power: the kernel keeps what a killed process
+has written. With every sync of a file and of a directory taken out, three plans stayed green (run 53171685263). So
+*done* means here that a write outlives the process, and not that it is on the disk. The simulator asks for that: its
+crash sweep never excuses a record of the log that was acknowledged without a sync (D-018).
+
+**The right program** was green twenty times in each profile (run 53165247042): 3.5 million operations, 360 faults, at
+most 146 operations and 5 open ones on a key, and at most half a second to judge a run. With the questions by hand
+during the whole load it was green seven times more in each (run 53166779376). No fault of the product was found. The
+load takes 52 to 82 s. In CI it runs in the two jobs that have the tests of `ananke-server` already, which took 49 and
+33 of 90 minutes before (run 53058226443), and at night in the job for the rest of the workspace. No seed of the
+simulator moves.
+
+---
+
+_Next entry: D-326. Add one before implementing anything not covered above._

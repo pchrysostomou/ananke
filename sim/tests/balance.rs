@@ -769,8 +769,8 @@ fn cluster_share() -> u64 {
 }
 
 /// The seeds with faults of the first of the two tests that share them, or of the second. The first has them
-/// all, up to 500. In the night each has a half: a job may last two and a half hours, and one machine has work
-/// for about two with the thousand.
+/// all, up to 500. In the night each has a half: a job may last three hours, and one machine has work for about
+/// two with the thousand.
 fn cluster_half(second: bool) -> Range<u64> {
     let all = cluster_share();
     let first = if all > 500 { all / 2 } else { all };

@@ -6,4 +6,6 @@ pub mod echo;
 pub mod file;
 pub mod init;
 pub mod node;
+mod order;
+pub mod replace;
 pub mod settings;

@@ -21,6 +21,10 @@ toml.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+ananke-client = { path = "../ananke-client" }
+# `tests/outside.rs` judges the answers of real nodes with the checker of the simulator (D-325). Cargo takes this
+# circle, since nothing but the tests needs it.
+ananke-sim = { path = "../../sim" }
 tempfile.workspace = true
 
 [lints]

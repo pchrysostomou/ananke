@@ -409,7 +409,18 @@ fn a_store_that_is_not_the_nodes_own_is_told_and_not_touched() {
     let node = Node::member();
     let sound = text(&node);
     node.moves("data/NODE", false);
-    node.ends_untouched(15, &["an engine in", "no file NODE", "no way back"]);
+    let file = node.at("node.toml");
+    let back = format!(
+        "type here: ananke-server replace 1 --config {}",
+        file.display()
+    );
+    let says = [
+        "an engine in",
+        "no file NODE",
+        "keep what is there",
+        back.as_str(),
+    ];
+    node.ends_untouched(15, &says);
     let node = Node::member();
     node.moves("data/NODE", true);
     node.ends_untouched(21, &["data cannot be used: ", "Is a directory"]);
@@ -429,18 +440,22 @@ fn a_store_that_is_not_the_nodes_own_is_told_and_not_touched() {
     let restores = with(|node| node.standing = Standing::Joining(Order::Restore));
     restores.ends_untouched(15, &["begun to restore this node", "cannot restore"]);
     // D-318
-    let replaces = with(|node| node.standing = Standing::Joining(Order::Replace));
+    let adds = with(|node| node.standing = Standing::Joining(Order::Add));
     let says = [
-        "a `replace` of node 1 has begun",
+        "a `add` of node 1 has begun",
         "cannot finish",
         "one that has begun it",
     ];
-    replaces.ends_untouched(18, &says);
-    let adds = with(|node| node.standing = Standing::Joining(Order::Add));
-    adds.ends_untouched(18, &["a `add` of node 1 has begun", "cannot finish"]);
+    adds.ends_untouched(18, &says);
     // The disk of node 2 with the file of node 1.
-    let others = with(|node| (node.node, node.standing) = (2, Standing::Joining(Order::Replace)));
-    others.ends_untouched(18, &["a `replace` of node 2 has begun"]);
+    let others = with(|node| (node.node, node.standing) = (2, Standing::Joining(Order::Add)));
+    others.ends_untouched(18, &["a `add` of node 2 has begun"]);
+    // D-323: this version goes on with a `replace`, but not with another node's.
+    let replaces = with(|node| (node.node, node.standing) = (2, Standing::Joining(Order::Replace)));
+    replaces.ends_untouched(
+        15,
+        &["is the data directory of node 2", "the one of node 1"],
+    );
     let second = with(|node| node.node = 2);
     second.ends_untouched(
         15,
