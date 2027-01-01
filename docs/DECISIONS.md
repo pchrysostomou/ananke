@@ -55565,23 +55565,22 @@ tests came first, and five are red on the code as it was (run 53186371520):
   frame that is on its way then, as D-015 allows.
 - *To name a client by its IP address and port.* A late answer would be dialled, and a node may have that address one
   day.
-- *To count a frame that is still coming against the room.* A slow client would hold up what the nodes send each other.
 - *Names in the place of addresses (DNS).* Looked up at the start alone, a name takes a few lines and is wrong from the
   first move on. At each dial, it has to stand beside the address in the files, in `NODE` and in every packet's `from`.
 
 **A program of before** reads the first words as an address, cannot, and closes the connection without a word (read in
-its code, and played by a test). The new one closes its connections too, and its log has `PeerUnreachable` with "what
-answers there is no node of this version of the program".
+its code). The new one closes its too, and its log has `PeerUnreachable` with "what answers there is no node of this
+version of the program".
 
-**How it is tested.** Ten tests beside the code, with a wire that forgets a connection on which it has lost something.
-`tests/wires.rs` has three processes that listen elsewhere than they are known, one of them on `0.0.0.0`, and a client
-that reaches them through such a wire alone. Nodes 1 and 2 are cut from each other and said so after 9.5 s, and 5.0 s
-after the end of the cut that they were together again. A try of five seconds and a pause of two are the most that it
-takes.
+**How it is tested.** Ten tests beside the code, and `tests/wires.rs`: three processes that listen elsewhere than they
+are known, one of them on `0.0.0.0`, and a client that reaches them through a wire alone. Nodes 1 and 2 are cut from
+each other, say so after some ten seconds, and are together again at most seven after the end of the cut: a try of five
+and a pause of two.
 - *The code as it was* does not take the file with `0.0.0.0` (run 53189282870).
-- *Each rule left out* turns the test red that is meant for it, beside green controls: sixteen plants (runs 53189282870,
-  53190166281, 53198484009 and 53203366089). Four of them came to their words only in the last run: one had not
-  compiled, one had made an older test wait for good, and two had shown a check that said something else than it meant.
+- *Each rule left out* turns the test red that is meant for it, beside green controls: seventeen plants (runs
+  53189282870, 53190166281, 53198484009 and 53203366089). Four of them came to their words only in the last run: one had
+  not compiled, one had made an older test wait for good, and two had shown a check that said something else than it
+  meant.
 - *The rest of the programs* is green with it, 87 tests (run 53204408302). Round after round: fifteen of the test from
   outside (D-325), ten of the three processes, together again after 5.1 s at most, and ten of the tests beside the code
   (run 53205523317).
