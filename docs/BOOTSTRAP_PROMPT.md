@@ -110,9 +110,10 @@ wants it. `ananke-storage` 0.2.0 was withdrawn from crates.io on the same day, f
 D-314).** A node keeps where it heard the others last and asks for them at each start, so one
 may get another address. The log names a node that runs on an older copy of its disk. A vote,
 its answer and the word that a loss is settled name the store that they are for. Two nodes hear
-each other only with the same list of the three stores, and the higher count of a node wins. No
-command gives a node a new store yet: that is next in #459. A random sweep runs three nodes
-with the program's own settings.
+each other only with the same list of the three stores, and the higher count of a node wins. A
+list counts only where the store that gives it stands for its node on the joined one (D-319). A
+node gets a new store by `ananke-server replace` (D-324). A random sweep runs three nodes with the
+program's own settings.
 
 **2026-12-30, the nodes of the program know who they are (D-305, D-306, D-308 to D-310).**
 A node on an empty disk waits. Before, it founded anew, and an acknowledged write could be

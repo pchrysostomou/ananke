@@ -45,7 +45,7 @@ fn an_order_and_what_it_comes_to_are_read_as_they_were_written() {
         assert_eq!(Told::decode(&bytes), Some(told));
     }
     assert_eq!(Asked::decode(&[4, 0, 0, 0, 0, 0, 0, 0, 0]), None);
-    assert_eq!(Told::decode(&[9; 17]), None);
+    assert_eq!(Told::decode(&[11; 17]), None);
 }
 
 /// A version of before reads it as an order that it does not know, and says so.
@@ -71,6 +71,78 @@ fn the_order_replace_is_read_as_it_was_written() {
     };
     let init = [&init.encode()[..], &[1]].concat();
     assert_eq!(Replaces::decode(&init), None, "an `init` is no `replace`");
+}
+
+/// The question stands behind what a version of before reads, so that one takes the order as it was.
+// D-324
+#[test]
+fn a_replace_that_asks_is_the_same_order_with_a_question_behind_it() {
+    let order = Replaces {
+        node: 3,
+        gone: true,
+    };
+    let bytes = order.asking(u64::MAX - 7);
+    assert_eq!(&bytes[..10], &order.encode()[..], "what stood there before");
+    assert_eq!(Replaces::decode(&bytes), Some(order));
+    assert_eq!(Replaces::question(&bytes), Some(u64::MAX - 7));
+    assert_eq!(Replaces::question(&bytes[..17]), None, "cut off");
+    assert_eq!(
+        Replaces::question(&order.encode()),
+        None,
+        "one that asks nothing"
+    );
+    assert_eq!(
+        Replaces::question(&order.asking(0)),
+        None,
+        "0 is no question"
+    );
+}
+
+/// Each answer to a `replace` comes as it was said. Its codes are 9 and 10, which a version of before does not know and
+/// passes over, and so does this one a reason of a later version.
+// D-324
+#[test]
+fn what_a_node_says_to_a_replace_is_read_as_it_was_written() {
+    let all = [
+        Waits::Beyond,
+        Waits::AnotherCluster(2),
+        Waits::NoCluster,
+        Waits::TwoClusters,
+        Waits::Answer(u64::MAX),
+        Waits::NoMember(1),
+        Waits::OldStore(2),
+        Waits::Unsettled(1, None),
+        Waits::Unsettled(2, Some(0)),
+        Waits::Unsettled(2, Some(u32::MAX)),
+        Waits::OldRuns(1),
+        Waits::Quiet,
+        Waits::AnotherStore(2),
+        Waits::Behind(1),
+    ];
+    let numbers: Vec<u8> = all.iter().map(|waits| waits.number()).collect();
+    assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 8, 8, 9, 10, 11, 12]);
+    for begun in [false, true] {
+        for waits in all.into_iter().map(Some).chain([None]) {
+            let told = Told::Replaces(begun, waits);
+            let bytes = told.encode();
+            assert_eq!((bytes.len(), bytes[0], bytes[10]), (17, 9, u8::from(begun)));
+            assert_eq!(bytes[9], waits.map_or(0, Waits::number), "{told:?}");
+            assert_eq!(Told::decode(&bytes), Some(told));
+        }
+    }
+    let mut later = Told::Replaces(true, None).encode().to_vec();
+    later[9] = 13;
+    assert_eq!(Told::decode(&later), None, "a reason of a later version");
+    for ranges in [None, Some(0), Some(41), Some(u32::MAX)] {
+        let told = Told::Unsettled(u64::MAX - 7, ranges);
+        let bytes = told.encode();
+        assert_eq!((bytes.len(), bytes[0]), (17, 10));
+        assert_eq!(
+            Told::decode(&bytes),
+            Some(told),
+            "the question comes back, and not known is no 0"
+        );
+    }
 }
 
 fn place(id: u8) -> SocketAddr {
@@ -115,7 +187,6 @@ async fn waits<E: Environment>(env: E, whole: bool, three: [u64; 3]) {
 
 /// A client at place 9 asks node 1 for a write. What it hears.
 async fn asks<E: Environment>(env: E, heard: Arc<Mutex<Vec<(Kind, Bytes)>>>) {
-    let socket = env.net().bind(place(9)).await.expect("a socket");
     let request = RangedRequest {
         generation: FIRST_GENERATION,
         range: RangeId(2),
@@ -128,8 +199,20 @@ async fn asks<E: Environment>(env: E, heard: Arc<Mutex<Vec<(Kind, Bytes)>>>) {
             },
         },
     };
+    says(env, 9, Kind::Carried, request.encode(), heard).await;
+}
+
+/// A program at place `at` sends `body` to node 1. What it hears.
+async fn says<E: Environment>(
+    env: E,
+    at: u8,
+    kind: Kind,
+    body: Bytes,
+    heard: Arc<Mutex<Vec<(Kind, Bytes)>>>,
+) {
+    let socket = env.net().bind(place(at)).await.expect("a socket");
     let head = Head {
-        kind: Kind::Carried,
+        kind,
         cluster: 0,
         node: 0,
         store: 0,
@@ -137,7 +220,7 @@ async fn asks<E: Environment>(env: E, heard: Arc<Mutex<Vec<(Kind, Bytes)>>>) {
         to: 0,
         counts: [0; 3],
     };
-    let packet = head.seal(&request.encode());
+    let packet = head.seal(&body);
     socket.send(place(1), packet).await.expect("sent");
     while let Ok((_, packet)) = socket.recv().await {
         if let Read::Whole(head, body) = Head::read(&packet) {
@@ -252,4 +335,119 @@ fn only_who_joins_by_init_counts_as_founding() {
     assert_eq!(of(Variant::Correct), right, "blank, member, and the orders");
     let before = [false, true, false, false, false, false];
     assert_eq!(of(Variant::ReplaceFounds), before, "before D-318");
+}
+
+/// Node 1 gets an order `replace`. It says twice how far it is, and then that it is a member.
+async fn goes_on<E: Environment>(env: E) {
+    let is = identity::<E>([1, 2, 3], Variant::Correct);
+    let socket = env.net().bind(place(1)).await.expect("a socket");
+    let named = Named::node(env.clone(), socket, is.clone());
+    let mut wire = Wire::new(env, &named, is);
+    while !matches!(wire.next().await, Event::Replace(_)) {}
+    let far = [Told::Replaces(false, None), Told::Replaces(true, None)];
+    for told in far.into_iter().chain([Told::Member(1, 50)]) {
+        wire.tell(told).await;
+    }
+    loop {
+        wire.next().await;
+    }
+}
+
+/// What the order `body` hears.
+fn hears(body: Bytes) -> Vec<Told> {
+    let mut sim = Sim::new(SimConfig::new(1));
+    let (nine, one) = (sim.add_node(), sim.add_node());
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let (first, person) = (sim.env(one), sim.env(nine));
+    first.clone().spawn("one", goes_on(first));
+    person
+        .clone()
+        .spawn("nine", says(person, 9, Kind::Order, body, heard.clone()));
+    sim.run_for(Duration::from_secs(3));
+    told(&heard)
+}
+
+/// What a person has been told so far.
+fn told(heard: &Mutex<Vec<(Kind, Bytes)>>) -> Vec<Told> {
+    let heard = heard.lock().expect("no panic").clone();
+    let told = heard.iter().filter(|(kind, _)| *kind == Kind::Told);
+    told.map(|(_, body)| Told::decode(body).expect("whole"))
+        .collect()
+}
+
+/// An order without a question is one of an older command or of the simulator. It hears the end and no progress.
+// D-324
+#[test]
+fn only_an_order_with_a_question_hears_how_far_it_is() {
+    let order = super::super::Replaces {
+        node: 1,
+        gone: false,
+    };
+    let end = Told::Member(1, 50);
+    let all = [
+        Told::Replaces(false, None),
+        Told::Replaces(true, None),
+        end.clone(),
+    ];
+    assert_eq!(
+        hears(order.asking(5)),
+        all,
+        "an order with a question hears each word"
+    );
+    assert_eq!(
+        hears(order.encode()),
+        [end],
+        "an order without a question hears its end alone"
+    );
+}
+
+/// Node 1 gets the order twice, and says how far it is behind each.
+async fn is_asked_twice<E: Environment>(env: E) {
+    let is = identity::<E>([1, 2, 3], Variant::Correct);
+    let socket = env.net().bind(place(1)).await.expect("a socket");
+    let named = Named::node(env.clone(), socket, is.clone());
+    let mut wire = Wire::new(env, &named, is);
+    for told in [Told::Replaces(false, None), Told::Replaces(true, None)] {
+        while !matches!(wire.next().await, Event::Replace(_)) {}
+        wire.tell(told).await;
+    }
+    loop {
+        wire.next().await;
+    }
+}
+
+/// The order is typed again at another place while the same process is at it. From then on that one is told, and the
+/// first one is not.
+// D-324
+#[test]
+fn who_types_the_order_again_is_the_one_who_is_told() {
+    let mut sim = Sim::new(SimConfig::new(1));
+    let (one, eight, nine) = (sim.add_node(), sim.add_node(), sim.add_node());
+    let node = sim.env(one);
+    node.clone().spawn("one", is_asked_twice(node));
+    let order = super::super::Replaces {
+        node: 1,
+        gone: false,
+    };
+    let [first, again] = [(eight, 8), (nine, 9)].map(|(at, place)| {
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let (person, body) = (sim.env(at), order.asking(u64::from(place)));
+        person.clone().spawn(
+            "person",
+            says(person, place, Kind::Order, body, heard.clone()),
+        );
+        sim.run_for(Duration::from_secs(1));
+        heard
+    });
+    let (first, again) = (told(&first), told(&again));
+    assert_eq!(
+        again,
+        [Told::Replaces(true, None)],
+        "who types the order again is told"
+    );
+    assert_eq!(
+        first,
+        [Told::Replaces(false, None)],
+        "the first one is told no more"
+    );
 }
