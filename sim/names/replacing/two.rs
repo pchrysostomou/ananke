@@ -1,7 +1,8 @@
 //! Two blank machines get the same order ([`two_machines`]), each with the file of the node that is lost.
 //!
 //! Each of them draws a store of its own, and both want the place under the same count. On half of the seeds their
-//! seconds lie within 30 ms of each other, so that their `Take`s cross on the way to the two others. Then one of them
+//! seconds lie within 4 ms of each other, so that their `Take`s can cross on the way to the two others. On the other
+//! half one of those two has a slow disk, and is asked again before it has written its list. Then one of the machines
 //! has the place on both lists, or each of them has it on one. Where one has it the other one waits, and by the seed
 //! the first one is lost later and the other one gets its place. Where none has it one of them is stopped, and the
 //! one that is left gets the place.
@@ -74,11 +75,7 @@ pub fn two_machines(seed: u64, rules: Variant) -> Result<Steps, String> {
     // The second one is at an address that no other node has in this course.
     let places = [10 + first, 11 + first % 3];
     let close = seed.is_multiple_of(2);
-    let between = if close {
-        Duration::from_secs(seed / 2 % 3) + drawn(30)
-    } else {
-        drawn(4000)
-    };
+    let between = drawn(4) * if close { 1 } else { 1000 };
     let order = it.is_ordered_at(first, places[0]);
     let one = it.places[&first].1;
     it.cluster.sim.run_for(between);
@@ -90,7 +87,15 @@ pub fn two_machines(seed: u64, rules: Variant) -> Result<Steps, String> {
         it.fails(two.or(what).unwrap_or_default())
     };
     cuts(seed, &wrote, 1);
+    // `NODE` is written in eight operations, so this one needs the better part of a second for its list.
+    let slow = it.places[&(1 + (first + seed / 8 % 2) % 3)].1;
+    if !close {
+        let (least, most) = (Duration::from_millis(60), Duration::from_millis(120));
+        it.cluster.sim.set_disk_delay(slow, least, most);
+    }
     it.cluster.sim.run_for(Duration::from_secs(30));
+    let none = Duration::ZERO;
+    it.cluster.sim.set_disk_delay(slow, none, none);
 
     let member = |sim: &Sim, of: NodeId| {
         let has = has_its_place(first);

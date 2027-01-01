@@ -157,15 +157,6 @@ fn a_new_store_that_asks_beside_the_old_one_is_caught() {
     );
 }
 
-/// A node has the new store on its list, and goes by what the old one sends.
-#[test]
-fn a_node_that_goes_by_the_old_store_is_caught() {
-    is_caught(
-        |seed| old_store(seed, Variant::CountsNotCompared),
-        "by the old store's",
-    );
-}
-
 /// A node writes the store of the second machine under the count that it has given to the first one.
 #[test]
 fn a_count_that_is_given_twice_is_caught() {

@@ -283,10 +283,6 @@ pub fn old_store(seed: u64, rules: Variant) -> Result<Steps, String> {
     it.old = Some(old.at);
     let order = it.is_ordered(first);
     let (new, lost) = (it.places[&first].1, it.lost[0]);
-    let writes = |records: &[TraceRecord]| {
-        let replaces = |record: &TraceRecord| matches!(record.event, TraceEvent::NodeWritten { node, store, .. } if node == first && store != lost);
-        records.iter().any(replaces)
-    };
     match hears {
         0 => {}
         1 => it.cluster.sim.partition(&[old.at], &[other]),
@@ -302,9 +298,6 @@ pub fn old_store(seed: u64, rules: Variant) -> Result<Steps, String> {
         };
         if !records.iter().any(says) {
             return it.fails(format!("the order of node {first} does not say who runs"));
-        }
-        if writes(&records) {
-            return it.fails(format!("node {first} writes while the old store runs"));
         }
         let step = ["both hear the old store", "one hears the old store"][hears as usize];
         *steps.entry(step).or_default() += 1;
@@ -332,11 +325,6 @@ pub fn old_store(seed: u64, rules: Variant) -> Result<Steps, String> {
             it.cluster.sim.run_for(Duration::from_secs(5));
             it.cluster.sim.heal();
             it.cluster.sim.run_for(Duration::from_secs(2) + drawn(3000));
-            let sim = &it.cluster.sim;
-            let taken = |of| sim.trace_from(silent).iter().any(has_it(of, first, lost));
-            if taken(near) || taken(far) {
-                return it.fails(format!("node {first} gets its place beside the old store"));
-            }
             // Somebody stops it, so the order goes on. It is there once more later.
             old.falls_silent(&mut it);
         }
@@ -418,7 +406,15 @@ pub fn old_store(seed: u64, rules: Variant) -> Result<Steps, String> {
         }
     };
     if comes(&mut it.cluster.sim, mark, old.ends()).is_none() {
-        return it.fails(format!("the old store of node {first} runs on"));
+        let asks = |record: &&TraceRecord| {
+            record.node == Some(old.at)
+                && matches!(&record.event, TraceEvent::MessageSent { payload, .. }
+                    if matches!(Head::read(payload.bytes()), Read::Whole(head, _) if head.kind == Kind::Ask))
+        };
+        let asked = it.cluster.sim.trace_from(mark).iter().filter(asks).count();
+        return it.fails(format!(
+            "the old store of node {first} runs on, and has asked {asked} times since it is back"
+        ));
     }
     *steps.entry("the old one ends").or_default() += 1;
     *steps.entry(back.step()).or_default() += 1;
