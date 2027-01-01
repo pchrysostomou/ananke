@@ -16,10 +16,10 @@ story of each phase in its [devlog](docs/devlog).
   takes itself for a new one, and a write that a client was told is done can be lost
   ([#43](https://github.com/pchrysostomou/ananke/issues/43)). A program of your own that runs `ananke_shard::server::run`
   has this only where it gives the node an identity. Such a server founds nothing. At one of the three founding nodes its
-  start ends on an empty disk. Any other node starts there as a new one, so your program has to look at the disk before
-  that. Still open: a node of `ananke-server` whose disk is lost cannot be filled again
-  ([#459](https://github.com/pchrysostomou/ananke/issues/459)), and one that goes on from an older copy of its disk is not
-  stopped ([#460](https://github.com/pchrysostomou/ananke/issues/460)).
+  start ends on an empty disk, but not once its store has been rebuilt. Then, and at any other node, it starts there as a
+  new one, so your program has to look at the disk before each start. Still open: a node of `ananke-server` whose disk is
+  lost cannot be filled again ([#459](https://github.com/pchrysostomou/ananke/issues/459)), and one that goes on from an
+  older copy of its disk is not stopped ([#460](https://github.com/pchrysostomou/ananke/issues/460)).
 - **A node may get another address, and the nodes go by one list of their stores.** A node keeps where it heard the others
   last, and asks for them at each start. [docs/RUNNING.md](docs/RUNNING.md) says how to give one another address.
   `ananke-client --cluster NUMBER` names the cluster that you mean. Where a node runs on an older copy of its disk, the log
