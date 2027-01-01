@@ -1,7 +1,8 @@
 //! Two blank machines get the same order ([`two_machines`]), each with the file of the node that is lost.
 //!
 //! Each of them draws a store of its own, and both want the place under the same count. On half of the seeds their
-//! seconds lie within 1 ms of each other, most of them closer, so that their `Take`s can cross on the way to the two others. On the other
+//! seconds lie within 1 ms of each other, most of them closer, and each message takes a
+//! time of its own, so that their `Take`s can come to the two others in two orders. On the other
 //! half one of those two has a slow disk, and is asked again before it has written its list. Then one of the machines
 //! has the place on both lists, or each of them has it on one. Where one has it the other one waits, and by the seed
 //! the first one is lost later and the other one gets its place. Where none has it one of them is stopped, and the
@@ -12,6 +13,8 @@
 //! - Nobody writes two stores of one node under one count.
 //! - Whoever votes as that node has its store on the lists of both others, so the two never vote both.
 // D-323
+
+use ananke_env::sim::NetFaults;
 
 use super::*;
 
@@ -82,6 +85,14 @@ pub fn two_machines(seed: u64, rules: Variant) -> Result<Steps, String> {
     } else {
         drawn(4000)
     };
+    if close {
+        // By itself each message takes one millisecond, so two of them come to both of the others in one order.
+        it.cluster.sim.set_net(NetFaults {
+            delay_min: Duration::from_micros(500),
+            delay_max: Duration::from_millis(3),
+            ..NetFaults::default()
+        });
+    }
     let order = it.is_ordered_at(first, places[0]);
     let one = it.places[&first].1;
     it.cluster.sim.run_for(between);
@@ -148,9 +159,11 @@ pub fn two_machines(seed: u64, rules: Variant) -> Result<Steps, String> {
                 matches!(&record.event, TraceEvent::NodeWritten { node, state: "member", known, counts, .. }
                     if *node == first && known.iter().zip(counts).any(|(id, count)| *id == first && *count > 2))
             });
-            *steps
-                .entry("it has the place under a later count")
-                .or_default() += usize::from(later);
+            if later {
+                *steps
+                    .entry("it has the place under a later count")
+                    .or_default() += 1;
+            }
             it.places.insert(first, (places[has], machines[has]));
             if comes(&mut it.cluster.sim, order, is_settled(first)).is_none() {
                 return it.fails(format!("the new store of node {first} is not settled"));

@@ -78,6 +78,22 @@ const CRASHES: [(&str, u64); 16] = [
     ("reads", 4_033_443),
 ];
 
+/// The same of the course of three crashes (run 53156719765).
+const THREE: [(&str, u64); 12] = [
+    ("the first time the power goes before S4", 615),
+    ("the first time the power goes behind S4", 385),
+    ("the first time the power goes before S6", 641),
+    ("the first time the power goes behind S6", 359),
+    ("the second time the power goes before S4", 394),
+    ("the second time the power goes behind S4", 270),
+    ("the second time the power goes before S6", 248),
+    ("the second time the power goes behind S6", 88),
+    ("each range goes on without a third", 1000),
+    ("a range is cut in two", 668),
+    ("writes", 2_905_225),
+    ("reads", 2_904_867),
+];
+
 /// Asks that a course came to each step of `shown` at least half as often as that says, by the number of seeds.
 fn came(steps: &Steps, shown: &[(&str, u64)]) {
     let times = |step| steps.get(step).copied().unwrap_or_default() as u64;
@@ -165,7 +181,8 @@ fn one_of_two_machines_with_one_order_gets_the_place() {
 /// Two nodes are replaced, and three machines lose their power meanwhile.
 #[test]
 fn two_nodes_are_replaced_over_three_crashes() {
-    sweeps(|seed| three_crashes(seed, Variant::Correct));
+    let steps = sweeps(|seed| three_crashes(seed, Variant::Correct));
+    came(&steps, &THREE);
 }
 
 /// The old store is told that another one has its place, and goes on.
