@@ -409,7 +409,18 @@ fn a_store_that_is_not_the_nodes_own_is_told_and_not_touched() {
     let node = Node::member();
     let sound = text(&node);
     node.moves("data/NODE", false);
-    node.ends_untouched(15, &["an engine in", "no file NODE", "no way back"]);
+    let file = node.at("node.toml");
+    let back = format!(
+        "type here: ananke-server replace 1 --config {}",
+        file.display()
+    );
+    let says = [
+        "an engine in",
+        "no file NODE",
+        "keep what is there",
+        back.as_str(),
+    ];
+    node.ends_untouched(15, &says);
     let node = Node::member();
     node.moves("data/NODE", true);
     node.ends_untouched(21, &["data cannot be used: ", "Is a directory"]);

@@ -1235,7 +1235,10 @@ may have held a replica of that range. A placeholder on any other node carries t
 mark and not this one.
 
 A server of a node that knows who it is (SHARD.md §2) is made only once the node is a member. So a node on
-an empty disk runs no server at all: it votes for nobody, and waits for an operator (D-306, D-309).
+an empty disk runs no server at all: it votes for nobody, and waits for an operator (D-306, D-309). Where a person
+types `replace` there, it takes the place of the lost one with a store of its own: both other nodes have that store on
+their disks first and drop whatever the old one sends, and its server starts as one that has lost what it had, which
+votes only behind its fence (D-319, D-323, D-324).
 
 **A server keeps its id only as long as its disk.** The fence, and D-035 before it, rest
 on one fact: under one server id a group meets one store that can vote, the first, and

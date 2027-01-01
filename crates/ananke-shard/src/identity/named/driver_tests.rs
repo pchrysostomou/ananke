@@ -156,7 +156,8 @@ impl Three {
         while let Some(next) = event.take() {
             for action in self.state.step(next) {
                 let does = match action {
-                    Action::Say(_) => continue,
+                    // D-324: what it tells to whoever has typed the order has tests of its own.
+                    Action::Say(_) | Action::Tell(_) => continue,
                     Action::Look => {
                         event = Some(Event::Found(self.finds()));
                         continue;
