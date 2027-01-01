@@ -380,19 +380,20 @@ fn goes_on(name: &str, course: Made) {
     );
     let came = runs.iter().filter(|(run, _)| run.came).count();
     let marked = runs.iter().filter(|(run, _)| run.marked).count();
-    let quick = runs.iter().filter(|(run, _)| run.most == QUICK).count();
+    let quick = |run: &made_after::Report| run.came && run.most == QUICK;
+    let quick = runs.iter().filter(|(run, _)| quick(run)).count();
     let anew = runs.iter().filter(|(run, _)| run.anew).count();
     println!(
         "{name}: {came} of {} seeds came to it, with a mark on {marked}; each range went on within {QUICK} election \
          timeouts on the {quick} whose round trip is shorter than one, and within {SLOW} on the other {}; node 3 went \
          down in between on {anew}",
         runs.len(),
-        runs.len() - quick
+        came - quick
     );
     let slow = runs
         .iter()
         .all(|(run, _)| [QUICK, SLOW].contains(&run.most));
-    assert!(slow && 2 * quick > runs.len(), "quick on {quick} seeds");
+    assert!(slow && 2 * quick > came, "quick on {quick} seeds");
     assert!(
         course != Made::Behind || 4 * anew >= runs.len(),
         "node 3 went down on {anew} seeds"
