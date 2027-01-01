@@ -9,7 +9,7 @@
 //! Three more courses stand for one thing each: a settled node that hears nobody ([`silent`]), one from which an install
 //! takes a right half ([`behind`]), and one to which some ranges do not come for a while ([`kept_away`]).
 //!
-//! In a fifth one a client asks a settled node whose machine stood still with its clock ([`stood_still`]).
+//! In a fourth one a client asks a settled node whose machine stood still with its clock ([`stood_still`]).
 // D-320
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -429,10 +429,11 @@ pub fn behind(seed: u64) -> Result<bool, String> {
 /// The number of the question that the client of [`stood_still`] asks.
 const QUESTION: u64 = 320;
 
-/// In how many ranges node 3 is not settled by each of its answers to that question that nobody has looked at yet.
-type Answers = Arc<Mutex<Vec<Option<u32>>>>;
+/// The answers of node 3 to that question: when each was there, and in how many ranges the node is not settled by it.
+type Answers = Arc<Mutex<Vec<(Instant, Option<u32>)>>>;
 
-/// Asks node 3 ten times a second who it is, each time by the same question, and keeps what it answers.
+/// Asks node 3 ten times a second who it is, each time by the same question, and keeps what it answers and when that was
+/// there.
 async fn asks_on(env: SimEnv, answers: Answers) {
     let sock = env.net().bind(client_addr(CLIENTS + 1)).await;
     let sock = Named::client_of(env.clone(), sock.expect("a socket"), None);
@@ -446,21 +447,62 @@ async fn asks_on(env: SimEnv, answers: Answers) {
             let here = taken.head.filter(|head| head.kind == Kind::Here);
             let here = here.and_then(|_| Here::decode(&taken.body));
             if let Some(here) = here.filter(|here| here.question == QUESTION) {
-                tally(&answers).push(here.unsettled);
+                tally(&answers).push((env.clock().now(), here.unsettled));
             }
         }
     }
 }
 
 /// What came of a run of [`stood_still`]. Each has reached the split, and node 1 has thrown it away.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct Stood {
     /// How many answers node 3 gave to the client once it went on.
     pub answers: usize,
     /// How many of them had a number.
     pub numbers: usize,
+    /// How many of them had the number 0.
+    pub none: usize,
     /// Whether the right half came to have a replica on node 3 that votes.
     pub came: bool,
+}
+
+/// Whether the right half `range` had a replica on `node` at the instant `at` that votes, by all of `records`.
+///
+/// It is there from the line that it was made, and has to be made after a loss of the node. One with a mark votes from
+/// its word on. The line of the mark comes after the other one, so a mark counts whenever its line comes.
+///
+/// The first `RaftTerm` of the replica is not asked for. Without a mark it votes as soon as it is there, and that line
+/// comes only with the first leader or candidate that it hears: up to 1.3 seconds after a 0 that was right (run
+/// 53066520775).
+///
+/// # Errors
+///
+/// What the range lacks.
+fn votes_there(
+    records: &[TraceRecord],
+    node: NodeId,
+    range: u64,
+    at: Instant,
+) -> Result<(), &'static str> {
+    let (mut there, mut marked, mut told) = (false, false, false);
+    for record in records.iter().filter(|record| record.node == Some(node)) {
+        let by_then = record.at <= at;
+        match record.event {
+            TraceEvent::RangeCreated { range: of, .. } if of == range && by_then => {
+                (there, told) = (true, false);
+            }
+            TraceEvent::RangeRemoved { range: of, .. } if of == range && by_then => there = false,
+            TraceEvent::RaftRefused { .. } if by_then => there = false,
+            TraceEvent::RaftReseeded { range: of, .. } if of == range => marked = true,
+            TraceEvent::RaftVotesAgain { range: of, .. } if of == range && by_then => told = true,
+            _ => {}
+        }
+    }
+    match (there, marked && !told) {
+        (false, _) => Err("is not there"),
+        (true, true) => Err("waits for its word"),
+        (true, false) => Ok(()),
+    }
 }
 
 /// Node 3 is settled and does not hear node 2, and its machine stands still with its clock. The others split the user
@@ -468,8 +510,10 @@ pub struct Stood {
 /// client begin to ask node 3 by a question of its own. Seconds later the machine goes on, and what node 1 said before
 /// the split is fresh by its clock.
 ///
-/// The right half has a replica on node 1 alone then. So this looks at that range itself: a replica of node 3 from
-/// before the split spans it, which the check of the trace lets pass. The nodes go by `rules`.
+/// The right half has a replica on node 1 alone then, unless packets that waited at the socket of node 3 hold the split:
+/// it makes the right half from its own log as it goes on. So each 0 is held against that range itself.
+/// A replica of node 3 from before the split spans it, which the check of the other courses lets pass.
+/// The nodes go by `rules`.
 ///
 /// # Errors
 ///
@@ -496,7 +540,8 @@ pub fn stood_still(seed: u64, rules: Variant) -> Result<Stood, String> {
             seen.thrown_away.contains(&(1, FIRST_USER_RANGE))
         })?;
         stage.goes_down(2);
-        let env = stage.sim.add_node();
+        // Its clock is that of the trace.
+        let env = stage.sim.add_node_with_clock(0, 0);
         let env = stage.sim.env(env);
         env.clone().spawn("asks", asks_on(env, answers.clone()));
         stage.sim.run_for(LONG);
@@ -505,29 +550,27 @@ pub fn stood_still(seed: u64, rules: Variant) -> Result<Stood, String> {
     };
     let right = goes().map_err(|late| format!("seed {seed}: not in time: {late}"))?;
 
-    let mut stood = Stood::default();
-    let step = Duration::from_millis(10);
-    for _ in 0..LONG.as_millis() / step.as_millis() {
-        stage.sim.run_for(step);
-        stage.seen.read(&stage.sim, &stage.nodes);
-        let votes = stage.seen.votes_in(FIRST, right);
-        stood.came |= votes;
-        for said in std::mem::take(&mut *tally(&answers)) {
-            if said == Some(0) && !votes {
-                return Err(format!(
-                    "seed {seed}: node 3 says that it is settled, and range {right} has no replica there that votes"
-                ));
-            }
-            stood.answers += 1;
-            stood.numbers += usize::from(said.is_some());
-        }
+    stage.sim.run_for(LONG);
+
+    let (records, answers) = (stage.sim.trace(), tally(&answers).clone());
+    let there = |at| votes_there(&records, stage.nodes[pick(FIRST - 1)], right, at);
+    for (at, _) in answers.iter().filter(|(_, said)| *said == Some(0)) {
+        there(*at).map_err(|what| {
+            let says = "node 3 says that it is settled";
+            format!("seed {seed}: {says}, and range {right} {what}, by its answer at {at:?}")
+        })?;
     }
-    if stood.answers == 0 {
+    if answers.is_empty() {
         return Err(format!("seed {seed}: node 3 went on and answered nothing"));
     }
-    settled_where_it_says_so(&stage.sim.trace(), &stage.nodes)
+    settled_where_it_says_so(&records, &stage.nodes)
         .map_err(|why| format!("seed {seed}: {why}"))?;
-    Ok(stood)
+    Ok(Stood {
+        answers: answers.len(),
+        numbers: answers.iter().filter(|(_, said)| said.is_some()).count(),
+        none: answers.iter().filter(|(_, said)| *said == Some(0)).count(),
+        came: there(stage.sim.now()).is_ok(),
+    })
 }
 
 impl Stage {
