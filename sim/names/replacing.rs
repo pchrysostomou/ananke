@@ -445,7 +445,8 @@ impl Place {
 /// How long an operation of the disk takes at the node that is to lose its power, so that this can come between two.
 const SLOW: (Duration, Duration) = (Duration::from_millis(2), Duration::from_millis(6));
 
-/// What is wrong in `records` with the lists, with the votes of new stores, or with the order for `second`.
+/// What is wrong in `records`, at any time: with a new store that has its place, with the votes of new stores, or
+/// with the order for `second`.
 fn against(records: &[TraceRecord], lost: &[u64], first: u64, second: u64) -> Option<String> {
     let mut lists: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let (mut told, mut settled) = (BTreeSet::new(), false);
@@ -501,10 +502,22 @@ fn against(records: &[TraceRecord], lost: &[u64], first: u64, second: u64) -> Op
             _ => {}
         }
     }
-    let old = lists
+    None
+}
+
+/// Which node has one of the `lost` stores on its list in the end. Before the last new store has its place that is as
+/// it has to be.
+fn lists_a_lost_one(records: &[TraceRecord], lost: &[u64]) -> Option<String> {
+    let lists = records.iter().filter_map(|record| match &record.event {
+        TraceEvent::NodeWritten { node, stores, .. } => Some((*node, stores)),
+        _ => None,
+    });
+    let last: BTreeMap<u64, &Vec<u64>> = lists.collect();
+    let mut old = last
         .iter()
-        .find(|(_, stores)| stores.iter().any(|store| lost.contains(store)));
-    old.map(|(node, _)| format!("node {node} has a lost store on its list"))
+        .filter(|(_, stores)| stores.iter().any(|store| lost.contains(store)));
+    let node = old.next().map(|(node, _)| *node)?;
+    Some(format!("node {node} has a lost store on its list"))
 }
 
 /// The course of the module's head.
@@ -700,7 +713,8 @@ fn runs(seed: u64, rules: Variant, crashes: bool) -> Result<Steps, String> {
         .or_default() += 1;
 
     let records = it.cluster.sim.trace();
-    if let Some(what) = against(&records, &it.lost, first, second) {
+    let wrong = against(&records, &it.lost, first, second);
+    if let Some(what) = wrong.or_else(|| lists_a_lost_one(&records, &it.lost)) {
         return it.fails(what);
     }
     if let Err(two) = election_safety(crate::traced(&records)) {
