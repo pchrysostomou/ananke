@@ -33,7 +33,7 @@ use ananke_raft::store::{KeyPrefix, RaftStore, promise_into};
 use ananke_raft::{Message, Output, Term};
 use ananke_storage::WriteBatch;
 
-use super::{ServerHost, lock};
+use super::{Local, ServerHost, lock};
 use crate::collection::Marks;
 use crate::descriptor::RangeDescriptor;
 use crate::made_after::{Gone, speaks};
@@ -191,7 +191,9 @@ impl<E: Environment> ServerHost<E> {
         still && store.is_some_and(|store| speaks(&store, variants))
     }
 
-    /// Looks for `range` in this node's replica of the meta range, beside what else it does.
+    /// Looks for `range` in this node's replica of the meta range, beside what else it does. That is one range, which is
+    /// never split, so the replica has the record of each range that was told of. It can be behind: then the range is
+    /// found at a later question. An error of the read ends the server, as that of an apply does (D-294).
     // D-326
     fn looks_for(&self, range: RangeId, pause: Duration) {
         let now = self.env.clock().now();
@@ -199,12 +201,13 @@ impl<E: Environment> ServerHost<E> {
             return;
         };
         if self.switching.made_after.wants(range, now, pause) {
-            let switching = self.switching.clone();
+            let (switching, local) = (self.switching.clone(), self.local.clone());
             self.env.spawn("made-after", async move {
                 let now = store.engine().snapshot();
-                let records = crate::meta::records(store.engine(), &now).await;
-                let records = records.unwrap_or_default();
-                switching.made_after.found(records.values());
+                match crate::meta::records(store.engine(), &now).await {
+                    Ok(records) => switching.made_after.found(records.values()),
+                    Err(error) => local.push(Local::Failed(error)),
+                }
             });
         }
     }

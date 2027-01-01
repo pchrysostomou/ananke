@@ -7989,6 +7989,9 @@ mod failed_open_tests;
 mod fence_tests;
 
 #[cfg(test)]
+mod made_after_tests;
+
+#[cfg(test)]
 mod promise_tests;
 
 #[cfg(test)]

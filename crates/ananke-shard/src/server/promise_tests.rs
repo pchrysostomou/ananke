@@ -18,10 +18,10 @@ use crate::install::tests::{collects, on_a_node, placeholder_streamed};
 use crate::round::Stamps;
 
 /// The range that server 1 has no replica of: the upper half of X's keys.
-const R: RangeId = RangeId(9);
+pub(super) const R: RangeId = RangeId(9);
 
 /// The term in which server 1 has voted, and which server 3 then leads.
-const TERM: Term = 5;
+pub(super) const TERM: Term = 5;
 
 /// What server 1 has promised of R.
 const VOTE: Promise = Promise {
@@ -30,7 +30,7 @@ const VOTE: Promise = Promise {
 };
 
 /// R as its snapshot has it.
-fn right() -> RangeDescriptor {
+pub(super) fn right() -> RangeDescriptor {
     RangeDescriptor {
         range: R,
         start: user_key(b"k5"),
@@ -40,7 +40,11 @@ fn right() -> RangeDescriptor {
 
 /// What server 1 answers `candidate`, which asks for its vote for R in [`TERM`], once what it writes
 /// for that is on the disk: the answer's term, and whether it is a vote.
-async fn asked(env: &SimEnv, host: &ServerHost<SimEnv>, candidate: u64) -> Option<(Term, bool)> {
+pub(super) async fn asked(
+    env: &SimEnv,
+    host: &ServerHost<SimEnv>,
+    candidate: u64,
+) -> Option<(Term, bool)> {
     let answer = host.candidate_asks(&Unheld {
         range: R,
         from: ServerId(candidate),

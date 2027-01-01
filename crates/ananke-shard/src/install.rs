@@ -4702,7 +4702,7 @@ pub(crate) mod tests {
     /// The mark of the take that every stream of these tests is of, so that an answer that
     /// names no take is seen.
     // D-226
-    const TAKE: u32 = 7;
+    pub(crate) const TAKE: u32 = 7;
     /// `server` as it asks, from an address that no route here names.
     fn asker(server: ServerId) -> Asker {
         let host = u8::try_from(server.0).expect("a test's server");
@@ -6445,7 +6445,7 @@ pub(crate) mod tests {
 
     /// A checkpoint of `range`'s Raft state into `dir`, as a leader at `/leader` holds it
     /// at `index`: its snapshot record and, where given, its descriptor.
-    async fn checkpoint_of<E: Environment>(
+    pub(crate) async fn checkpoint_of<E: Environment>(
         env: &E,
         range: RangeId,
         index: Index,

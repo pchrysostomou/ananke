@@ -129,6 +129,13 @@ impl Stage {
                 let at = (FIRST, user);
                 seen.held.contains(&at) && (!told || seen.told.contains(&at))
             })?;
+            if told {
+                // What is on its way would have node 3 apply the split that its log may hold already.
+                let to = self.nodes[pick(FIRST - 1)];
+                for from in [WELL, SECOND] {
+                    self.sim.hold_frames(self.nodes[pick(from - 1)], to);
+                }
+            }
             self.cuts_off(FIRST);
             self.sim.set_net(self.net.clone());
             self.until_done("the split", Seen::is_split)?;

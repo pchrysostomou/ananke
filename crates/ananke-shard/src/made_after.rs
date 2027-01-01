@@ -90,6 +90,10 @@ pub(crate) fn speaks<E: Environment>(store: &RaftStore<E>, variants: RangeVarian
 }
 
 /// What the node keeps of it. Whoever writes a range's parts holds the range.
+///
+/// It stays small. What is asked of a range without a replica goes as an install makes one. The parts that a range gave
+/// away stay after it is gone from here, since they are true for good, and there are [`MOST`] of them at most. So for
+/// each range that the node ever had or was asked about there are some keys and numbers, until it starts anew.
 #[derive(Debug, Default)]
 pub(crate) struct MadeAfter(Mutex<State>);
 
@@ -108,9 +112,12 @@ struct State {
 }
 
 impl MadeAfter {
-    /// An install makes the replica of `range`, without a mark if it is `young`.
+    /// An install makes the replica of `range`, without a mark if it is `young`. Nobody asks its placeholder any more.
     pub(crate) fn makes(&self, range: RangeId, young: bool) {
         let mut state = lock(&self.0);
+        state.known.remove(&range);
+        state.wanted.remove(&range);
+        state.said.remove(&range);
         if young {
             state.young.insert(range);
         } else {
