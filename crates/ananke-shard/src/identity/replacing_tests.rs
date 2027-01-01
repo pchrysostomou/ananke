@@ -275,7 +275,7 @@ fn a_take_goes_out_only_by_what_both_have_said_since_the_last_one() {
         "a member that is filled as after a loss"
     );
     // What each no comes to.
-    for (why, waits, asks) in [
+    for (why, waits, back) in [
         (No::NoMember, Waits::NoMember(1), false),
         (No::Unsettled(Some(2)), Waits::Unsettled(1, Some(2)), false),
         (No::AnotherList, Waits::Behind(1), false),
@@ -285,7 +285,7 @@ fn a_take_goes_out_only_by_what_both_have_said_since_the_last_one() {
         let question = asks(&mut order);
         order.refused(&head(1, LIST), &Refused { question, why });
         assert_eq!(order.waits(), Some(waits), "{why:?}");
-        assert_eq!(!order.takes, asks, "{why:?}: whether it is back in S1");
+        assert_eq!(!order.takes, back, "{why:?}: whether it is back in S1");
     }
 }
 
