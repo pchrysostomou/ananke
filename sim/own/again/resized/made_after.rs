@@ -137,14 +137,17 @@ impl Stage {
                 self.sim.set_net(NetFaults {
                     p_drop: 0.0,
                     p_duplicate: 0.0,
+                    // A frame is on its way for longer than one step of the run takes.
+                    delay_min: Duration::from_millis(2),
                     delay_max: Duration::from_millis(3),
                     ..self.net.clone()
                 });
-                // Node 1 puts a fence behind the loss and does not hear that node 2 has it, so it says no word.
+                // Node 1 puts a fence behind the loss. Node 2 does not get it yet, so it is told no word.
                 self.closely("the fence", |seen| {
                     seen.fences.contains_key(&(user, SECOND))
                 })?;
                 let (one, two) = (self.nodes[pick(WELL - 1)], self.nodes[pick(SECOND - 1)]);
+                self.sim.hold_frames(one, two);
                 self.sim.partition(&[one], &[two]);
                 self.closely("the fence is committed", |seen| {
                     let fence = seen.fences[&(user, SECOND)];
@@ -155,7 +158,7 @@ impl Stage {
                 self.closely("node 1 has the split in its log", |seen| {
                     seen.has_what_was_asked(WELL, user)
                 })?;
-                // What node 2 gets next holds the fence and the split, if it has not got the fence alone by now.
+                // What node 2 gets next holds the fence and the split.
                 self.sim.heal();
                 self.sim.set_net(self.net.clone());
                 self.cuts_off(FIRST);
@@ -186,6 +189,10 @@ pub struct Report {
     pub right: Option<(u64, [Stands; 3])>,
     /// The first step of the run that did not end in time.
     pub late: Option<&'static str>,
+    /// Whether the run came as far as node 3 hearing the others again.
+    pub came: bool,
+    /// Whether node 3 gave the right half a mark.
+    pub marked: bool,
     /// The ranges that stand still since node 3 hears the others again, each with how many nodes vote there.
     pub still: Vec<(u64, usize)>,
     /// The run's header.
@@ -255,6 +262,11 @@ pub fn run(seed: u64, course: Course, bug: Option<RangeVariant>) -> Report {
         course,
         right: right.map(|right| (right, [1, 2, 3].map(|node| stands(node, right)))),
         late,
+        came: back.is_some(),
+        marked: records.iter().any(|record| {
+            let of = |range| right.is_some_and(|right| right == range);
+            matches!(record.event, TraceEvent::RaftReseeded { server: FIRST, range } if of(range))
+        }),
         still: back.map_or_else(Vec::new, |back| still(seen, &records, back)),
         run,
         records,
@@ -291,8 +303,8 @@ impl Report {
     #[must_use]
     pub fn figures(&self) -> String {
         format!(
-            "seed {}, {:?}, late: {:?}, still: {:?}, the right half: {:?}",
-            self.seed, self.course, self.late, self.still, self.right
+            "seed {}, {:?}, late: {:?}, still: {:?}, marked: {}, the right half: {:?}",
+            self.seed, self.course, self.late, self.still, self.marked, self.right
         )
     }
 
@@ -305,7 +317,12 @@ impl Report {
         let fail = |what: String| Err(format!("{what}: {}", self.figures()));
         holds(&self.records).or_else(fail)?;
         match (self.late, self.still.first()) {
+            (None, _) if self.marked && self.course != Course::Early => {
+                fail("node 3 gave a mark to a range that was made after its loss".into())
+            }
             (None, _) => Ok(()),
+            // Node 1 hears nobody for a moment there, and can step down where its election timeout is short.
+            (Some(_), _) if !self.came && self.course == Course::Before => Ok(()),
             (Some(STILL), Some((range, votes))) => fail(format!(
                 "range {range} stands still with nodes 1, 2 and 3 alive, and {votes} of them votes there"
             )),

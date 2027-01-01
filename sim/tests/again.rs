@@ -372,6 +372,17 @@ fn goes_on(name: &str, course: Made) {
         runs.len(),
         wrong[0]
     );
+    let came = runs.iter().filter(|(run, _)| run.came).count();
+    let marked = runs.iter().filter(|(run, _)| run.marked).count();
+    println!(
+        "{name}: {came} of {} seeds came to it, with a mark on {marked}",
+        runs.len()
+    );
+    assert!(
+        course != Made::Early || 3 * marked >= runs.len(),
+        "a mark on {marked}"
+    );
+    assert!(10 * came >= 9 * runs.len(), "{came} seeds came to it");
 }
 
 /// The user range is split while node 3, which lost its engine once, is cut off. Then node 2 loses its own, and node 3
@@ -403,7 +414,8 @@ fn a_range_whose_age_nothing_shows_waits_for_its_word() {
 fn a_rebuilt_node_that_marks_every_new_range_leaves_a_young_one_standing_still() {
     let old = Some(RangeVariant::YoungRangeMarked);
     for course in [Made::Behind, Made::Before] {
-        for (_, checked) in made_after("made-old", seeds(), course, old) {
+        let runs = made_after("made-old", seeds(), course, old);
+        for (_, checked) in runs.into_iter().filter(|(run, _)| run.came) {
             let why = checked.expect_err("a range without a leader was not missed");
             let still = "stands still with nodes 1, 2 and 3 alive, and 1 of them votes there";
             assert!(why.starts_with("range ") && why.contains(still), "{why}");

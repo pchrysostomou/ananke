@@ -189,8 +189,13 @@ fn record_key(prefix: &KeyPrefix) -> Bytes {
 /// of an install had one.
 pub(crate) fn record_into(prefix: &KeyPrefix, gone: &[Gone], batch: &mut WriteBatch) {
     if gone.is_empty() {
-        return batch.delete(record_key(prefix));
+        batch.delete(record_key(prefix));
+    } else {
+        batch.put(record_key(prefix), encode(gone));
     }
+}
+
+fn encode(gone: &[Gone]) -> Bytes {
     let mut bytes = BytesMut::new();
     for part in gone {
         bytes.put_u64(part.generation);
@@ -199,7 +204,7 @@ pub(crate) fn record_into(prefix: &KeyPrefix, gone: &[Gone], batch: &mut WriteBa
             bytes.put_slice(key);
         }
     }
-    batch.put(record_key(prefix), bytes.freeze());
+    bytes.freeze()
 }
 
 fn decode(mut bytes: Bytes) -> io::Result<Vec<Gone>> {
@@ -231,4 +236,126 @@ fn decode(mut bytes: Bytes) -> io::Result<Vec<Gone>> {
 pub(crate) async fn recorded<E: Environment>(store: &RaftStore<E>) -> io::Result<Vec<Gone>> {
     let record = store.engine().get(&record_key(store.prefix())).await?;
     record.map_or_else(|| Ok(Vec::new()), decode)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::descriptor::RangeState;
+
+    fn descriptor(range: u64, span: [&str; 2], generation: u64, since: u64) -> RangeDescriptor {
+        let [start, end] = span.map(|key| Bytes::copy_from_slice(key.as_bytes()));
+        RangeDescriptor {
+            range: RangeId(range),
+            start,
+            end,
+            generation,
+            voters: Vec::new(),
+            state: RangeState::Live,
+            since,
+        }
+    }
+
+    fn known(key: &str, generation: u64) -> Known {
+        Known::of_descriptor(&descriptor(9, [key, "z"], generation, 0))
+    }
+
+    /// A replica over `a` to `z` at generation 3 gives the part from `k` on away.
+    fn gave_away() -> Vec<Gone> {
+        let (old, new) = (
+            descriptor(2, ["a", "z"], 3, 0),
+            descriptor(2, ["a", "k"], 4, 0),
+        );
+        MadeAfter::default().after(RangeId(2), Some(&old), &new, |_| true)
+    }
+
+    #[test]
+    fn a_part_that_went_shows_what_came_to_its_keys_later() {
+        let made_after = MadeAfter::default();
+        made_after.set(RangeId(2), gave_away());
+        let shows = |range: &Known, variants| made_after.proves(range, variants);
+        let right = RangeVariants::default();
+        assert!(shows(&known("k", 4), right), "the right half of the split");
+        assert!(shows(&known("p", 7), right), "a later one further on");
+        assert!(
+            !shows(&known("c", 7), right),
+            "the replica still has that key"
+        );
+        for generation in [2, 3] {
+            let old = known("k", generation);
+            assert!(
+                !shows(&old, right),
+                "one that was there before: {generation}"
+            );
+            let any = RangeVariants::of(&[RangeVariant::ProofAtAnyGeneration]);
+            assert!(
+                shows(&old, any),
+                "the broken node believes it: {generation}"
+            );
+        }
+        made_after.set(RangeId(2), Vec::new());
+        assert!(!shows(&known("k", 4), right), "nothing went");
+    }
+
+    #[test]
+    fn a_range_keeps_no_part_where_nothing_speaks_for_it_or_nothing_went() {
+        let (old, new) = (
+            descriptor(2, ["a", "z"], 3, 0),
+            descriptor(2, ["a", "k"], 4, 0),
+        );
+        let made_after = MadeAfter::default();
+        let after = |old, new| made_after.after(RangeId(2), old, new, |_| true);
+        assert_eq!(after(None, &new), Vec::new(), "no word");
+        assert_eq!(after(Some(&old), &old), Vec::new(), "the same span");
+        assert_eq!(after(Some(&new), &old), Vec::new(), "a merge");
+        // It keeps the last ones, and none that is covered.
+        made_after.set(RangeId(2), vec![gave_away().remove(0); MOST]);
+        assert_eq!(after(Some(&old), &new).len(), MOST);
+        let none = made_after.after(RangeId(2), None, &new, |_| false);
+        assert_eq!(none, Vec::new());
+    }
+
+    /// Range 3 has taken its right neighbour in, and was taken in by range 2, which was split again. The meta range has
+    /// heard of it all but of the last right half, so its record of range 3 begins at a key that range 3 gained late.
+    #[test]
+    fn a_record_that_was_cut_shows_nothing_of_a_range_that_gained_keys() {
+        for (since, shows) in [(4, false), (0, true)] {
+            let mut records = BTreeMap::new();
+            crate::meta::merge(&mut records, &descriptor(3, ["k", "z"], 4, since), false);
+            crate::meta::merge(&mut records, &descriptor(2, ["a", "q"], 6, 5), false);
+            let record = records.values().find(|record| record.range == RangeId(3));
+            let record = record.expect("the rest of range 3");
+            assert_eq!(record.start, Bytes::from_static(b"q"));
+            assert_eq!(Known::of_record(record).is_some(), shows, "{since}");
+            let made_after = MadeAfter::default();
+            assert!(made_after.wants(RangeId(3), Instant::ZERO, Duration::from_secs(1)));
+            made_after.found(records.values());
+            assert_eq!(made_after.known(RangeId(3)).is_some(), shows, "{since}");
+        }
+    }
+
+    #[test]
+    fn one_look_goes_on_at_a_time_and_the_next_waits() {
+        let (made_after, second) = (MadeAfter::default(), Duration::from_secs(1));
+        let wants = |at: u32| made_after.wants(RangeId(3), Instant::ZERO + second * at, second);
+        assert!(wants(0));
+        assert!(!wants(5), "the first one goes on");
+        made_after.found([]);
+        assert!(wants(5));
+        made_after.found([]);
+        assert!(!wants(5), "too soon");
+        assert!(wants(6));
+    }
+
+    #[test]
+    fn a_record_comes_back_from_its_bytes_and_a_short_one_is_refused() {
+        let (prefix, gone) = (KeyPrefix::group(2), gave_away());
+        let mut batch = WriteBatch::new();
+        record_into(&prefix, &gone, &mut batch);
+        let bytes = encode(&gone);
+        assert_eq!(decode(bytes.clone()).expect("a list"), gone);
+        for short in 1..bytes.len() {
+            assert!(decode(bytes.slice(..short)).is_err(), "{short}");
+        }
+    }
 }
