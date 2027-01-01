@@ -204,9 +204,15 @@ fn what_waits_for_one_that_does_not_read_is_bounded_in_bytes() {
         // The longest frame has room as well.
         let longest = Bytes::from(vec![0; MAX_FRAME_LEN]);
         sock.send(to, longest).await.expect("sent");
-        let waits = waits_for(&sock, to);
-        assert!(waits >= MAX_FRAME_LEN, "the longest frame has no room");
-        assert!(waits <= 32 * MIB, "{waits} bytes with the longest frame");
+        let waits = waits_for(&sock, to) / MIB;
+        assert!(waits <= 32, "{waits} MiB wait with the longest frame");
+        let peers = sock.inner.shared.peers();
+        let last = peers[&to]
+            .frames()
+            .waiting
+            .back()
+            .map(|(_, frame)| frame.len());
+        assert_eq!(last, Some(MAX_FRAME_LEN), "the longest frame has no room");
     });
 }
 
@@ -325,7 +331,8 @@ fn a_frame_that_comes_slowly_is_no_silence() {
         stream.write_u64(1).await.expect("an id");
         for part in 0..8 {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            stream.write_u8(part).await.expect("a part");
+            // It fails once the other side has given the connection up, and then the frame does not arrive.
+            let _ = stream.write_u8(part).await;
         }
         let frame = within(5, sock.recv()).await;
         let (from, frame) = frame.expect("the slow frame is lost").expect("a frame");

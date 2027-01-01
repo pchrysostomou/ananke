@@ -491,9 +491,9 @@ mod tests {
     fn a_node_listens_where_it_wants_and_is_known_by_its_address() {
         let on = |listen: &str| SAMPLE.replace("#listen = \"127.0.0.1:7101\"", listen);
         let text = on("listen = \"0.0.0.0:7101\"");
-        let wrong = read(&text).err().map(|wrong| wrong.to_string());
+        let wrong = read(&text).expect_err("a local address alone").to_string();
         let local = "0.0.0.0:7101 is not a local address";
-        assert!(wrong.is_some_and(|wrong| wrong.contains(local)), "{text}");
+        assert!(wrong.contains(local), "{wrong}");
         let text = text.replace("#insecure_network = false", "insecure_network = true");
         let settings = read(&text).expect("a file").settings;
         let known = "127.0.0.1:7101".parse().expect("an address");
