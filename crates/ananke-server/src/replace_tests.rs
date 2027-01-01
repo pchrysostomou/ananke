@@ -60,7 +60,10 @@ const WAITS: [(Waits, [&str; 2]); 13] = [
     ),
     (
         Waits::Unsettled(2, None),
-        ["node 2 does not know yet", "a version that cannot say it"],
+        [
+            "node 2 does not know yet whether it is settled, or runs a version that cannot say it. Wait",
+            "goes on by itself once node 2 says that it is settled",
+        ],
     ),
     (
         Waits::OldRuns(1),
@@ -115,8 +118,10 @@ fn each_reason_to_wait_has_its_words_and_the_word_of_a_lost_disk_its_price() {
             names_init_last(&said);
             let founds = said.contains("ananke-server init");
             assert_eq!(founds, waits == Waits::NoCluster, "{waits:?}: {said}");
-            // The one place that names the word, behind what it costs.
-            let unsettled = matches!(waits, Waits::Unsettled(..));
+            // The one place that names the word, behind what it costs. Without a number it is too early for it.
+            let unsettled = matches!(waits, Waits::Unsettled(_, Some(_)));
+            let named = said.contains("--disk-is-gone");
+            assert_eq!(named, unsettled, "{waits:?}: {said}");
             let word = said.find("replace 3 --config /etc/node-3.toml --disk-is-gone");
             assert_eq!(word.is_some(), unsettled, "{waits:?}: {said}");
             if let Some(word) = word {

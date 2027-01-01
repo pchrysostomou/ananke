@@ -287,13 +287,17 @@ impl Replace {
                 "an old disk of node {node} answers, whose place another one has. Stop that one, and start node \
                  {node} on the disk that has its place"
             ),
-            Waits::Unsettled(node, ranges) => {
+            // One that has just started does not know it for a moment. The word that has its price is for who waits
+            // beside a number.
+            Waits::Unsettled(node, None) => format!(
+                "node {node} does not know yet whether it is settled, or runs a version that cannot say it. Wait, and \
+                 node {id} goes on by itself once node {node} says that it is settled. If nothing else comes, see \
+                 that node {node} runs this version and reaches the others"
+            ),
+            Waits::Unsettled(node, Some(ranges)) => {
                 let is = match ranges {
-                    None => format!(
-                        "node {node} does not know yet whether it is settled, or runs a version that cannot say it"
-                    ),
-                    Some(1) => format!("node {node} is not settled in 1 range yet"),
-                    Some(ranges) => format!("node {node} is not settled in {ranges} ranges yet"),
+                    1 => format!("node {node} is not settled in 1 range yet"),
+                    ranges => format!("node {node} is not settled in {ranges} ranges yet"),
                 };
                 let back = if begun {
                     String::new()
