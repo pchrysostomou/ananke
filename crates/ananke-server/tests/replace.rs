@@ -49,6 +49,18 @@ impl Node {
 
     /// Types it and waits for its end: it has to end with `code` and to say each of `says`, one behind the other.
     fn replace(&self, id: usize, more: &[&str], code: i32, says: &[&str]) {
+        self.replace_and(id, more, code, says, |_| {});
+    }
+
+    /// The same, and `then` is asked as soon as the command has ended, with what it has said.
+    fn replace_and(
+        &self,
+        id: usize,
+        more: &[&str],
+        code: i32,
+        says: &[&str],
+        then: impl FnOnce(&str),
+    ) {
         // Less than the minute that a test waits for an end.
         let patient: &[&str] = if more.contains(&"--patience") {
             &[]
@@ -57,6 +69,7 @@ impl Node {
         };
         let more = [patient, more].concat();
         let (ended, said) = heard(self.types(id, &more));
+        then(&said);
         assert_eq!(ended, Some(code), "replace {id} {more:?}: {said}");
         let mut rest = said.as_str();
         for word in says {
@@ -182,15 +195,14 @@ fn an_order_waits_for_who_is_away_and_says_what_is_not_right() {
     let before = holds(&data);
     let away = [
         "waits for an answer of node 2",
-        "nothing new for 8 seconds",
+        "nothing new for 14 seconds",
         "as long as it runs",
     ];
-    cluster.nodes[2].replace(3, &["--patience", "8"], 3, &away);
-    assert_eq!(
-        holds(&data),
-        before,
-        "something is written before both have answered"
-    );
+    // Ten seconds are enough for the first write where nobody stands against it.
+    cluster.nodes[2].replace_and(3, &["--patience", "14"], 3, &away, |said| {
+        let what = "something is written before both have answered";
+        assert_eq!(holds(&data), before, "{what}: {said}");
+    });
     // The order stays with the node.
     cluster.nodes[1].starts(OPENED);
     wait("node 3 goes on by itself", || {
@@ -262,13 +274,11 @@ fn an_order_waits_as_long_as_the_old_node_still_runs() {
         "has heard the old node 3 less than ten seconds ago",
         "nothing new for",
     ];
-    new.replace(3, &["--patience", "8"], 3, &words);
     let stands = new.dir.join("data/NODE");
-    assert_eq!(
-        read(&stands),
-        "",
-        "something is written beside the old node"
-    );
+    new.replace_and(3, &["--patience", "14"], 3, &words, |said| {
+        let what = "something is written beside the old node";
+        assert_eq!(read(&stands), "", "{what}: {said}");
+    });
     cluster.nodes[2].running = None;
     new.replace(3, &[], 0, &["node 3 has its place", "node 3 is settled"]);
     cluster.nodes[2] = new;
