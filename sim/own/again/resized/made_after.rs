@@ -88,7 +88,9 @@ impl Stage {
         what: Late,
         wanted: impl Fn(u64) -> Option<u64>,
     ) -> Result<(), Late> {
-        for _ in 0..60 {
+        // Who leads next is drawn. In 60 rounds one of 1,000 seeds did not come to the two leaders that [`Course::Untold`]
+        // names (run 53184593511), so there is a share of a ninth or so for each round.
+        for _ in 0..300 {
             let other = |seen: &Seen| {
                 let mut leaders = seen.leaders.iter();
                 let wrong = leaders.find(|(range, (_, leads))| {
