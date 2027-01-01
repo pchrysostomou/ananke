@@ -273,6 +273,8 @@ fn against(records: &[TraceRecord], lost: &[u64], first: u64, second: u64) -> Op
                     ));
                 }
             }
+            // Behind a start nobody knows it until the node says it again.
+            TraceEvent::NodeIs { node, .. } if *node == first => settled = false,
             TraceEvent::NodeUnsettled { node, ranges, .. } if *node == first => {
                 settled = *ranges == Some(0);
             }
