@@ -19,10 +19,10 @@
 //! nobody types the order again, but where the new node has nothing on its disk. And where the first new store starts
 //! anew it is cut off from the third node, so for a while it cannot know that it is settled.
 //!
-//! What is asked: no write that was answered is lost, each term has one leader, each range goes on in the end, no
-//! list has one of the two lost stores, no order writes while the other new store is not settled, no new store has its
-//! place before the two others have it on their disks, and no new store votes in a range of the founding before it is
-//! told that it may.
+//! What is asked: no write that was answered is lost, also none from before a store was filled, each term has one
+//! leader, each range goes on in the end, no list has one of the two lost stores, no order writes while the other new
+//! store is not settled, no new store has its place before the two others have it on their disks, and no new store
+//! votes in a range of the founding before it is told that it may.
 // D-323
 
 use std::net::SocketAddr;
@@ -49,8 +49,12 @@ pub mod crashed;
 pub mod old;
 pub mod two;
 
-/// The keys that the client writes. Each of the first ranges has two of them.
+/// The keys that the client writes all the time. Each of the first ranges has two of them.
 const KEYS: u64 = 2 * RANGES;
+
+/// From this number on a key is written once, before the first order, and lies beside one of [`KEYS`]. A store that
+/// was filled without its older writes has no value for it, and the others are soon written again.
+const ONCE: u64 = 100;
 
 /// How long the client waits for an answer before it asks elsewhere.
 const ANSWER: Duration = Duration::from_millis(200);
@@ -65,7 +69,10 @@ pub type Steps = BTreeMap<&'static str, usize>;
 const PLACES: [u64; 6] = [1, 2, 3, 11, 12, 13];
 
 fn key(number: u64) -> Bytes {
-    Bytes::from(format!("k{number}"))
+    Bytes::from(match number.checked_sub(ONCE) {
+        Some(beside) => format!("k{beside}once"),
+        None => format!("k{number}"),
+    })
 }
 
 /// What the client has written and read.
@@ -73,8 +80,12 @@ fn key(number: u64) -> Bytes {
 struct Wrote {
     /// Of each key the last number that was written and answered, and when that write was first sent.
     done: BTreeMap<u64, (u64, Instant)>,
+    /// Of each key when its last read was sent that has an answer.
+    read: BTreeMap<u64, Instant>,
     writes: usize,
     reads: usize,
+    /// How many of the reads were of a key that is written once.
+    once: usize,
     /// The last no that the client got, and from where.
     refused: String,
     /// Each read that did not have it.
@@ -124,7 +135,8 @@ impl Client {
     async fn tries(&mut self, number: u64, command: &Command, times: usize) -> Option<Outcome> {
         self.seq += 1;
         for _ in 0..times {
-            let first = (RangeId(range_of_key(&key(number))), FIRST_GENERATION);
+            let beside = key(number % ONCE);
+            let first = (RangeId(range_of_key(&beside)), FIRST_GENERATION);
             let (range, generation) = self.place(number).unwrap_or(first);
             let request = RangedRequest {
                 range,
@@ -171,8 +183,56 @@ impl Client {
         new > 0
     }
 
-    /// Writes a number under one key after the other and reads it back.
+    /// Writes `value` under key `number`. Gives whether that was done.
+    async fn writes(&mut self, number: u64, value: u64) -> bool {
+        let sent = self.env.clock().now();
+        let put = Command::Put {
+            key: key(number),
+            value: Bytes::from(value.to_string()),
+        };
+        let done = self.asks(number, put).await == Outcome::Done;
+        if done {
+            let mut wrote = self.wrote.lock().expect("no client panics");
+            wrote.done.insert(number, (value, sent));
+            wrote.writes += 1;
+        }
+        done
+    }
+
+    /// Reads key `number`. It has to have the last number that was written there and answered, or a later one.
+    async fn reads(&mut self, number: u64) {
+        let sent = self.env.clock().now();
+        let get = Command::Get { key: key(number) };
+        let read = self.asks(number, get).await;
+        let mut wrote = self.wrote.lock().expect("no client panics");
+        wrote.read.insert(number, sent);
+        wrote.reads += 1;
+        wrote.once += usize::from(number >= ONCE);
+        let has: Option<u64> = match &read {
+            Outcome::Value(Some(there)) => std::str::from_utf8(there)
+                .ok()
+                .and_then(|it| it.parse().ok()),
+            _ => None,
+        };
+        let done = wrote.done.get(&number).map_or(0, |(done, _)| *done);
+        if has.unwrap_or(0) < done {
+            let name = String::from_utf8_lossy(&key(number)).into_owned();
+            wrote.lost.push(if number >= ONCE {
+                format!(
+                    "{name} was written once, before the first order, and a read gives {read:?}"
+                )
+            } else {
+                format!("{name} had {done} by an answer, and a read gives {read:?}")
+            });
+        }
+    }
+
+    /// Writes some keys once, and then a number under one of the others after the other. Each is read directly behind
+    /// its write, and again before the next one. And in each turn one of those is read that were written once.
     async fn runs(mut self) {
+        for number in ONCE..ONCE + KEYS {
+            while !self.writes(number, 1).await {}
+        }
         let wrote = self.wrote.clone();
         let mut number = 0;
         loop {
@@ -191,31 +251,11 @@ impl Client {
                 let mut wrote = wrote.lock().expect("no client panics");
                 (wrote.cut, wrote.cuts) = (!apart, wrote.cuts + usize::from(apart));
             }
-            let (to, sent) = (number % KEYS, self.env.clock().now());
-            let value = Bytes::from(number.to_string());
-            let put = Command::Put {
-                key: key(to),
-                value: value.clone(),
-            };
-            if self.asks(to, put).await == Outcome::Done {
-                let mut wrote = wrote.lock().expect("no client panics");
-                wrote.done.insert(to, (number, sent));
-                wrote.writes += 1;
-            }
-            let read = self.asks(to, Command::Get { key: key(to) }).await;
-            let mut wrote = wrote.lock().expect("no client panics");
-            wrote.reads += 1;
-            let has: Option<u64> = match &read {
-                Outcome::Value(Some(there)) => std::str::from_utf8(there)
-                    .ok()
-                    .and_then(|it| it.parse().ok()),
-                _ => None,
-            };
-            let done = wrote.done.get(&to).map_or(0, |(done, _)| *done);
-            if has.unwrap_or(0) < done {
-                let lost = format!("k{to} had {done} by an answer, and a read gives {read:?}");
-                wrote.lost.push(lost);
-            }
+            let to = number % KEYS;
+            self.reads(to).await;
+            self.writes(to, number).await;
+            self.reads(to).await;
+            self.reads(ONCE + to).await;
         }
     }
 }
@@ -263,6 +303,7 @@ fn is_settled(of: u64) -> impl Fn(&TraceRecord) -> bool {
 struct Course {
     cluster: Cluster,
     rules: Variant,
+    nodes: NodeVariants,
     places: BTreeMap<u64, (u64, NodeId)>,
     /// The stores of the machines that are lost.
     lost: Vec<u64>,
@@ -299,7 +340,9 @@ impl Course {
     }
 
     fn file(&self, id: u64) -> ServerConfig {
-        file(id, |of| self.places[&of].0)
+        let mut config = file(id, |of| self.places[&of].0);
+        config.node = self.nodes;
+        config
     }
 
     /// The machine of `id` loses its power and starts anew with its disk.
@@ -595,7 +638,16 @@ fn two_lead(records: &[TraceRecord]) -> Option<String> {
 ///
 /// What is wrong, or which step did not come.
 pub fn course(seed: u64, rules: Variant) -> Result<Steps, String> {
-    runs(seed, rules, false)
+    runs(seed, rules, NodeVariants::correct(), false)
+}
+
+/// [`course`], with nodes that are wrong in these ways.
+///
+/// # Errors
+///
+/// What is wrong, or which step did not come.
+pub fn course_of(seed: u64, nodes: NodeVariants) -> Result<Steps, String> {
+    runs(seed, Variant::Correct, nodes, false)
 }
 
 /// [`course`], with a crash at one of the writes while the first of the two is replaced.
@@ -604,7 +656,7 @@ pub fn course(seed: u64, rules: Variant) -> Result<Steps, String> {
 ///
 /// What is wrong, or which step did not come.
 pub fn crashes(seed: u64, rules: Variant) -> Result<Steps, String> {
-    runs(seed, rules, true)
+    runs(seed, rules, NodeVariants::correct(), true)
 }
 
 /// The two nodes that `seed` replaces.
@@ -625,11 +677,22 @@ fn cuts(seed: u64, wrote: &Mutex<Wrote>, at: u64) {
 
 /// A cluster with its client, in which these nodes are to be `replaced`.
 fn founded(seed: u64, rules: Variant, replaced: Vec<u64>) -> (Course, Arc<Mutex<Wrote>>) {
-    let cluster = cluster(seed, rules);
+    founded_of(seed, rules, NodeVariants::correct(), replaced)
+}
+
+/// [`founded`], with nodes that are wrong in these ways.
+fn founded_of(
+    seed: u64,
+    rules: Variant,
+    nodes: NodeVariants,
+    replaced: Vec<u64>,
+) -> (Course, Arc<Mutex<Wrote>>) {
+    let cluster = cluster_of(seed, rules, nodes);
     let places = [1, 2, 3].map(|id| (id, (id, cluster.node(id).0)));
     let mut it = Course {
         cluster,
         rules,
+        nodes,
         places: places.into(),
         lost: Vec::new(),
         replaced,
@@ -654,18 +717,31 @@ fn founded(seed: u64, rules: Variant, replaced: Vec<u64>) -> (Course, Arc<Mutex<
     it.cluster.sim.run_for(FOUNDED);
     cuts(seed, &wrote, 0);
     it.cluster.sim.run_for(FOUNDED);
+    let all = {
+        let wrote = wrote.lock().expect("no client panics");
+        (ONCE..ONCE + KEYS).all(|key| wrote.done.contains_key(&key))
+    };
+    assert!(
+        all,
+        "seed {seed}: a key is not written before the first order"
+    );
     (it, wrote)
 }
 
 /// A cluster with its client, and the first of the two nodes is being replaced. The machine that loses its power at
 /// `place` has a slow disk. Gives where the trace stood as the new one started.
-fn begins(seed: u64, rules: Variant, place: Option<Place>) -> (Course, Arc<Mutex<Wrote>>, usize) {
+fn begins(
+    seed: u64,
+    rules: Variant,
+    nodes: NodeVariants,
+    place: Option<Place>,
+) -> (Course, Arc<Mutex<Wrote>>, usize) {
     let both = both(seed);
     let mut replaced = vec![both.0, both.1];
     if place.is_none() && (seed / 4).is_multiple_of(2) {
         replaced.push(6 - both.0 - both.1);
     }
-    let (mut it, wrote) = founded(seed, rules, replaced);
+    let (mut it, wrote) = founded_of(seed, rules, nodes, replaced);
     let mark = it.is_replaced(both.0, away(seed));
     if let Some(place) = place {
         let slow = it.places[&place.at(both.0)].1;
@@ -676,10 +752,10 @@ fn begins(seed: u64, rules: Variant, place: Option<Place>) -> (Course, Arc<Mutex
     (it, wrote, mark)
 }
 
-fn runs(seed: u64, rules: Variant, crashes: bool) -> Result<Steps, String> {
+fn runs(seed: u64, rules: Variant, nodes: NodeVariants, crashes: bool) -> Result<Steps, String> {
     let ((first, second), wait, last) = (both(seed), away(seed), 1 + seed / 12 % 3);
     let place = crashes.then(|| Place::of(seed, first));
-    let (mut it, mut wrote, mut mark) = begins(seed, rules, place);
+    let (mut it, mut wrote, mut mark) = begins(seed, rules, nodes, place);
     let mut steps = Steps::new();
     if let Some(place) = place {
         let lost = it.lost[0];
@@ -688,7 +764,7 @@ fn runs(seed: u64, rules: Variant, crashes: bool) -> Result<Steps, String> {
             return it.fails(format!("{place:?} is never written"));
         };
         // The same seed goes the same way once more, up to shortly before that.
-        (it, wrote, _) = begins(seed, rules, Some(place));
+        (it, wrote, _) = begins(seed, rules, nodes, Some(place));
         let left = ends.duration_since(it.cluster.sim.now());
         it.cluster
             .sim
@@ -794,12 +870,17 @@ fn ends(
     let new = || {
         let wrote = wrote.lock().expect("no client panics");
         let stands = (0..KEYS).find(|key| wrote.done.get(key).is_none_or(|(_, sent)| *sent < gone));
-        stands.map(|key| {
-            let (writes, reads, no) = (wrote.writes, wrote.reads, &wrote.refused);
-            format!(
-                "nothing is written to k{key} once node {last} is away, after {writes} writes and {reads} reads, the last no: {no}"
-            )
-        })
+        let unread =
+            (ONCE..ONCE + KEYS).find(|key| wrote.read.get(key).is_none_or(|sent| *sent < gone));
+        let what = match (stands, unread) {
+            (Some(number), _) => format!("nothing is written to k{number}"),
+            (_, Some(number)) => format!("nobody can read k{}once", number - ONCE),
+            _ => return None,
+        };
+        let (writes, reads, no) = (wrote.writes, wrote.reads, &wrote.refused);
+        Some(format!(
+            "{what} once node {last} is away, after {writes} writes and {reads} reads, the last no: {no}"
+        ))
     };
     for _ in 0..60 {
         it.cluster.sim.run_for(Duration::from_millis(500));
@@ -832,5 +913,6 @@ fn ends(
     steps.insert("a range is cut in two", wrote.cuts);
     steps.insert("writes", wrote.writes);
     steps.insert("reads", wrote.reads);
+    steps.insert("reads of what was written once", wrote.once);
     Ok(steps)
 }

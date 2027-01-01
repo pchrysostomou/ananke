@@ -5,10 +5,11 @@
 use std::ops::Range;
 
 use ananke_shard::identity::Variant;
+use ananke_shard::variant::{NodeVariant, NodeVariants};
 use ananke_sim::names::replacing::crashed::three_crashes;
 use ananke_sim::names::replacing::old::old_store;
 use ananke_sim::names::replacing::two::two_machines;
-use ananke_sim::names::replacing::{Steps, course, crashes};
+use ananke_sim::names::replacing::{Steps, course, course_of, crashes};
 use ananke_sim::{seeds, sweep};
 
 /// The most runs of the broken node, at any tier. The right node has a run on every seed.
@@ -338,6 +339,17 @@ fn an_order_beside_a_node_that_is_not_settled_is_caught() {
     is_caught(
         |seed| crashes(seed, Variant::UnsettledTakes),
         "which is not settled",
+    );
+}
+
+/// What fills a store leaves out the keys of its ranges, and nobody is told. Each range goes on, and the keys that are
+/// written all the time soon have a value again.
+#[test]
+fn a_new_store_without_the_writes_from_before_it_is_caught() {
+    let skips = NodeVariants::of(&[NodeVariant::TakeSkipsTheUserKeys]);
+    is_caught(
+        |seed| course_of(seed, skips),
+        "was written once, before the first order, and a read gives Value(None)",
     );
 }
 

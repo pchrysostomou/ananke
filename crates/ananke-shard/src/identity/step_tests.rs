@@ -277,26 +277,25 @@ fn row_8_ends_and_removes_no_engine() {
     assert_eq!(does(found), ends(End::CannotRestore));
 }
 
-/// A later version has begun an `add` here. A `replace` goes on since D-323 ([`mod@super::super::ordered`]). Whatever is there and whatever the file says, this
-/// version makes nothing of it. Before D-318 such a start went on as a founding: with the list it made an engine
-/// that had nothing, and a member's word made it a member.
+/// A later version has begun an `add` here. Whatever is there and whatever the file says, this version makes nothing of
+/// it. Before D-318 such a start went on as a founding: with the list it made an engine that had nothing, and a member's
+/// word made it a member. A `replace` goes on since D-323 ([`mod@super::super::ordered`]).
 // D-318
 #[test]
-fn row_8_ends_on_every_order_but_a_founding() {
-    for order in [Order::Add] {
-        for (listed, engine) in [(true, EngineSays::default()), (false, whole(STORE))] {
-            for (node, founding) in [(3, IS.founding), (2, IS.founding), (3, 5)] {
-                let mut began = joined(3, listed);
-                began.standing = Standing::Joining(order);
-                (began.node, began.founding) = (node, founding);
-                let says = does(there(Some(began), engine.clone()));
-                let ended = says == ends(End::CannotFinish(order, node));
-                assert!(
-                    ended,
-                    "`joining {}` goes on as a founding: {says:?}",
-                    order.as_str()
-                );
-            }
+fn row_8_ends_on_an_order_that_this_version_cannot_finish() {
+    let order = Order::Add;
+    for (listed, engine) in [(true, EngineSays::default()), (false, whole(STORE))] {
+        for (node, founding) in [(3, IS.founding), (2, IS.founding), (3, 5)] {
+            let mut began = joined(3, listed);
+            began.standing = Standing::Joining(order);
+            (began.node, began.founding) = (node, founding);
+            let says = does(there(Some(began), engine.clone()));
+            let ended = says == ends(End::CannotFinish(order, node));
+            assert!(
+                ended,
+                "`joining {}` goes on as a founding: {says:?}",
+                order.as_str()
+            );
         }
     }
     let mut began = joined(3, true);
