@@ -3,6 +3,7 @@
 // D-323
 
 use ananke_shard::identity::Variant;
+use ananke_sim::names::replacing::old::old_store;
 use ananke_sim::names::replacing::{Steps, course, crashes};
 use ananke_sim::{seeds, sweep};
 
@@ -119,6 +120,12 @@ fn a_node_is_replaced_over_a_crash_at_each_of_its_writes() {
     let steps = sweeps(|seed| crashes(seed, Variant::Correct));
     came(&steps, &COURSE[..9]);
     came(&steps, &CRASHES);
+}
+
+/// The node that counts as lost runs on, or its disk is started again.
+#[test]
+fn a_store_that_was_replaced_ends_whenever_it_is_back() {
+    sweeps(|seed| old_store(seed, Variant::Correct));
 }
 
 /// A node says that it has the new store before that is on its disk. So the store has its place while one list is

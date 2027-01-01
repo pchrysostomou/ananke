@@ -43,6 +43,8 @@ use crate::identity::{FOUNDING, disk, founder};
 use crate::raft::client_addr;
 use crate::ranges::{RANGES, range_of_key};
 
+pub mod old;
+
 /// The keys that the client writes. Each of the first ranges has two of them.
 const KEYS: u64 = 2 * RANGES;
 
@@ -260,8 +262,10 @@ struct Course {
     places: BTreeMap<u64, (u64, NodeId)>,
     /// The stores of the machines that are lost.
     lost: Vec<u64>,
-    /// The two nodes that are replaced.
+    /// The two nodes that are replaced. The second is 0 where there is one alone.
     both: (u64, u64),
+    /// The machine with the old store of the first, where that one is not lost at all ([`old`]).
+    old: Option<NodeId>,
     /// Whether the person at the last new machine types the order again.
     types: Arc<AtomicBool>,
 }
@@ -270,7 +274,13 @@ impl Course {
     /// What is wrong by the trace, and where nothing is, `what`.
     fn fails(&self, what: String) -> Result<Steps, String> {
         let (records, (first, second)) = (self.cluster.sim.trace(), self.both);
-        let what = against(&records, &self.lost, first, second).unwrap_or(what);
+        let old = || {
+            self.old
+                .and_then(|at| old::against(&records, &self.lost, first, at))
+        };
+        let what = against(&records, &self.lost, first, second)
+            .or_else(old)
+            .unwrap_or(what);
         Err(format!("seed {}: {what}", self.cluster.sim.seed()))
     }
 
@@ -289,14 +299,20 @@ impl Course {
     /// The machine of `id` is lost for good, `wait` later a blank one starts for it, and a person orders
     /// `replace`. Gives where the trace stood then.
     fn is_replaced(&mut self, id: u64, wait: Duration) -> usize {
+        self.cluster.sim.crash(self.places[&id].1);
+        self.cluster.sim.run_for(wait);
+        self.is_ordered(id)
+    }
+
+    /// The store of `id` counts as lost. A blank machine starts for it, and a person orders `replace`. Gives where the
+    /// trace stood then.
+    fn is_ordered(&mut self, id: u64) -> usize {
         let records = self.cluster.sim.trace();
         let store = records.iter().rev().find_map(|record| match record.event {
             TraceEvent::NodeWritten { node, store, .. } if node == id => Some(store),
             _ => None,
         });
         self.lost.extend(store);
-        self.cluster.sim.crash(self.places[&id].1);
-        self.cluster.sim.run_for(wait);
         let new = self.cluster.sim.add_node();
         self.places.insert(id, (10 + id, new));
         let (env, config) = (self.cluster.sim.env(new), self.file(id));
@@ -509,7 +525,12 @@ fn against(records: &[TraceRecord], lost: &[u64], first: u64, second: u64) -> Op
 /// it has to be.
 fn lists_a_lost_one(records: &[TraceRecord], lost: &[u64]) -> Option<String> {
     let lists = records.iter().filter_map(|record| match &record.event {
-        TraceEvent::NodeWritten { node, stores, .. } => Some((*node, stores)),
+        TraceEvent::NodeWritten {
+            node,
+            store,
+            stores,
+            ..
+        } if !lost.contains(store) => Some((*node, stores)),
         _ => None,
     });
     let last: BTreeMap<u64, &Vec<u64>> = lists.collect();
@@ -518,6 +539,29 @@ fn lists_a_lost_one(records: &[TraceRecord], lost: &[u64]) -> Option<String> {
         .filter(|(_, stores)| stores.iter().any(|store| lost.contains(store)));
     let node = old.next().map(|(node, _)| *node)?;
     Some(format!("node {node} has a lost store on its list"))
+}
+
+/// Which two machines have led one range in one term. Two of them can have one number, and
+/// [`election_safety`] goes by the numbers.
+fn two_lead(records: &[TraceRecord]) -> Option<String> {
+    let mut leads: BTreeMap<(u64, u64), Option<NodeId>> = BTreeMap::new();
+    records.iter().find_map(|record| {
+        let TraceEvent::RaftLeader {
+            server,
+            range,
+            term,
+            ..
+        } = record.event
+        else {
+            return None;
+        };
+        let leads = *leads.entry((range, term)).or_insert(record.node);
+        (leads != record.node).then(|| {
+            format!(
+                "two machines led range {range} in term {term}, and the later one is node {server}"
+            )
+        })
+    })
 }
 
 /// The course of the module's head.
@@ -554,10 +598,8 @@ fn cuts(seed: u64, wrote: &Mutex<Wrote>, at: u64) {
     wrote.lock().expect("no client panics").cut |= at == seed / 2 % 3;
 }
 
-/// A cluster with its client, and the first of the two nodes is being replaced. The machine that loses its power at
-/// `place` has a slow disk. Gives where the trace stood as the new one started.
-fn begins(seed: u64, rules: Variant, place: Option<Place>) -> (Course, Arc<Mutex<Wrote>>, usize) {
-    let both = both(seed);
+/// A cluster with its client, in which the nodes `both` are to be replaced.
+fn founded(seed: u64, rules: Variant, both: (u64, u64)) -> (Course, Arc<Mutex<Wrote>>) {
     let cluster = cluster(seed, rules);
     let places = [1, 2, 3].map(|id| (id, (id, cluster.node(id).0)));
     let mut it = Course {
@@ -566,6 +608,7 @@ fn begins(seed: u64, rules: Variant, place: Option<Place>) -> (Course, Arc<Mutex
         places: places.into(),
         lost: Vec::new(),
         both,
+        old: None,
         types: Arc::default(),
     };
     let wrote = Arc::new(Mutex::new(Wrote::default()));
@@ -585,7 +628,14 @@ fn begins(seed: u64, rules: Variant, place: Option<Place>) -> (Course, Arc<Mutex
     it.cluster.sim.run_for(FOUNDED);
     cuts(seed, &wrote, 0);
     it.cluster.sim.run_for(FOUNDED);
+    (it, wrote)
+}
 
+/// A cluster with its client, and the first of the two nodes is being replaced. The machine that loses its power at
+/// `place` has a slow disk. Gives where the trace stood as the new one started.
+fn begins(seed: u64, rules: Variant, place: Option<Place>) -> (Course, Arc<Mutex<Wrote>>, usize) {
+    let both = both(seed);
+    let (mut it, wrote) = founded(seed, rules, both);
     let mark = it.is_replaced(both.0, away(seed));
     if let Some(place) = place {
         let slow = it.places[&place.at(both.0)].1;
@@ -686,7 +736,17 @@ fn runs(seed: u64, rules: Variant, crashes: bool) -> Result<Steps, String> {
         return it.fails(format!("the new store of node {second} is not settled"));
     }
     *steps.entry("the second is settled").or_default() += 1;
+    ends(it, &wrote, last, steps)
+}
 
+/// Node `last` goes away for good, each range goes on, and then every check of a course is asked once more.
+fn ends(
+    mut it: Course,
+    wrote: &Mutex<Wrote>,
+    last: u64,
+    mut steps: Steps,
+) -> Result<Steps, String> {
+    let (first, second) = it.both;
     it.cluster.sim.crash(it.places[&last].1);
     let gone = it.cluster.sim.now();
     let new = || {
@@ -714,7 +774,15 @@ fn runs(seed: u64, rules: Variant, crashes: bool) -> Result<Steps, String> {
 
     let records = it.cluster.sim.trace();
     let wrong = against(&records, &it.lost, first, second);
-    if let Some(what) = wrong.or_else(|| lists_a_lost_one(&records, &it.lost)) {
+    let old = || {
+        it.old
+            .and_then(|at| old::against(&records, &it.lost, first, at))
+    };
+    let wrong = wrong
+        .or_else(old)
+        .or_else(|| lists_a_lost_one(&records, &it.lost))
+        .or_else(|| two_lead(&records));
+    if let Some(what) = wrong {
         return it.fails(what);
     }
     if let Err(two) = election_safety(crate::traced(&records)) {
