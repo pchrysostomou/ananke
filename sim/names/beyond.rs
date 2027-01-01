@@ -63,9 +63,9 @@ fn put(value: &'static [u8]) -> Command {
     }
 }
 
-/// [`cluster`] of five, whose first range is on nodes 3, 4 and 5.
-fn on_three_four_five(seed: u64, rules: Variant) -> Cluster {
-    let mut cluster = cluster(seed, rules, 5);
+/// [`cluster`] up to node `last`. Its first range goes to each of `voters` in turn, and node 3 leads it.
+fn on(seed: u64, rules: Variant, last: u64, voters: &[[u64; 3]]) -> Cluster {
+    let mut cluster = cluster(seed, rules, last);
     let done = Reply::Outcome(Outcome::Done);
     assert_eq!(cluster.call(FIRST_RANGE, put(b"before")), done);
     if raft::leader_of_range(&cluster.sim, FIRST_RANGE) != 3 {
@@ -73,12 +73,17 @@ fn on_three_four_five(seed: u64, rules: Variant) -> Cluster {
         assert_eq!(handed, done, "seed {seed}: node 3 is to lead");
         cluster.sim.run_for(Duration::from_secs(1));
     }
-    for voters in [vec![2, 3, 4], vec![3, 4, 5]] {
+    for voters in voters.iter().map(Vec::from) {
         let changed = cluster.call(FIRST_RANGE, Command::Change { voters });
         assert_eq!(changed, done, "seed {seed}: a voter for another");
         cluster.sim.run_for(Duration::from_secs(2));
     }
     cluster
+}
+
+/// [`cluster`] of five, whose first range is on nodes 3, 4 and 5.
+fn on_three_four_five(seed: u64, rules: Variant) -> Cluster {
+    on(seed, rules, 5, &[[2, 3, 4], [3, 4, 5]])
 }
 
 /// Nodes 4 and 5 after a loss of all power.
@@ -282,10 +287,13 @@ pub fn replaced_beside_a_fourth(seed: u64, rules: Variant) -> Option<(u64, Vec<u
 pub struct Refused {
     /// Why the old node 3 ended, if it did.
     pub ended: Option<String>,
-    /// Which store of each of the three node 4 hears behind a start at the end.
+    /// Which store of each of the three node 4 has on file and hears anything of, behind a start at the end. That can be an
+    /// answer alone.
     pub hears: BTreeMap<u64, u64>,
-    /// What a client heard at the end that wrote in the range on nodes 2, 3 and 4, if node 4 hears node 3.
+    /// What a client heard within three seconds that wrote in the range on nodes 2, 3 and 4 then.
     pub wrote: Option<Reply>,
+    /// Whether node 4 then commits what nobody had committed before its start. So it hears the server of another one.
+    pub commits: bool,
 }
 
 /// Node 4 votes in a range with nodes 2 and 3. Nodes 2 and 4 are cut off from the two others, and a second store of node 3
@@ -298,12 +306,7 @@ pub struct Refused {
 /// A step before all hear each other again fails.
 #[must_use]
 pub fn refused(seed: u64, rules: Variant) -> Refused {
-    let mut cluster = cluster(seed, rules, 4);
-    let done = Reply::Outcome(Outcome::Done);
-    let voters = vec![2, 3, 4];
-    let changed = cluster.call(FIRST_RANGE, Command::Change { voters });
-    assert_eq!(changed, done, "seed {seed}: node 4 for node 1");
-    cluster.sim.run_for(FOUNDED);
+    let mut cluster = on(seed, rules, 4, &[[2, 3, 4]]);
     let [one, two, three, four] = [1, 2, 3, 4].map(|id| cluster.node(id));
     let (taker, new) = (cluster.sim.add_node(), cluster.sim.add_node());
     let (here, there) = ([two.0, four.0, taker], [one.0, three.0, new]);
@@ -358,13 +361,30 @@ pub fn refused(seed: u64, rules: Variant) -> Refused {
         }
         _ => None,
     });
+    let committed = |records: &[TraceRecord], by: &dyn Fn(u64) -> bool| {
+        let all = records.iter().filter_map(|record| match record.event {
+            TraceEvent::RaftCommit {
+                server,
+                range: FIRST_RANGE,
+                index,
+                ..
+            } if by(server) => Some(index),
+            _ => None,
+        });
+        all.max().unwrap_or(0)
+    };
+    let before = committed(&cluster.sim.trace_from(0), &|_| true);
     let mark = cluster.sim.trace_len();
     cluster.sim.crash(four.0);
     cluster.sim.restart(four.0);
     starts(&cluster.sim, four.0, four.1, rules);
     cluster.sim.run_for(Duration::from_secs(5));
-    let hears = cluster.sim.trace_from(mark);
-    let hears = hears.iter().filter_map(|record| match record.event {
+    let leader = raft::leader_of_range(&cluster.sim, FIRST_RANGE);
+    let at = server_addr(if leader == 2 { 12 } else { leader });
+    let (_, answer) = cluster.send_at(FIRST_RANGE, put(b"after"), at);
+    cluster.sim.run_for(Duration::from_secs(3));
+    let records = cluster.sim.trace_from(mark);
+    let hears = records.iter().filter_map(|record| match record.event {
         TraceEvent::NodeHears {
             node: 4,
             from,
@@ -373,13 +393,11 @@ pub fn refused(seed: u64, rules: Variant) -> Refused {
         } => Some((from, store)),
         _ => None,
     });
-    let hears: BTreeMap<u64, u64> = hears.collect();
-    let wrote = hears
-        .contains_key(&3)
-        .then(|| cluster.call(FIRST_RANGE, put(b"after")));
+    let wrote = answer.lock().expect("the client does not panic").take();
     Refused {
         ended,
-        hears,
+        hears: hears.collect(),
         wrote,
+        commits: committed(&records, &|server| server == 4) > before,
     }
 }

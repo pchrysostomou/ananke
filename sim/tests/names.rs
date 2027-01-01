@@ -576,7 +576,7 @@ fn a_store_that_the_three_refuse_comes_to_nobody_by_a_node_beyond() {
         if let Some(why) = ran.ended {
             return Err(format!("seed {seed}: the old node 3 ends: {why}"));
         }
-        if ran.hears.is_empty() {
+        if !ran.commits {
             return Err(format!("seed {seed}: node 4 hears nobody"));
         }
         let three = [1, 2, 3].map(|id| ran.hears.get(&id).map(|store| *store == old(id)));
@@ -600,9 +600,9 @@ fn a_store_that_the_three_refuse_comes_to_nobody_by_a_node_beyond() {
     println!("a node beyond speaks for the three: on {caught} of {all} seeds {first}");
     assert_eq!(caught, all, "the old node 3 ends by the word of node 4");
     let (caught, all, first) = failing(seeds().min(BROKEN), |seed| {
-        match names::beyond::refused(seed, Variant::BeyondGoesByOne).hears {
-            hears if hears.is_empty() => Err("node 4 hears nobody".to_owned()),
-            _ => Ok(()),
+        match names::beyond::refused(seed, Variant::BeyondGoesByOne).commits {
+            false => Err("node 4 hears nobody".to_owned()),
+            true => Ok(()),
         }
     });
     println!("a node beyond goes by one of the three: on {caught} of {all} seeds {first}");
