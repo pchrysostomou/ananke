@@ -437,6 +437,14 @@ fn both_others_hear_a_second_store_at_an_address_that_only_its_own_file_has() {
         longest.lock().unwrap()
     );
     assert_eq!(failed, 0, "{failed} of {all} seeds: {first}");
+    // The second store is a rebuilt one, and both hear it also by its questions for the count (D-320). Without these it is
+    // heard all the same, by the questions who is there alone. The two broken nodes below send none of them either.
+    let (failed, all, first) = course(Variant::CountAsksNobody, seeds());
+    println!("CountAsksNobody: not heard on {failed} of {all}");
+    assert_eq!(
+        failed, 0,
+        "CountAsksNobody: {failed} of {all} seeds: {first}"
+    );
     // A crash falls between an early answer and the write on six of the first 100 seeds, and on none of the first
     // 20. The unit test asks for that rule at any number of seeds.
     for (rules, from) in [

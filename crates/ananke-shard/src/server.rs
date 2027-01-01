@@ -7040,7 +7040,11 @@ pub(crate) async fn run_at<E: Environment>(
     }
     // D-320: a node that knows who it is says in how many ranges it is not settled. One whose engine was never rebuilt
     // is settled, and asks nobody.
-    if let Some(identity) = identity.as_ref().filter(|_| on_a_reseed) {
+    let rebuilt = identity.as_ref().filter(|_| on_a_reseed);
+    if rebuilt.is_none() {
+        sock.never_rebuilt();
+    }
+    if let Some(identity) = rebuilt.filter(|identity| identity.rules.asks_for_the_count()) {
         let others = identity.three.iter().filter(|other| **other != server);
         let others = others.filter_map(|other| addrs.get(&ServerId(*other)).copied());
         let whole: Vec<_> = ranges.iter().map(Range::span).collect();
@@ -7057,8 +7061,6 @@ pub(crate) async fn run_at<E: Environment>(
             nonce,
         );
         env.spawn("settled", task);
-    } else {
-        sock.never_rebuilt();
     }
     let jobs = host.jobs.clone();
     env.spawn("apply", {
