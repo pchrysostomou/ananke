@@ -485,6 +485,17 @@ struct Was {
     said: Vec<String>,
 }
 
+/// What `ps` says of the state of a process, and nothing where there is none. It holds its thread for the few
+/// milliseconds that `ps` takes, as `Hand::signal` does with `kill`. The clients go on meanwhile: they are tasks
+/// of their own, and the runtime has a thread for each core.
+fn state_of(process: &str) -> String {
+    let says = Command::new("ps")
+        .args(["-o", "state=", "-p", process])
+        .output();
+    let state = String::from_utf8(says.expect("ps").stdout).expect("a state");
+    state.trim().to_owned()
+}
+
 /// The test's hand on the three nodes.
 struct Hand<'a> {
     env: RealEnv,
@@ -560,11 +571,7 @@ impl Hand<'_> {
     async fn stands_still(&mut self, node: usize) -> bool {
         let (process, end) = (self.process(node), self.now() + MINUTE);
         loop {
-            let says = Command::new("ps")
-                .args(["-o", "state=", "-p", &process])
-                .output();
-            let state = String::from_utf8(says.expect("ps").stdout).expect("a state");
-            let state = state.trim();
+            let state = state_of(&process);
             if state.starts_with('T') {
                 return true;
             }
