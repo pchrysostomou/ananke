@@ -631,6 +631,8 @@ fn a_node_that_cannot_be_reached_is_told_once_each_time() {
     assert_eq!(told("PeerUnreachable", 2), 1, "{}", node.log());
     second.kill();
     wait("node 2 is gone", || told("PeerUnreachable", 2) == 2);
+    let broken = told("PeerConnectionBroken", 2);
+    assert_eq!(broken, 1, "lines that the connection to node 2 has broken");
     assert_eq!((told("PeerUnreachable", 3), told("PeerReached", 3)), (1, 0));
 }
 

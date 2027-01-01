@@ -93,6 +93,18 @@ fn nodes_and_a_client_work_on_wires_between_machines_and_a_cut_heals() {
     let noticed = until("nodes 1 and 2 say that they are apart", || {
         both("PeerUnreachable", gone)
     });
+    let broken = |of: usize, other: usize| {
+        let (event, why) = (
+            format!("Broken {{ node: {other},"),
+            "no answer for 5 seconds",
+        );
+        let says = |line: &str| line.contains(&event) && line.contains(why);
+        cluster.nodes[of - 1].log().lines().any(says)
+    };
+    assert!(
+        broken(1, 2) && broken(2, 1),
+        "no line says that the connection between nodes 1 and 2 has broken, and why"
+    );
     cut.store(false, Ordering::SeqCst);
     let healed = until("nodes 1 and 2 say that they are together again", || {
         both("PeerReached", back)
