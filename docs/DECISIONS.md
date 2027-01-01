@@ -55460,6 +55460,67 @@ Two older tests are mended. `Cluster::new` waits until each of the three is a me
 
 Two machines with one order are shown by the simulator (D-323). Two clusters have their words in the library alone.
 
+## D-327 — A node has a line for each node beyond the three, and hears it by the store on that line alone
+
+**Decided 2027-01-01** as the first piece of `add`, in the program that runs real nodes (D-292, #43, #459).
+
+**Question.** What does a node know of a fourth one? Until now it kept such a node in memory alone, by whoever had
+answered last. So two stores of node 4 were both heard, in turn (D-314 said so), and after a start nobody beyond the
+three was known.
+
+**Decided.**
+- *A line in `NODE` for each node beyond the three:* its number, how many stores it has had, the last of them, and where
+  it is. A packet of such a node counts only from the store on its line, as with the three. The map in memory is gone.
+- *The lines travel in `Here`, behind the list of the three,* each with its place, and also where there is none. They
+  are joined as the list is: from the answer to an open question, by a member that stands on the joined list, by the
+  higher count, and written before they are used. New is that a number without a line is taken as it is told. A node's
+  own word is enough for it.
+- *Who is unknown is asked,* also where it has only asked itself. And who sends to a name whose line or place it does
+  not have asks the three for it, once a second.
+- *The head stays as it is,* with the counts of the three that founded. So the old store of node 4 sees in no head that
+  it was replaced. Whoever drops its packet says `Here` to it. By a newer line in there it asks, and by the answer it
+  ends, with the code 16 (D-318).
+- *What lays a list beside those three counts goes by these three numbers* and no other line (`replacing.rs`). Before, a
+  fourth line had each `replace 3` refused for good. The new store of node 3 has the lines of both others in its first
+  `NODE` that says `member`.
+- *Every node has a name* in place of an address, `0.0.0.4:0` for node 4, in the records of range 0 too. A real address
+  is a client's. With `identity: None` nothing of all this is there.
+- *A place that a member tells of* is used at once where this node has none, or has not heard that node since its own
+  start and that member has.
+
+**Turned down.** To ask range 0 who node 4 is: it can be without a majority. A count of each node beyond in the head:
+each packet would change.
+
+**Where the code spoke against the design.** With node 3 back, nodes 4 and 5 would find each other by its word also
+without a line on their disks (read, not run). So the course has them come back alone.
+
+**How it is tested.**
+- *Three courses of the simulator* (`sim/names/beyond.rs`), the right node on 1,000 seeds in each (runs 53192297056 and
+  53196653790). In the first a range is on nodes 3, 4 and 5, all power goes, and nodes 4 and 5 come back alone, node 4
+  at another address. One of them leads it, a client reads there, and the three hear node 4 once they are back. Where no
+  line comes to the disk (`BeyondNotKept`) nobody leads within ten seconds. In the second another machine says that it
+  is node 4. Under the same count nobody hears it, and under a higher one the four others go over to it once, and the
+  first store ends. The node of before (`BeyondByLastAnswer`) hears both in turn. In the third `replace 3` goes through
+  beside node 4. Where every line is laid beside three counts (`AllLinesCompared`) node 3 has no place after a minute.
+  Each of the three broken nodes is caught on 200 of 200 seeds.
+- *By processes* (run 53192297056) a fourth node that the test's hand made gets its line at each of the three, moves to
+  another port, keeps its number beside a second machine, and ends with 16 once node 1 has a newer store for it.
+- *The collection and the lookup of D-308* run with names in the records of range 0, on 1,000 seeds (run 53192297056).
+- *The three broken nodes in place of the right one, and ten other faults,* were red at words written down before,
+  beside green controls (runs 53188503649, 53189476868, 53191393750 and 53196653790). Three came out otherwise at first.
+  Two were planted wrongly and are red since at the same words. The third took away the asking for a name. The course of
+  the lookup did not see it, since node 4 has the line before it asks. A test on the socket does.
+
+**What an older node does.** It reads a new `Here` as its own, and a new one reads its `Here` (a unit test).
+
+**What goes with the rule.** The test `a_real_address_is_the_last_other_node_that_was_heard_there` held that a real
+address is for the node that was last heard there. No packet of a node goes to one any more, and the same five cases ask
+by names.
+
+**Open.** No command adds a node yet. Range 0 still takes a real address in the record of a new node, and nobody reaches
+that node. Where nodes 4 and 5 have both moved while the three were away, they do not find each other. And nothing sees
+to it yet that every node has a new store of node 4 before that one runs: that is the work of `replace 4`.
+
 ---
 
 _Next entry: D-328. Add one before implementing anything not covered above._
