@@ -55524,4 +55524,70 @@ simulator moves.
 
 ---
 
-_Next entry: D-326. Add one before implementing anything not covered above._
+## D-328 — Several machines: a client is answered on its own connection, a node is known by its address in `[cluster]` wherever it listens, and silence ends a connection (`crates/ananke-env/src/real/net.rs`; amends D-015, D-299 and D-302)
+
+**Decided 2027-01-01** as the first part of step 15 of the program that runs real nodes (D-292).
+
+**What was wrong.** Three nodes and a client worked on one machine, and not on several. No simulator sees this code. The
+tests came first, and five are red on the code as it was (run 53186371520):
+- A node dialled a client at the address that the client's first words gave. One behind a router got no answer, and for
+  each that was gone the node kept a queue and a task.
+- A node told the others the address that it listens on, so its file refused `0.0.0.0`, and every address but the one in
+  `[cluster.nodes]`.
+- On a wire that took all for twenty seconds and then passed new connections on, nothing had arrived ten seconds later.
+- A queue was bounded by 1,024 frames alone. For one that did not read 999 MiB waited, and 305 at a socket that nobody
+  read.
+
+**Decided.** What holds stands at the top of `net.rs`.
+- *Who only dials says so* in its first words. The other side names it by its connection: `recv` gives an IPv6 address
+  with port 0 that has where it came from and the number of the connection. `send` to that name writes on the
+  connection, and never dials. Name and queue end with the connection, and what still waited is traced as dropped
+  (`Unreachable`).
+- *A client binds `NO_ADDRESS`* (`0.0.0.0:0`), which listens nowhere. So do `ananke-client`, `init` and `replace`,
+  unless `--bind` names an address. Then they listen there and are dialled, as before. The traits stay as they are, and
+  so do the simulator and its clients.
+- *A node is known by its address in `[cluster.nodes]`* and may listen on any other of the machine
+  (`RealNet::bind_known`). If it has none there, it is known by `listen`, and that has to be one that others can reach.
+  What D-299 and D-311 say of a wrong address holds, since the others see the known one. But with a `listen` of its own
+  a node does not notice that its line there is wrong. Only the logs of the others say so.
+- *Silence.* A side that has sent nothing for a second says in four bytes that it is there. One that has heard no byte
+  for five closes the connection, and the side that dialled makes another once it has something to send. A part of a
+  long frame counts. A side whose queue is full still says that it is there, so one that is busy loses nothing.
+- *Nothing is sent before the other side has answered* the first words. So a node that takes connections and stands
+  still is told as `PeerUnreachable`. That costs a round trip for each new connection.
+- *Queues have bytes too:* 32 MiB for each destination, and 32 at each socket for what has come, twice the longest
+  frame. To go out, the oldest make room, each traced as `QueueFull`. What has come waits at its connection, which can
+  hold one frame on top.
+
+**Turned down.**
+- *`TCP_USER_TIMEOUT`.* Linux alone has it, and it sees no process that hangs and no router that takes everything. What
+  it has for it: a process that stands still for longer than five seconds would keep its connections. Here it loses the
+  frame that is on its way then, as D-015 allows.
+- *To name a client by its IP address and port.* A late answer would be dialled, and a node may have that address one
+  day.
+- *To count a frame that is still coming against the room.* A slow client would hold up what the nodes send each other.
+- *Names in the place of addresses (DNS).* Looked up at the start alone, a name takes a few lines and is wrong from the
+  first move on. At each dial, it has to stand beside the address in the files, in `NODE` and in every packet's `from`.
+
+**A program of before** reads the first words as an address, cannot, and closes the connection without a word (read in
+its code, and played by a test). The new one closes its connections too, and its log has `PeerUnreachable` with "what
+answers there is no node of this version of the program".
+
+**How it is tested.** Ten tests beside the code, with a wire that forgets a connection on which it has lost something.
+`tests/wires.rs` has three processes that listen elsewhere than they are known, one of them on `0.0.0.0`, and a client
+that reaches them through such a wire alone. Nodes 1 and 2 are cut from each other and said so after 9.5 s, and 5.0 s
+after the end of the cut that they were together again. A try of five seconds and a pause of two are the most that it
+takes.
+- *The code as it was* does not take the file with `0.0.0.0` (run 53189282870).
+- *Each rule left out* turns the test red that is meant for it, beside green controls: sixteen plants (runs 53189282870,
+  53190166281, 53198484009 and 53203366089). Four of them came to their words only in the last run: one had not
+  compiled, one had made an older test wait for good, and two had shown a check that said something else than it meant.
+- *The rest of the programs* is green with it, 87 tests (run 53204408302). Round after round: fifteen of the test from
+  outside (D-325), ten of the three processes, together again after 5.1 s at most, and ten of the tests beside the code
+  (run 53205523317).
+
+**No seed moves.** The simulator uses neither this transport nor what the program reads from its file.
+
+---
+
+_Next entry: D-329. Add one before implementing anything not covered above._
