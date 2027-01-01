@@ -55385,10 +55385,10 @@ questions anew and gets its place.
 
 **Broken nodes that these courses catch,** of 60 seeds each (run 53169237962): the old store stays on 60, and a new one
 asks while the old one is heard on 8; one count for two stores on 30; a member that is not settled takes a store on 30;
-a new store votes before it is told so on 59; a store is filled without the keys of its ranges on 50. No course saw the
-last one as long as the client read each key only behind its write (run 53169279721). None catches a member that does
-not compare how many stores the other one has had (`TakeWithoutCompare`): by reading, that shows only where a second
-node is replaced while the first order is under way. The model of D-319 and the last test above catch it.
+a new store votes before it is told so on 59; a store is filled without the keys of its ranges on 50. The first course
+did not see the last one as long as the client read each key only behind its write (run 53169279721). None catches a
+member that does not compare how many stores the other one has had (`TakeWithoutCompare`): by reading, that shows only
+where a second node is replaced while the first order is under way. The model of D-319 and the last test above catch it.
 
 **The night.** A seed of these courses costs one to two CPU seconds, so each course has two tests with half of the
 night's seeds each (as in D-284). The table has 33 shards and not 27, the last one for the thousand ranges, and a job
