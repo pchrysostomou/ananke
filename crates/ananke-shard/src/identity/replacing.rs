@@ -174,6 +174,38 @@ pub enum Waits {
 }
 
 impl Waits {
+    /// The reason that has this number in a packet, about the node `of` with so many unsettled `ranges`. The numbers
+    /// stay as they are, and 0 is none.
+    // D-324
+    #[must_use]
+    pub fn numbered(number: u8, of: u64, ranges: Option<u32>) -> Option<Self> {
+        Some(match number {
+            1 => Waits::Beyond,
+            2 => Waits::AnotherCluster(of),
+            3 => Waits::NoCluster,
+            4 => Waits::TwoClusters,
+            5 => Waits::Answer(of),
+            6 => Waits::NoMember(of),
+            7 => Waits::OldStore(of),
+            8 => Waits::Unsettled(of, ranges),
+            9 => Waits::OldRuns(of),
+            10 => Waits::Quiet,
+            11 => Waits::AnotherStore(of),
+            12 => Waits::Behind(of),
+            _ => return None,
+        })
+    }
+
+    /// Its number in a packet.
+    // D-324
+    #[must_use]
+    pub fn number(self) -> u8 {
+        let (_, of, ranges) = self.parts();
+        let mut all = 1..=u8::MAX;
+        let is = |number: &u8| Waits::numbered(*number, of, ranges) == Some(self);
+        all.find(is).unwrap_or(0)
+    }
+
     /// Its name in the trace, the node that it is about or 0, and that node's number of unsettled ranges.
     // D-323
     #[must_use]
@@ -332,6 +364,12 @@ impl Replacing {
     /// The order comes again. No other store is drawn for it, and the person's word holds from then on.
     pub fn again(&mut self, gone: bool) {
         self.gone |= gone;
+    }
+
+    /// Whether a question is open, so that whoever has not answered may be named.
+    // D-324
+    pub(super) fn asks(&self) -> bool {
+        self.question.is_some()
     }
 
     /// Whether nothing is to be done any more, or not before the last step is.

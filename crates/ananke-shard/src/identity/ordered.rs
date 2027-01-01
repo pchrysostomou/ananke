@@ -38,7 +38,8 @@ impl State {
         } else if let Some(node) = &self.node {
             match node.standing {
                 Standing::Member => Told::Member(node.node, node.cluster),
-                Standing::Joining(_) => Told::Unknown,
+                // D-324: this one is at a founding.
+                Standing::Joining(_) => Told::Founds(node.cluster),
             }
         } else {
             // An `init` that still waits for its answers has written nothing, and the last order counts.
@@ -64,14 +65,27 @@ impl State {
         [says].into_iter().chain(does).collect()
     }
 
-    /// A second: what the order waits for, where the trace last said something else, and then its questions. It is
-    /// looked at before these, when each answer to the last ones has had a second to come.
+    /// What the order comes to at this moment, for whoever has typed it. Before its first question, and where one has
+    /// just ended, nobody can have answered yet, so it names nobody.
+    // D-324
+    pub(super) fn order_says(&self) -> Told {
+        let steps = self.replaces.as_ref().map(|(steps, _)| steps);
+        let waits = steps
+            .filter(|steps| steps.asks())
+            .and_then(Replacing::waits);
+        Told::Replaces(steps.is_some_and(|steps| steps.node().is_some()), waits)
+    }
+
+    /// A second: what the order waits for, for whoever has typed it, and in the trace where that last said something
+    /// else, and then its questions. It is looked at before these, when each answer to the last ones has had a second
+    /// to come.
     pub(super) fn order_second(&mut self, fresh: u64) -> Vec<Action> {
+        let told = self.order_says();
         let Some((steps, said)) = &mut self.replaces else {
             return Vec::new();
         };
         let waits = steps.waits();
-        let mut actions = Vec::new();
+        let mut actions = vec![Action::Tell(told)];
         if let Some(waits) = waits.filter(|waits| *said != Some(*waits)) {
             *said = Some(waits);
             let (why, of, ranges) = waits.parts();

@@ -1,7 +1,7 @@
 //! `ananke-server` assembles one ananke node from the workspace crates.
 //!
-//! `node` runs a node with ranges from its file (D-299), and `init` founds a cluster of three of them
-//! (D-310).
+//! `node` runs a node with ranges from its file (D-299), `init` founds a cluster of three of them
+//! (D-310), and `replace` puts a new disk in the place of a lost one (D-324).
 //!
 //! Phase 0: the `echo` subcommand runs the toy echo protocol on `RealEnv`, so the
 //! code exercised under simulation in `sim/echo.rs` also runs as real processes
@@ -52,6 +52,23 @@ enum Command {
         #[arg(long, value_name = "SECONDS", default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=3600))]
         patience: u64,
     },
+    /// Put a new disk in the place of a node's lost one. The node runs on the new disk and waits.
+    #[command(after_help = ananke_server::replace::EXIT_CODES)]
+    Replace {
+        /// The number of the node whose disk is lost. It has to be the one in the file.
+        node: u64,
+        /// The file of that node
+        #[arg(long)]
+        config: PathBuf,
+        /// The address that the node answers to. The node has to reach it.
+        #[arg(long, default_value = "127.0.0.1:0")]
+        bind: SocketAddr,
+        #[arg(long, help = ananke_server::replace::DISK_IS_GONE)]
+        disk_is_gone: bool,
+        /// How many seconds it waits for something new
+        #[arg(long, value_name = "SECONDS", default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        patience: u64,
+    },
 }
 
 #[derive(Args)]
@@ -87,6 +104,16 @@ fn main() -> ExitCode {
             give_up,
             patience,
         } => ananke_server::init::run(&config, bind, give_up, Duration::from_secs(patience)),
+        Command::Replace {
+            node,
+            config,
+            bind,
+            disk_is_gone,
+            patience,
+        } => {
+            let patience = Duration::from_secs(patience);
+            ananke_server::replace::run(&config, node, bind, disk_is_gone, patience)
+        }
     }
 }
 
@@ -236,6 +263,25 @@ fn run_echo(args: EchoArgs) -> ExitCode {
 mod tests {
     use super::*;
     use ananke_server::echo::JournalStats;
+    use clap::CommandFactory;
+
+    /// What the word costs stands in the help before anybody types it.
+    // D-324
+    #[test]
+    fn the_help_of_replace_says_what_the_word_of_a_lost_disk_costs() {
+        let mut all = Cli::command();
+        let replace = all.find_subcommand_mut("replace").expect("the command");
+        let help = replace.render_long_help().to_string();
+        let words: Vec<&str> = help.split_whitespace().collect();
+        let help = words.join(" ");
+        for word in [
+            "--disk-is-gone The lost disk is gone for good",
+            "is not settled stand still for good then, and only a backup brings them back",
+            "0 the node is settled, so another disk may be replaced now",
+        ] {
+            assert!(help.contains(word), "{word}: {help}");
+        }
+    }
 
     #[test]
     fn a_startup_marker_requires_a_matched_pong_and_any_configured_journal_write() {

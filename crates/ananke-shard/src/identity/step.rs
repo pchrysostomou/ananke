@@ -388,6 +388,11 @@ impl State {
                     self.heard.clear();
                     if let Some((steps, _)) = &mut self.replaces {
                         steps.done();
+                        // D-324: whoever typed it hears that the store is written before the first `Take`, which
+                        // goes out by what both others say from here on.
+                        if joins {
+                            return vec![Action::Tell(Told::Replaces(true, None))];
+                        }
                     } else if joins {
                         return vec![self.waits_for()];
                     }

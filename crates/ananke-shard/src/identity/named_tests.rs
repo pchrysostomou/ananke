@@ -1276,6 +1276,50 @@ fn the_log_says_once_a_minute_in_how_many_ranges_a_node_is_not_settled() {
     }
 }
 
+/// Who types `replace` at a member hears in how many ranges it is not settled, by a number that was counted for his
+/// question. An order that asks nothing, and one for another node, hears who the member is, as before.
+// D-324
+#[test]
+fn who_types_replace_at_a_member_hears_a_number_that_was_counted_for_him() {
+    let now = Instant::ZERO;
+    let until = now + Duration::from_secs(60);
+    let rests = |round| Some((4, Some(Rests { round, until })));
+    let mut book = Book::new(is(Standing::Member, Variant::Correct), 5);
+    let head = Head {
+        kind: Kind::Order,
+        ..client(0)
+    };
+    let hears = |book: &mut Book, body: Bytes| {
+        let answer = book.judge(place(9), &head, &body, now);
+        let Verdict::Answer(Kind::Told, 0, told) = answer else {
+            panic!("no answer: {answer:?}");
+        };
+        Told::decode(&told).expect("it reads")
+    };
+    let order = |node| Replaces { node, gone: false };
+    book.round = 2;
+    book.counts(rests(2), now);
+    let old = hears(&mut book, order(1).asking(7));
+    assert_eq!(old, Told::Unsettled(None), "a number of before the command");
+    book.round = 3;
+    book.counts(rests(3), now);
+    let new = hears(&mut book, order(1).asking(7));
+    assert_eq!(new, Told::Unsettled(Some(4)), "a number for its question");
+    let next = hears(&mut book, order(1).asking(8));
+    assert_eq!(next, Told::Unsettled(None), "another command");
+    let member = Told::Member(1, CLUSTER);
+    assert_eq!(
+        hears(&mut book, order(1).encode()),
+        member,
+        "it asks nothing"
+    );
+    assert_eq!(
+        hears(&mut book, order(2).asking(7)),
+        member,
+        "node 2 is asked"
+    );
+}
+
 /// Whoever asks `book` by `question` at `now` hears in how many ranges the node is not settled.
 // D-320
 fn hears_of(book: &mut Book, question: u64, now: Instant) -> Option<u32> {

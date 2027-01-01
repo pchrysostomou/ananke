@@ -60,6 +60,7 @@ use ananke_raft::types::ServerId;
 use bytes::Bytes;
 
 use super::head::{self, HEAD_LEN, Head, Here, Is, Kind, Listed, Read, ask, asked};
+use super::ordered::Replaces;
 use super::{Identity, NodeFile, Peer, Run, Standing, Told, Variant, lists};
 use crate::client::{RANGED_RESPONSE_TAG, RangedRequest, RangedResponse};
 use crate::server::lock;
@@ -882,10 +883,19 @@ impl Book {
             Kind::Take if member => return self.takes(at, head, body, now),
             Kind::Refused if !member => return Verdict::Take(at),
             Kind::Take | Kind::Refused | Kind::Gone => return Verdict::Drop(Why::NotYet),
-            // D-309: a member takes no order, and says where it stands.
+            // D-309: a member takes no order, and says where it stands. D-324: whoever typed `replace` with its number
+            // hears in how many ranges it is not settled, by the question that he has drawn.
             Kind::Order if member => {
-                let told = Told::Member(self.is.node.node, cluster).encode();
-                return Verdict::Answer(Kind::Told, 0, told);
+                let node = self.is.node.node;
+                let asks = Replaces::decode(body).filter(|order| order.node == node);
+                let told = match asks.and_then(|_| Replaces::question(body)) {
+                    Some(question) => {
+                        self.comes(question);
+                        Told::Unsettled(self.says(question, now))
+                    }
+                    None => Told::Member(node, cluster),
+                };
+                return Verdict::Answer(Kind::Told, 0, told.encode());
             }
             Kind::Order | Kind::Told => return Verdict::Take(at),
             _ if head.cluster != cluster => return Verdict::Take(at),

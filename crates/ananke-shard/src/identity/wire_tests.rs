@@ -45,7 +45,7 @@ fn an_order_and_what_it_comes_to_are_read_as_they_were_written() {
         assert_eq!(Told::decode(&bytes), Some(told));
     }
     assert_eq!(Asked::decode(&[4, 0, 0, 0, 0, 0, 0, 0, 0]), None);
-    assert_eq!(Told::decode(&[9; 17]), None);
+    assert_eq!(Told::decode(&[11; 17]), None);
 }
 
 /// A version of before reads it as an order that it does not know, and says so.
@@ -71,6 +71,77 @@ fn the_order_replace_is_read_as_it_was_written() {
     };
     let init = [&init.encode()[..], &[1]].concat();
     assert_eq!(Replaces::decode(&init), None, "an `init` is no `replace`");
+}
+
+/// The question stands behind what a version of before reads, so that one takes the order as it was.
+// D-324
+#[test]
+fn a_replace_that_asks_is_the_same_order_with_a_question_behind_it() {
+    let order = Replaces {
+        node: 3,
+        gone: true,
+    };
+    let bytes = order.asking(u64::MAX - 7);
+    assert_eq!(&bytes[..10], &order.encode()[..], "what stood there before");
+    assert_eq!(Replaces::decode(&bytes), Some(order));
+    assert_eq!(Replaces::question(&bytes), Some(u64::MAX - 7));
+    assert_eq!(Replaces::question(&bytes[..17]), None, "cut off");
+    assert_eq!(
+        Replaces::question(&order.encode()),
+        None,
+        "one that asks nothing"
+    );
+    assert_eq!(
+        Replaces::question(&order.asking(0)),
+        None,
+        "0 is no question"
+    );
+}
+
+/// Each answer to a `replace` comes as it was said. Its codes are 9 and 10, which a version of before does not know and
+/// passes over, and so does this one a reason of a later version.
+// D-324
+#[test]
+fn what_a_node_says_to_a_replace_is_read_as_it_was_written() {
+    let all = [
+        Waits::Beyond,
+        Waits::AnotherCluster(2),
+        Waits::NoCluster,
+        Waits::TwoClusters,
+        Waits::Answer(u64::MAX),
+        Waits::NoMember(1),
+        Waits::OldStore(2),
+        Waits::Unsettled(1, None),
+        Waits::Unsettled(2, Some(0)),
+        Waits::Unsettled(2, Some(u32::MAX)),
+        Waits::OldRuns(1),
+        Waits::Quiet,
+        Waits::AnotherStore(2),
+        Waits::Behind(1),
+    ];
+    let numbers: Vec<u8> = all.iter().map(|waits| waits.number()).collect();
+    assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 8, 8, 9, 10, 11, 12]);
+    for begun in [false, true] {
+        for waits in all.into_iter().map(Some).chain([None]) {
+            let told = Told::Replaces(begun, waits);
+            let bytes = told.encode();
+            assert_eq!((bytes.len(), bytes[0], bytes[10]), (17, 9, u8::from(begun)));
+            assert_eq!(bytes[9], waits.map_or(0, Waits::number), "{told:?}");
+            assert_eq!(Told::decode(&bytes), Some(told));
+        }
+    }
+    let mut later = Told::Replaces(true, None).encode().to_vec();
+    later[9] = 13;
+    assert_eq!(Told::decode(&later), None, "a reason of a later version");
+    for ranges in [None, Some(0), Some(41), Some(u32::MAX)] {
+        let bytes = Told::Unsettled(ranges).encode();
+        assert_eq!((bytes.len(), bytes[0]), (17, 10));
+        assert_eq!(
+            Told::decode(&bytes),
+            Some(Told::Unsettled(ranges)),
+            "not known is no 0"
+        );
+    }
 }
 
 fn place(id: u8) -> SocketAddr {

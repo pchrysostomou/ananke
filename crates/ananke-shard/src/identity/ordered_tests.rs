@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use super::super::founding::{Packet, To};
+use super::super::founding::{Asked, Packet, To};
 use super::super::head::{self, Head, Is, Kind, Listed};
 use super::super::step::{Configured, End, Event, Found, NodeSays};
 use super::super::{Order, Run, Variant, file};
@@ -73,6 +73,8 @@ struct Did {
     waits: Vec<(&'static str, u64)>,
     asks: usize,
     takes: usize,
+    /// What whoever typed it has heard, each once, with the packets `Take` that had gone out by then.
+    told: Vec<(Told, usize)>,
 }
 
 /// Runs `state` from the second `from` on for twenty, with two others that are `is` and answer each question at once.
@@ -91,6 +93,10 @@ fn runs(state: &mut State, from: u64, is: Is) -> Did {
                     todo.extend(state.step(says(node, question, is, fresh + node)));
                 }
                 Action::Send(_, Packet::Take(_)) => did.takes += 1,
+                Action::Tell(told) if did.told.last().is_none_or(|(last, _)| *last != told) => {
+                    did.told.push((told, did.takes));
+                }
+                Action::Tell(_) => {}
                 Action::Write(node) => {
                     did.written.push(node);
                     todo.extend(state.step(Event::Done));
@@ -145,6 +151,45 @@ fn the_trace_says_for_what_an_order_waits_as_it_changes() {
     assert_eq!(waits, changes, "each change is said once");
 }
 
+/// Whoever typed it hears each step: nobody is named before the first question, and that the store is written is said
+/// before the first `Take`.
+// D-324
+#[test]
+fn whoever_typed_an_order_hears_for_what_it_waits_and_when_the_old_disk_is_worthless() {
+    let (mut state, _) = starts(None);
+    state.step(order(3));
+    let told = runs(&mut state, 1, MEMBER).told;
+    let says = [
+        (Told::Replaces(false, None), 0),
+        (Told::Replaces(false, Some(Waits::Quiet)), 0),
+        (Told::Replaces(true, None), 0),
+        (Told::Replaces(true, Some(Waits::Answer(1))), 2),
+    ];
+    assert_eq!(told, says, "what it hears");
+    // An `init` hears the same, since nothing is founded beside it.
+    let init = Asked {
+        order: Order::Init,
+        give_up: None,
+    };
+    let told = state.step(Event::Order(init, 9));
+    let under_way = Told::Replaces(true, Some(Waits::Answer(1)));
+    assert_eq!(told, [Action::Tell(under_way)], "beside an `init`");
+}
+
+/// A node that has the order to found a cluster on its disk is no blank one, and says which cluster that is.
+// D-324
+#[test]
+fn a_node_at_a_founding_says_so_to_whoever_types_replace() {
+    let (mut state, _) = starts(None);
+    state.step(order(3));
+    let written = runs(&mut state, 1, MEMBER).written;
+    let mut founds = written[0].clone();
+    (founds.standing, founds.cluster) = (Standing::Joining(Order::Init), 8);
+    let (mut state, _) = starts(Some(founds));
+    state.step(Event::Done);
+    assert_eq!(state.step(order(3)), [Action::Tell(Told::Founds(8))]);
+}
+
 /// Two others of no cluster. Whoever typed it waits for an `init`, and the node is as before the order.
 // D-323
 #[test]
@@ -154,6 +199,14 @@ fn an_order_that_waiting_does_not_help_ends() {
     let did = runs(&mut state, 1, Is::Blank);
     assert_eq!(did.waits, [("answer", 1), ("no cluster", 0)]);
     assert_eq!(did.asks, 2, "an order goes on that waiting does not help");
+    // D-324: it says so to whoever typed it, and nothing behind that.
+    let end = Told::Replaces(false, Some(Waits::NoCluster));
+    let told: Vec<Told> = did.told.into_iter().map(|(told, _)| told).collect();
+    assert_eq!(
+        told,
+        [Told::Replaces(false, None), end],
+        "who typed it hears the end"
+    );
 }
 
 // D-323
