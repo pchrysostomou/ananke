@@ -26,7 +26,7 @@ const IS: Configured = Configured {
 /// Node 3 runs on another machine now.
 const HERE: u64 = 9;
 
-/// For how many seconds a test waits for the end of an order. Without a fault it takes twelve.
+/// For how many seconds a test waits for what node 3 is to do. It listens for ten before it writes anything.
 const LONG: u64 = 60;
 
 /// What node 3 does to its disk where nothing goes wrong, and that its server runs then.
@@ -370,9 +370,9 @@ fn a_new_store_that_loses_its_power_between_its_two_writes_gets_the_place() {
     }
 }
 
-/// Node 1 has not heard the new store of node 3 yet. Node 2 took it, and lost its disk then. Now node 2 has a new
-/// store too, by node 1 and the old node 3, whose disk was not lost after all. Behind all that the first `Take` for
-/// node 1 comes. Taken, it would leave node 1 alone beside two stores that have nothing.
+/// Node 3 has said `Take` to both. Node 2 loses its disk, with whatever it has made of its own one, and gets a new
+/// store by node 1 and the old node 3, whose disk was not lost after all. Only then the `Take` for node 1 comes.
+/// Taken, it would leave node 1 alone beside two stores that have nothing.
 // D-323
 #[test]
 fn a_take_from_before_the_other_member_was_replaced_is_refused() {
