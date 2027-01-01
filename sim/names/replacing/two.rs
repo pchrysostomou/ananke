@@ -1,7 +1,7 @@
 //! Two blank machines get the same order ([`two_machines`]), each with the file of the node that is lost.
 //!
 //! Each of them draws a store of its own, and both want the place under the same count. On half of the seeds their
-//! seconds lie within 4 ms of each other, so that their `Take`s can cross on the way to the two others. On the other
+//! seconds lie within 1 ms of each other, most of them closer, so that their `Take`s can cross on the way to the two others. On the other
 //! half one of those two has a slow disk, and is asked again before it has written its list. Then one of the machines
 //! has the place on both lists, or each of them has it on one. Where one has it the other one waits, and by the seed
 //! the first one is lost later and the other one gets its place. Where none has it one of them is stopped, and the
@@ -75,7 +75,12 @@ pub fn two_machines(seed: u64, rules: Variant) -> Result<Steps, String> {
     // The second one is at an address that no other node has in this course.
     let places = [10 + first, 11 + first % 3];
     let close = seed.is_multiple_of(2);
-    let between = drawn(4) * if close { 1 } else { 1000 };
+    let between = if close {
+        let micros = seed * 7919 % 1000;
+        Duration::from_micros(micros * micros / 1000)
+    } else {
+        drawn(4000)
+    };
     let order = it.is_ordered_at(first, places[0]);
     let one = it.places[&first].1;
     it.cluster.sim.run_for(between);
@@ -83,14 +88,18 @@ pub fn two_machines(seed: u64, rules: Variant) -> Result<Steps, String> {
     it.lost.truncate(1);
     let machines = [one, it.places[&first].1];
     let wrong = |it: &Course, what: Option<String>| -> Result<Steps, String> {
-        let two = two_wrong(&it.cluster.sim.trace(), first, places.map(server_addr));
-        it.fails(two.or(what).unwrap_or_default())
+        // A count that is given twice comes before all that it leads to.
+        match two_wrong(&it.cluster.sim.trace(), first, places.map(server_addr)) {
+            Some(two) => Err(format!("seed {seed}: {two}")),
+            None => it.fails(what.unwrap_or_default()),
+        }
     };
     cuts(seed, &wrote, 1);
-    // `NODE` is written in eight operations, so this one needs the better part of a second for its list.
+    // `NODE` is written in eight operations, so this one needs one or two seconds for its list, and the new node asks
+    // again each second.
     let slow = it.places[&(1 + (first + seed / 8 % 2) % 3)].1;
     if !close {
-        let (least, most) = (Duration::from_millis(60), Duration::from_millis(120));
+        let (least, most) = (Duration::from_millis(130), Duration::from_millis(250));
         it.cluster.sim.set_disk_delay(slow, least, most);
     }
     it.cluster.sim.run_for(Duration::from_secs(30));
@@ -191,7 +200,7 @@ pub fn two_machines(seed: u64, rules: Variant) -> Result<Steps, String> {
     }
     *steps.entry("their seconds are close").or_default() += usize::from(close);
     if let Some(what) = two_wrong(&it.cluster.sim.trace(), first, places.map(server_addr)) {
-        return it.fails(what);
+        return Err(format!("seed {seed}: {what}"));
     }
     ends(it, &wrote, 1 + seed / 24 % 3, steps)
 }
