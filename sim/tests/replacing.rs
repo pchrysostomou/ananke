@@ -2,6 +2,8 @@
 //! ([`ananke_sim::names::replacing`]).
 // D-323
 
+use std::ops::Range;
+
 use ananke_shard::identity::Variant;
 use ananke_sim::names::replacing::crashed::three_crashes;
 use ananke_sim::names::replacing::old::old_store;
@@ -106,12 +108,37 @@ const TWO: [(&str, u64); 8] = [
     ("reads", 3_049_958),
 ];
 
-/// Asks that a course came to each step of `shown` at least half as often as that says, by the number of seeds.
-fn came(steps: &Steps, shown: &[(&str, u64)]) {
+/// The seeds of the first of the two tests that share a course, or of the second. The first has them all, up to 1,000.
+/// In the night each has a half, for a course of 10,000 seeds is more than one machine has time for.
+fn half(second: bool) -> Range<u64> {
+    let all = seeds();
+    let first = if all > 1000 { all / 2 } else { all };
+    if second { first..all } else { 0..first }
+}
+
+/// Runs `course` on `these` seeds, and asks that it comes to each step of `shown` often enough.
+fn holds(
+    these: Range<u64>,
+    course: impl Fn(u64) -> Result<Steps, String> + Sync + Send,
+    shown: &[&[(&str, u64)]],
+) {
+    let count = these.end - these.start;
+    if count == 0 {
+        println!("no seed of this tier is this test's");
+        return;
+    }
+    let steps = sweeps(these, course);
+    for shown in shown {
+        came(&steps, shown, count);
+    }
+}
+
+/// Asks that a course came to each step of `shown` at least half as often as that says, by the `count` of its seeds.
+fn came(steps: &Steps, shown: &[(&str, u64)], count: u64) {
     let times = |step| steps.get(step).copied().unwrap_or_default() as u64;
     let seldom: Vec<_> = shown
         .iter()
-        .map(|&(step, of)| (step, times(step), seeds() * of / 2000))
+        .map(|&(step, of)| (step, times(step), count * of / 2000))
         .filter(|(_, times, least)| times < least)
         .collect();
     assert!(
@@ -120,9 +147,9 @@ fn came(steps: &Steps, shown: &[(&str, u64)]) {
     );
 }
 
-/// Runs `course` on every seed, and gives how often it came to each of its steps.
-fn sweeps(course: impl Fn(u64) -> Result<Steps, String> + Sync + Send) -> Steps {
-    let runs = sweep(seeds(), course);
+/// Runs `course` on each of `these` seeds, and gives how often it came to each of its steps.
+fn sweeps(these: Range<u64>, course: impl Fn(u64) -> Result<Steps, String> + Sync + Send) -> Steps {
+    let runs = sweep(these.end - these.start, |nth| course(these.start + nth));
     let all = runs.len();
     let (ran, failed): (Vec<_>, Vec<_>) = runs.into_iter().partition(Result::is_ok);
     let failed: Vec<String> = failed.into_iter().filter_map(Result::err).collect();
@@ -165,37 +192,101 @@ fn is_caught(course: impl Fn(u64) -> Result<Steps, String> + Sync + Send, words:
 /// Each step has to come often enough, or the course asks nothing of it.
 #[test]
 fn two_lost_nodes_are_replaced_one_after_the_other() {
-    let steps = sweeps(|seed| course(seed, Variant::Correct));
-    came(&steps, &COURSE);
+    holds(
+        half(false),
+        |seed| course(seed, Variant::Correct),
+        &[&COURSE],
+    );
+}
+
+/// The same on the other half of the night's seeds. It has none at the other tiers ([`half`]).
+#[test]
+fn two_lost_nodes_are_replaced_one_after_the_other_on_the_other_half() {
+    holds(
+        half(true),
+        |seed| course(seed, Variant::Correct),
+        &[&COURSE],
+    );
 }
 
 /// The same, and while the first of the two is replaced a machine loses its power at one of the writes.
 #[test]
 fn a_node_is_replaced_over_a_crash_at_each_of_its_writes() {
-    let steps = sweeps(|seed| crashes(seed, Variant::Correct));
-    came(&steps, &COURSE[..9]);
-    came(&steps, &CRASHES);
+    holds(
+        half(false),
+        |seed| crashes(seed, Variant::Correct),
+        &[&COURSE[..9], &CRASHES],
+    );
+}
+
+/// The same on the other half of the night's seeds. It has none at the other tiers ([`half`]).
+#[test]
+fn a_node_is_replaced_over_a_crash_at_each_of_its_writes_on_the_other_half() {
+    holds(
+        half(true),
+        |seed| crashes(seed, Variant::Correct),
+        &[&COURSE[..9], &CRASHES],
+    );
 }
 
 /// The node that counts as lost runs on, or its disk is started again.
 #[test]
 fn a_store_that_was_replaced_ends_whenever_it_is_back() {
-    let steps = sweeps(|seed| old_store(seed, Variant::Correct));
-    came(&steps, &OLD);
+    holds(
+        half(false),
+        |seed| old_store(seed, Variant::Correct),
+        &[&OLD],
+    );
+}
+
+/// The same on the other half of the night's seeds. It has none at the other tiers ([`half`]).
+#[test]
+fn a_store_that_was_replaced_ends_whenever_it_is_back_on_the_other_half() {
+    holds(
+        half(true),
+        |seed| old_store(seed, Variant::Correct),
+        &[&OLD],
+    );
 }
 
 /// Two machines get the order for one lost node.
 #[test]
 fn one_of_two_machines_with_one_order_gets_the_place() {
-    let steps = sweeps(|seed| two_machines(seed, Variant::Correct));
-    came(&steps, &TWO);
+    holds(
+        half(false),
+        |seed| two_machines(seed, Variant::Correct),
+        &[&TWO],
+    );
+}
+
+/// The same on the other half of the night's seeds. It has none at the other tiers ([`half`]).
+#[test]
+fn one_of_two_machines_with_one_order_gets_the_place_on_the_other_half() {
+    holds(
+        half(true),
+        |seed| two_machines(seed, Variant::Correct),
+        &[&TWO],
+    );
 }
 
 /// Two nodes are replaced, and three machines lose their power meanwhile.
 #[test]
 fn two_nodes_are_replaced_over_three_crashes() {
-    let steps = sweeps(|seed| three_crashes(seed, Variant::Correct));
-    came(&steps, &THREE);
+    holds(
+        half(false),
+        |seed| three_crashes(seed, Variant::Correct),
+        &[&THREE],
+    );
+}
+
+/// The same on the other half of the night's seeds. It has none at the other tiers ([`half`]).
+#[test]
+fn two_nodes_are_replaced_over_three_crashes_on_the_other_half() {
+    holds(
+        half(true),
+        |seed| three_crashes(seed, Variant::Correct),
+        &[&THREE],
+    );
 }
 
 /// The old store is told that another one has its place, and goes on.
