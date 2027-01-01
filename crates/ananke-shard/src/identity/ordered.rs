@@ -80,6 +80,8 @@ impl State {
     /// else, and then its questions. It is looked at before these, when each answer to the last ones has had a second
     /// to come.
     pub(super) fn order_second(&mut self, fresh: u64) -> Vec<Action> {
+        // D-324: that the store is written is said before the first `Take`, which goes out by the answers to what is
+        // asked behind this.
         let told = self.order_says();
         let Some((steps, said)) = &mut self.replaces else {
             return Vec::new();
