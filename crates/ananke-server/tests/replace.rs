@@ -290,8 +290,9 @@ fn a_second_disk_waits_until_the_first_new_one_is_settled() {
     is_whole_without_each(&mut cluster, "second");
 }
 
-/// A put of a new key at the nodes `ids`, a get of each that was written, and the put once more, since nodes that wrongly
-/// answer may need some seconds for it. Nobody may hear that the put is done, or a value, or that a key has none.
+/// A put of a new key at the nodes `ids`, a get of each that was written, and the put once more, since nodes that
+/// wrongly answer may need some seconds for it. Nobody may hear that the put is done, or a value, or that a key has
+/// none.
 fn nobody_hears_an_answer(cluster: &Cluster, ids: &[usize], when: &str) {
     let named = cluster.named(ids);
     let asks = |args: &[&str]| {
