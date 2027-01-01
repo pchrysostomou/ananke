@@ -101,6 +101,13 @@ impl Cluster {
         };
         let (code, said) = typed(&cluster.nodes[0].dir, &["--patience", "50"]);
         assert_eq!(code, Some(0), "{said}");
+        // `init` ends once node 1 is a member, and the two others can need a second or two more. One that is stopped
+        // before that comes back as a node that still joins, and knows nobody but those of its file.
+        for node in &cluster.nodes {
+            wait("each of the three is a member", || {
+                read(&node.dir.join("data/NODE")).contains("state member")
+            });
+        }
         cluster
     }
 
