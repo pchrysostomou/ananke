@@ -12,6 +12,8 @@
 //! - [`rebuilt`]: a node whose store was built anew hears its leader in packets that name that store.
 // D-308, D-311, D-312
 
+pub mod replacing;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
