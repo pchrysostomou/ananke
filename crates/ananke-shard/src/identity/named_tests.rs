@@ -1277,8 +1277,9 @@ fn a_store_that_is_out_does_not_bring_what_the_node_has_refused() {
             question: 1,
             gone: false,
         };
-        let file = book.is.node.clone();
-        let answer = replacing::asked(&file, Some(0), "-", &head, &take, Variant::Correct);
+        let (file, waiting) = (book.is.node.clone(), book.joined.clone());
+        let rules = Variant::Correct;
+        let answer = replacing::asked(&file, &waiting, Some(0), "-", &head, &take, rules);
         if let Answer::Writes(file) = &answer {
             book.wrote(file.clone());
         }

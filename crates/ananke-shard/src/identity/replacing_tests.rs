@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use super::super::head::{FORM, Kind, Listed};
 use super::super::step::EngineDir;
 use super::*;
@@ -18,14 +20,14 @@ fn head(node: u64, list: [(u16, u64); 3]) -> Head {
     }
 }
 
-/// What a settled member says to the question 5, which has not heard the old store.
+/// What a settled member says, which has not heard the old store. [`hear`] puts the question in.
 fn here(list: [(u16, u64); 3]) -> Here {
     let mut all = [Listed::default(); 3];
     for ((one, node), (count, store)) in all.iter_mut().zip(1..).zip(list) {
         (one.node, one.count, one.store) = (node, count, store);
     }
     Here {
-        question: 5,
+        question: 0,
         is: Is::Stands(Standing::Member),
         reads: FORM,
         given_up: false,
@@ -51,15 +53,43 @@ fn order() -> Replacing {
     Replacing::new(three(3), 1, false, Variant::Correct)
 }
 
-/// A second in which both answer. Gives what the order writes.
-fn a_second(order: &mut Replacing, answers: &[(Head, Here)]) -> Vec<Action> {
-    let asked = order.second(5);
+thread_local! {
+    static DRAWN: Cell<u64> = const { Cell::new(100) };
+}
+
+/// A number that nobody has drawn before.
+fn draws() -> u64 {
+    DRAWN.set(DRAWN.get() + 1);
+    DRAWN.get()
+}
+
+/// The next second. Gives the question that goes to both.
+fn asks(order: &mut Replacing) -> u64 {
+    let asked = order.second(draws());
+    let asked = asked.iter().map(|action| match action {
+        Action::Send(To::Node(_), Packet::Ask(question, _)) => *question,
+        _ => panic!("{action:?}"),
+    });
+    let asked: Vec<u64> = asked.collect();
     assert_eq!(asked.len(), 2, "it asks both");
-    let mut wrote = Vec::new();
+    assert_eq!(asked[0], asked[1], "by one question");
+    asked[0]
+}
+
+/// What the order does behind `answers` to `question`. In S1 it draws the new store.
+fn hear(order: &mut Replacing, question: u64, answers: &[Heard]) -> Vec<Action> {
+    let mut does = Vec::new();
     for (head, here) in answers {
-        wrote.extend(order.hears(head, here, 23));
+        let fresh = if order.takes { draws() } else { Z.1 };
+        does.extend(order.hears(head, &Here { question, ..*here }, fresh));
     }
-    wrote
+    does
+}
+
+/// A second in which `answers` come to what was asked in it. Gives what the order does.
+fn a_second(order: &mut Replacing, answers: &[Heard]) -> Vec<Action> {
+    let question = asks(order);
+    hear(order, question, answers)
 }
 
 /// To whom `actions` say `Take`.
@@ -215,38 +245,47 @@ fn a_take_goes_out_only_by_what_both_have_said_since_the_last_one() {
     let old = |node| (head(node, LIST), here(LIST));
     let new = |node| (head(node, taken), here(taken));
     let mut order = in_s3();
-    assert_eq!(to(&order.second(5)), [], "it asks first");
-    assert_eq!(
-        order.hears(&old(1).0, &old(1).1, 5),
-        [],
-        "one is not enough"
-    );
-    let says = order.hears(&old(2).0, &old(2).1, 5);
+    let question = asks(&mut order);
+    let one = hear(&mut order, question, &[old(1)]);
+    assert_eq!(one, [], "one is not enough");
+    let says = hear(&mut order, question, &[old(2)]);
     assert_eq!(to(&says), [1, 2], "both lack it");
-    let again = order.hears(&old(2).0, &old(2).1, 5);
+    let question = asks(&mut order);
+    let again = hear(&mut order, question, &[old(2)]);
     assert_eq!(again, [], "node 1 has not answered since");
     // Node 1 has it now, and has lost what its replicas had. Node 2 does not have it.
     let mut lost = new(1);
     lost.1.unsettled = Some(3);
-    assert_eq!(order.hears(&lost.0, &lost.1, 5), []);
+    assert_eq!(hear(&mut order, question, &[lost]), []);
     assert_eq!(order.waits(), Some(Waits::Unsettled(1, Some(3))));
     // Once both have it, nobody has to be settled.
-    let place = order.hears(&new(2).0, &new(2).1, 5);
-    assert_eq!(place.first(), Some(&Action::MarkLost(23)));
-    assert_eq!(place.len(), 3, "the mark, `member`, and the server");
+    let place = hear(&mut order, question, &[new(2)]);
+    let [
+        Action::MarkLost(23),
+        Action::Write(node),
+        Action::Run(Some(23)),
+    ] = place.as_slice()
+    else {
+        panic!("the mark, `member`, and the server, not {place:?}");
+    };
+    let is = (node.standing, node.rebuilt);
+    assert_eq!(
+        is,
+        (Standing::Member, true),
+        "a member that is filled as after a loss"
+    );
     // What each no comes to.
-    for (why, waits, asks) in [
+    for (why, waits, back) in [
         (No::NoMember, Waits::NoMember(1), false),
         (No::Unsettled(Some(2)), Waits::Unsettled(1, Some(2)), false),
         (No::AnotherList, Waits::Behind(1), false),
         (No::AnotherStore, Waits::Answer(1), true),
     ] {
         let mut order = in_s3();
-        order.second(5);
-        let question = 5;
+        let question = asks(&mut order);
         order.refused(&head(1, LIST), &Refused { question, why });
         assert_eq!(order.waits(), Some(waits), "{why:?}");
-        assert_eq!(!order.takes, asks, "{why:?}: whether it is back in S1");
+        assert_eq!(!order.takes, back, "{why:?}: whether it is back in S1");
     }
 }
 
@@ -313,6 +352,33 @@ fn no_take_goes_out_while_somebody_hears_the_old_store() {
     }
 }
 
+/// Only an answer to the open question decides, and that is a new one behind the ten seconds and behind each `Take`.
+#[test]
+fn an_answer_to_an_older_question_decides_nothing() {
+    let both = [1, 2].map(|node| (head(node, LIST), here(LIST)));
+    for at in ["S1", "a start"] {
+        let (mut order, mut before) = (begins(at, Variant::Correct), 0);
+        for _ in 0..10 {
+            before = asks(&mut order);
+            assert_eq!(hear(&mut order, before, &both), [], "{at}: too early");
+        }
+        let question = asks(&mut order);
+        let late = hear(&mut order, before, &both);
+        assert_eq!(late, [], "{at}: asked before the ten seconds were over");
+        let does = hear(&mut order, question, &both);
+        assert!(!does.is_empty(), "{at}: asked behind them");
+    }
+    let mut order = in_s3();
+    let before = asks(&mut order);
+    let takes = hear(&mut order, before, &both);
+    assert_eq!(to(&takes), [1, 2], "the first `Take`");
+    let question = asks(&mut order);
+    let late = hear(&mut order, before, &both);
+    assert_eq!(late, [], "asked before the last `Take`");
+    let does = hear(&mut order, question, &both);
+    assert_eq!(to(&does), [1, 2], "asked with the last `Take`");
+}
+
 /// Both are asked each second, so whoever gave an answer that is older than three seconds is silent since. Node 1 is
 /// settled late, and node 2 does not answer any more by then.
 #[test]
@@ -377,10 +443,15 @@ fn the_ten_seconds_begin_anew_with_whoever_was_away_or_has_just_started() {
     }
 }
 
-/// S4: each no, and who is told yes.
-#[test]
-fn a_member_says_why_it_does_not_take_a_store() {
-    let node = NodeFile {
+/// What `NODE` of node 1 holds, which is a member by `list`.
+fn file(list: [(u16, u64); 3]) -> NodeFile {
+    let peer = |(count, store): (u16, u64)| Peer {
+        count: count.into(),
+        store,
+        run: Run::default(),
+        at: "-".to_owned(),
+    };
+    NodeFile {
         node: 1,
         cluster: 7,
         store: 11,
@@ -389,24 +460,72 @@ fn a_member_says_why_it_does_not_take_a_store() {
         standing: Standing::Member,
         rebuilt: false,
         founding: 1,
-        peers: BTreeMap::new(),
+        peers: (1..=3).zip(list.map(peer)).collect(),
         gave_up: Vec::new(),
-    };
-    let file = |list: [(u16, u64); 3]| {
-        let peer = |(count, store): (u16, u64)| Peer {
-            count: count.into(),
+    }
+}
+
+/// S4: node 1 has heard of Z from somebody else, and that waits for its write. It goes by it already, and says that it
+/// has Z only once it is written.
+#[test]
+fn a_member_goes_by_a_store_that_waits_for_its_write() {
+    let waiting = Places::from([(3, (2, 23))]);
+    let says = |unsettled, waiting: &Places, node, store, counts| {
+        let head = Head {
             store,
-            run: Run::default(),
-            at: "-".to_owned(),
+            counts,
+            ..head(node, LIST)
         };
-        let mut node = node.clone();
-        node.peers = (1..=3).zip(list.map(peer)).collect();
-        node
+        let take = Take {
+            question: 5,
+            gone: false,
+        };
+        asked(
+            &file(LIST),
+            waiting,
+            unsettled,
+            "here",
+            &head,
+            &take,
+            Variant::Correct,
+        )
     };
+    let writes = |answer: Answer| match answer {
+        Answer::Writes(next) => places(&next),
+        _ => panic!("{answer:?}"),
+    };
+    let settled = Some(0);
+    // A new store of node 2 that goes by the old one of node 3.
+    let alone = says(settled, &waiting, 2, 22, [1, 2, 1]);
+    let no = Answer::Refuses(No::AnotherList);
+    assert_eq!(alone, no, "node 1 would be alone beside two new stores");
+    let by_file = writes(says(settled, &Places::new(), 2, 22, [1, 2, 1]));
+    assert_eq!(by_file[&2], (2, 22), "nothing waits");
+    let both = writes(says(settled, &waiting, 2, 22, [1, 2, 2]));
+    let all = Places::from([(1, (1, 11)), (2, (2, 22)), (3, (2, 23))]);
+    assert_eq!(both, all, "what waits goes in with it");
+    for unsettled in [settled, Some(4)] {
+        let answer = says(unsettled, &waiting, 3, 23, [1, 1, 2]);
+        assert!(
+            matches!(answer, Answer::Writes(_)),
+            "it is not written yet: {answer:?}"
+        );
+    }
+    let no = Answer::Refuses(No::AnotherStore);
+    assert_eq!(
+        says(settled, &waiting, 3, 33, [1, 1, 2]),
+        no,
+        "its count is given"
+    );
+}
+
+/// S4: each no, and who is told yes.
+#[test]
+fn a_member_says_why_it_does_not_take_a_store() {
     let with = |place| [LIST[0], LIST[1], place];
     let says = |file: &NodeFile, unsettled, gone, head: Head, rules| {
         let take = Take { question: 5, gone };
-        asked(file, unsettled, "here", &head, &take, rules)
+        asked(file, &Places::new(), unsettled, "here", &head, &take, rules)
     };
     let take = Head {
         store: 23,
