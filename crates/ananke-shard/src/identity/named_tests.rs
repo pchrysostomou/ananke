@@ -1615,6 +1615,10 @@ fn a_take_is_for_a_member_and_the_no_to_it_for_who_has_asked() {
     }
 }
 
+// D-311, ananke#534
+#[path = "named/older_tests.rs"]
+mod older;
+
 // D-327
 #[path = "named/beyond_tests.rs"]
 mod beyond;

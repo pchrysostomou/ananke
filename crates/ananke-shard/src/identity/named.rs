@@ -78,6 +78,11 @@ use taking::Taking;
 /// How long a node says nothing more of what it drops from one address for one reason.
 const SAID: Duration = Duration::from_secs(60);
 
+/// How long it asks at an address that gave it a doubt, where no answer comes. A node holds its answer back until it has
+/// written where the question came from, and that takes it a second.
+// D-314, ananke#534
+const DOUBTED: Duration = Duration::from_secs(10);
+
 /// How long it sends no second `Found`, and no second question, to one address.
 const ASKED: Duration = Duration::from_secs(1);
 
@@ -214,8 +219,9 @@ pub struct Book {
     /// Those that were thought to be where another node has answered, with the place and that one.
     elsewhere: Vec<(u64, SocketAddr, u64)>,
     /// Where a packet came from that says of one of the others what cannot follow its last start
-    /// ([`goes_back`]). This node asks there who that is.
-    doubts: BTreeSet<SocketAddr>,
+    /// ([`goes_back`]), and when. This node asks there who that is, until an answer comes.
+    // D-311, ananke#534
+    doubts: BTreeMap<SocketAddr, Instant>,
     /// Those that have answered so and run on an older copy of their disk, for the log, and the start that it
     /// has said of each.
     older: Vec<Older>,
@@ -355,7 +361,7 @@ impl Book {
             news: BTreeMap::new(),
             asks: others(&is),
             elsewhere: Vec::new(),
-            doubts: BTreeSet::new(),
+            doubts: BTreeMap::new(),
             older: Vec::new(),
             told: BTreeMap::new(),
             is,
@@ -618,7 +624,9 @@ impl Book {
     /// name whose line or place this node does not have, or where a node beyond them has heard of a newer list of theirs.
     // D-311, D-327
     pub fn questions(&mut self, now: Instant) -> Vec<(SocketAddr, u64)> {
-        let mut all = std::mem::take(&mut self.doubts);
+        let lasts = |since: &Instant| now.duration_since(*since) < DOUBTED;
+        self.doubts.retain(|_, since| lasts(since));
+        let mut all: BTreeSet<SocketAddr> = self.doubts.keys().copied().collect();
         let at = |id: &u64| [self.places.get(id), self.is.places.get(id)];
         all.extend(self.asks.iter().flat_map(at).flatten());
         if std::mem::take(&mut self.wants) || self.given.waits() {
@@ -708,7 +716,7 @@ impl Book {
             let node = head.node != 0 && self.is.node.standing == Standing::Member;
             let on_file = self.listed(head.node).is_some() || self.joined.contains_key(&head.node);
             if node && (newer || !on_file) && self.doubts.len() < KEPT {
-                self.doubts.insert(at);
+                self.doubts.entry(at).or_insert(now);
             }
             return;
         }
@@ -719,7 +727,7 @@ impl Book {
         let back = goes_back(head.run, self.newest(head.node));
         if back && self.is.rules != Variant::LatePacketMovesAt {
             if self.told.get(&head.node) != Some(&head.run) && self.doubts.len() < KEPT {
-                self.doubts.insert(at);
+                self.doubts.entry(at).or_insert(now);
             }
             return;
         }
@@ -1000,6 +1008,8 @@ impl Book {
         let open = open.filter(|asked| number == Some(asked.number));
         if let Some(asked) = &open {
             self.asked.remove(&at);
+            // What the answer leaves open gives a doubt of its own.
+            self.doubts.remove(&at);
             self.looks_back(at, head, asked);
         }
         let answers = open.is_some();
