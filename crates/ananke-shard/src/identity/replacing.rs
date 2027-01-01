@@ -50,7 +50,8 @@ use super::lists::{Places, joined, places, stands, told};
 use super::step::{Action, Configured, End, EngineSays, Own};
 use super::{NodeFile, Order, Peer, Run, Standing, Variant};
 
-/// For how many seconds nobody may have heard the old store before the first write and before each `Take`.
+/// For how many seconds nobody may have heard the old store before the first write and before each `Take`. They are
+/// counted whole: whoever begins to answer just before one of them has listened for a little over nine.
 const QUIET: u32 = 10;
 
 /// For how many seconds an answer counts. Both are asked each second, so whoever gave an older one is silent since.
@@ -68,12 +69,16 @@ pub enum Answer {
 }
 
 /// S4: what the node whose `NODE` holds `node` does with `take`, which came from `at` behind `head`. So many of
-/// its replicas are `unsettled`, as in its [`Here`].
+/// its replicas are `unsettled`, as in its [`Here`], and `waiting` is what it has heard of and not written yet.
 ///
-/// Whoever writes `NODE` asks this directly before that write: a newer list can have come since the packet.
+/// It goes by both lists, joined. Node 1 has heard of a new store of node 3, which waits for its write, and now a
+/// new one of node 2 asks for its place. By `NODE` alone node 1 would take it, and behind both writes it would be
+/// alone beside two stores that have nothing. So whatever is taken here waits there too until it is on the disk,
+/// and whoever writes `NODE` asks this directly before that write: a newer list can have come since the packet.
 #[must_use]
 pub fn asked(
     node: &NodeFile,
+    waiting: &Places,
     unsettled: Option<u32>,
     at: &str,
     head: &Head,
@@ -84,7 +89,8 @@ pub fn asked(
     if !ours || node.node == head.node {
         return Answer::Refuses(No::NoMember);
     }
-    let mine = places(node);
+    let file = places(node);
+    let mine = joined(&file, waiting);
     let counts: BTreeMap<u64, u64> = mine
         .keys()
         .copied()
@@ -104,25 +110,36 @@ pub fn asked(
     if !has && !mine.iter().all(same) {
         return Answer::Refuses(No::AnotherList);
     }
-    if has && rules != Variant::UnsettledSaysNo {
+    let written = has && file.get(&head.node) == mine.get(&head.node);
+    if written && rules != Variant::UnsettledSaysNo {
         return Answer::Has;
     }
-    // Beside a second store that is not settled the new one could not be filled.
-    if unsettled != Some(0) && !take.gone && rules != Variant::UnsettledTakes {
+    // Beside a second store that is not settled the new one could not be filled. One that waits for its write is
+    // decided on already.
+    let waits = has && !written;
+    if !waits && unsettled != Some(0) && !take.gone && rules != Variant::UnsettledTakes {
         return Answer::Refuses(No::Unsettled(unsettled));
     }
-    if has {
+    if written {
         return Answer::Has;
     }
     let mut next = node.clone();
-    let new = Peer {
-        count: new,
-        store: head.store,
-        // Nothing that was known of the old one holds for the new one, and it is where it speaks from.
-        run: Run::default(),
-        at: at.to_owned(),
-    };
-    next.peers.insert(head.node, new);
+    let newer = mine
+        .iter()
+        .filter(|(id, place)| file.get(*id) != Some(*place));
+    let newer = newer.map(|(id, place)| (*id, *place));
+    let all: Places = newer.chain([(head.node, (new, head.store))]).collect();
+    for (id, (count, store)) in all {
+        // Nothing that was known of an old one holds for a new one, and this one is where it speaks from.
+        let at = if id == head.node { at } else { "-" };
+        let new = Peer {
+            count,
+            store,
+            run: Run::default(),
+            at: at.to_owned(),
+        };
+        next.peers.insert(id, new);
+    }
     Answer::Writes(next)
 }
 

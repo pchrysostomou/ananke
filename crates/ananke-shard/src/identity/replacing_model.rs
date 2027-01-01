@@ -304,7 +304,16 @@ impl Taking {
             };
             let head = head(self.node, &from);
             let unsettled = Some(u32::from(!disk.settled));
-            asked(&file(node, disk), unsettled, "-", &head, &take, rules)
+            let waiting = Places::new();
+            asked(
+                &file(node, disk),
+                &waiting,
+                unsettled,
+                "-",
+                &head,
+                &take,
+                rules,
+            )
         })
     }
 }
@@ -791,7 +800,8 @@ impl World {
                     continue;
                 }
                 let actions = hears(&mut steps, other.node, &other.disk, 1);
-                // A step beyond the highest count of the scene is one all the same.
+                // A step beyond the highest count of the scene is one all the same, and then no other order of
+                // this world is asked for its reason.
                 if actions.iter().any(|it| matches!(it, Action::Write(_))) {
                     return Ok(0);
                 }
