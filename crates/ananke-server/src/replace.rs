@@ -249,8 +249,9 @@ impl Replace {
             ),
             Waits::AnotherCluster(node) => format!(
                 "the file of node {node} has another part [cluster] than {path}. Either that is the wrong file for \
-                 this machine, or one of the two is not right. Make that part the same in the files of all three, \
-                 start the nodes whose files were changed again, and type this again"
+                 this machine, or one of the two is not right. The three numbers and the ranges have to be the same in \
+                 the files of all three, and an address may differ. Set that right, start the nodes whose files were \
+                 changed again, and type this again"
             ),
             Waits::NoCluster => format!(
                 "{others} belong to no cluster, so node {id} has no place to take. Both have no data, and their \

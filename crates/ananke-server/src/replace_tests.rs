@@ -25,7 +25,7 @@ const WAITS: [(Waits, [&str; 2]); 13] = [
         Waits::AnotherCluster(2),
         [
             "the file of node 2 has another part [cluster] than /etc/node-3.toml",
-            "the same in the files of all three",
+            "The three numbers and the ranges have to be the same in the files of all three, and an address may differ",
         ],
     ),
     (
