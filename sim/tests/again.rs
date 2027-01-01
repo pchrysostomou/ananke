@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use ananke_shard::identity::Variant;
 use ananke_shard::variant::NodeVariant;
+use ananke_sim::own::again::resized::made_after::{self, Course as Made};
 use ananke_sim::own::again::resized::settled::{self, Report as Settled, Stood};
 use ananke_sim::own::again::resized::{self, Course};
 use ananke_sim::own::again::{Report, run};
@@ -328,4 +329,61 @@ fn an_idle_node_is_settled_by_itself_with_many_ranges() {
         let (least, most) = (took.iter().min(), took.iter().max());
         println!("idle, {ranges} user ranges: settled after {least:?} to {most:?}");
     }
+}
+
+/// The runs of a range that is made after the loss of node 3, by `course` and on nodes with `bug`, each with what its
+/// check says.
+fn made_after(
+    name: &str,
+    seeds: u64,
+    course: Made,
+    bug: Option<NodeVariant>,
+) -> Vec<(made_after::Report, Result<(), String>)> {
+    let runs = sweep(seeds, |seed| {
+        let mut report = made_after::run(seed, course, bug);
+        let checked = report.check();
+        if checked.is_err() && bug.is_none() {
+            write_trace(&format!("{name}-{seed}"), &report.jsonl());
+        }
+        report.records = Vec::new();
+        (report, checked)
+    });
+    for (report, checked) in &runs {
+        println!("{name}: {}", report.figures());
+        if let Err(why) = checked {
+            println!("{name}, wrong: {why}");
+        }
+    }
+    runs
+}
+
+/// No run of `course` is wrong.
+fn goes_on(name: &str, course: Made) {
+    let runs = made_after(name, seeds(), course, None);
+    let wrong: Vec<&String> = runs
+        .iter()
+        .filter_map(|(_, is)| is.as_ref().err())
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "{} of {} seeds, the first: {}",
+        wrong.len(),
+        runs.len(),
+        wrong[0]
+    );
+}
+
+/// The user range is split while node 3, which lost its engine once, is cut off. Then node 2 loses its own, and node 3
+/// comes back.
+// D-326
+#[test]
+fn a_range_that_was_made_after_the_first_loss_goes_on_after_the_second() {
+    goes_on("made-behind", Made::Behind);
+}
+
+/// Node 2 has lost its engine too, counts again and waits for its word as the user range is split without node 3.
+// D-326
+#[test]
+fn a_range_that_was_made_before_the_word_of_the_second_store_goes_on() {
+    goes_on("made-before", Made::Before);
 }

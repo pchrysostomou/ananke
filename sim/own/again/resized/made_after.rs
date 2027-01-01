@@ -1,0 +1,289 @@
+//! A range that is made after node 3 lost its engine, and that node 3 hears of only once node 2 has lost its own.
+//!
+//! Node 3 loses its engine, has every range back and votes in each, as in [`super`]. Then it is cut off from both
+//! others. They split the user range, and write on until the log of node 1 has thrown the split away. So node 3 cannot
+//! make the right half from its log any more: once it is back it gets the left range by an install from behind the
+//! split, and of the right half it knows nothing. Nobody goes away for good. But of the three stores that the right half
+//! has voters for, one is that of node 1, one was built after a loss and waits for a word, and one is not there yet.
+//! Node 1 cannot be elected there by itself, and nobody can say the word before a leader is. So the right half goes on
+//! only if node 3 votes in it.
+//!
+//! It may: the right half was made after the loss of node 3, so the store that it lost never voted there.
+// D-326
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use ananke_env::TraceEvent;
+use ananke_env::sim::{NetFaults, RunHeader, TraceRecord};
+use ananke_shard::identity::Variant;
+use ananke_shard::system::FIRST_USER_RANGE;
+use ananke_shard::variant::NodeVariant;
+
+use super::{CLIENTS, FIRST, Late, Seen, Stage, holds, split, staged};
+use crate::own::{NODES, pick};
+use crate::tally;
+
+/// So few entries a log keeps for a silent follower, so that a node which was away for a moment comes back by an install.
+const FEW: u64 = 2;
+/// The node that loses its engine as the second one.
+const SECOND: u64 = 2;
+/// The one that loses none.
+const WELL: u64 = 1;
+/// What a run says that ends because a range does not go on.
+const STILL: Late = "every range goes on";
+
+/// When node 2 loses its engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Course {
+    /// Once the two have split the range and node 1 has thrown the split away.
+    Behind,
+    /// Before the split. Node 3 is cut off as the fence for the new store of node 2 is committed, so that store counts
+    /// and does not vote yet. Its log takes the split before its word comes, so its right half has a mark.
+    Before,
+}
+
+impl Stage {
+    /// Goes on by a millisecond at a time until it is `done`.
+    fn closely(&mut self, what: Late, done: impl Fn(&Seen) -> bool) -> Result<(), Late> {
+        let most = self.timeout.as_millis() * 200;
+        for _ in 0..most {
+            self.sim.run_for(Duration::from_millis(1));
+            self.seen.read(&self.sim, &self.nodes);
+            if done(&self.seen) {
+                return Ok(());
+            }
+        }
+        Err(what)
+    }
+
+    /// Cuts `node` off from both others, and no other link.
+    fn cuts_off(&mut self, node: u64) {
+        let own = self.nodes[pick(node - 1)];
+        let others: Vec<_> = self.nodes.iter().copied().filter(|n| *n != own).collect();
+        self.sim.partition(&[own], &others);
+    }
+
+    /// Has node 1 lead every range. Whoever leads one besides goes down for a moment until it is so.
+    fn has_node_1_lead(&mut self) -> Result<(), Late> {
+        for _ in 0..60 {
+            let other = |seen: &Seen| {
+                let mut leads = seen.leaders.values().map(|(_, leads)| *leads);
+                leads.find(|leads| *leads != WELL)
+            };
+            let Some(down) = other(&self.seen) else {
+                return Ok(());
+            };
+            self.goes_down(down);
+            self.until("another leader", |seen| {
+                seen.leaders.values().all(|(_, leads)| *leads != down)
+            })?;
+            self.comes_back(down);
+            self.sim.run_for(self.timeout * 3);
+            self.seen.read(&self.sim, &self.nodes);
+        }
+        Err("node 1 leads every range")
+    }
+
+    /// Every step of a run by `course` until node 3 hears the others again.
+    fn is_made_without_node_3(&mut self, course: Course) -> Result<(), Late> {
+        let user = FIRST_USER_RANGE;
+        self.until("the start", |seen| {
+            seen.leaders.contains_key(&FIRST_USER_RANGE) && seen.all_vote()
+        })?;
+        self.loses_its_engine(FIRST, "the first loss")?;
+        self.until("the first node's votes", Seen::all_vote)?;
+        let pause = self.drawn.below(1_000);
+        self.sim.run_for(Duration::from_millis(pause));
+        self.first_goes_down_again();
+        let thrown_away = |seen: &Seen| seen.thrown_away.contains(&(WELL, FIRST_USER_RANGE));
+        match course {
+            Course::Behind => {
+                self.cuts_off(FIRST);
+                self.asks(split());
+                self.until_done("the split", Seen::is_split)?;
+                self.until("node 1 throws the split away", thrown_away)?;
+                self.loses_its_engine(SECOND, "the second loss")?;
+            }
+            Course::Before => {
+                self.has_node_1_lead()?;
+                self.loses_its_engine(SECOND, "the second loss")?;
+                // Node 1 leads on while it hears nobody, since this takes less than an election timeout.
+                self.sim.set_net(NetFaults {
+                    p_drop: 0.0,
+                    p_duplicate: 0.0,
+                    delay_max: Duration::from_millis(3),
+                    ..self.net.clone()
+                });
+                // Node 1 puts a fence behind the loss and does not hear that node 2 has it, so it says no word.
+                self.closely("the fence", |seen| {
+                    seen.fences.contains_key(&(user, SECOND))
+                })?;
+                let (one, two) = (self.nodes[pick(WELL - 1)], self.nodes[pick(SECOND - 1)]);
+                self.sim.partition(&[one], &[two]);
+                self.closely("the fence is committed", |seen| {
+                    let fence = seen.fences[&(user, SECOND)];
+                    seen.committed.get(&user).is_some_and(|at| *at >= fence)
+                })?;
+                self.cuts_off(FIRST);
+                self.asks(split());
+                self.closely("node 1 has the split in its log", |seen| {
+                    seen.has_what_was_asked(WELL, user)
+                })?;
+                // What node 2 gets next holds the fence and the split, if it has not got the fence alone by now.
+                self.sim.heal();
+                self.sim.set_net(self.net.clone());
+                self.cuts_off(FIRST);
+                self.until_done("the split", Seen::is_split)?;
+                self.until("node 1 throws the split away", thrown_away)?;
+            }
+        }
+        let right = self.seen.right().ok_or("a right half")?;
+        if course == Course::Before {
+            self.until("the right half of node 2", |seen| {
+                seen.held.contains(&(SECOND, right))
+            })?;
+            if self.seen.votes_in(SECOND, right) {
+                return Err("a mark on the right half of node 2");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What came of a run.
+pub struct Report {
+    /// The seed.
+    pub seed: u64,
+    /// When node 2 lost its engine.
+    pub course: Course,
+    /// The right half, and how it stands on each node in the end: no replica, one with a mark, or one that votes.
+    pub right: Option<(u64, [Stands; 3])>,
+    /// The first step of the run that did not end in time.
+    pub late: Option<&'static str>,
+    /// The ranges that stand still since node 3 hears the others again, each with how many nodes vote there.
+    pub still: Vec<(u64, usize)>,
+    /// The run's header.
+    pub run: RunHeader,
+    /// What was traced.
+    pub records: Vec<TraceRecord>,
+}
+
+/// How a range stands on a node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stands {
+    /// It has no replica there.
+    Away,
+    /// Its replica there waits for a word and does not vote.
+    Waits,
+    /// Its replica there votes.
+    Votes,
+}
+
+/// Runs `seed` by `course`, on nodes that go by the rules, or by `bug`.
+///
+/// # Panics
+///
+/// If the settings do not fit, or a disk does not take what a start needs.
+#[must_use]
+pub fn run(seed: u64, course: Course, bug: Option<NodeVariant>) -> Report {
+    let rules = Variant::Correct;
+    let mut stage = staged(seed, super::Course::Split, bug, rules, CLIENTS, Some(FEW));
+    let mut back = None;
+    let mut goes = || -> Result<(), Late> {
+        stage.is_made_without_node_3(course)?;
+        stage.sim.heal();
+        back = Some(stage.sim.trace_len());
+        stage.until(STILL, Seen::all_vote)?;
+        tally(&stage.shared).stop = true;
+        let shared = stage.shared.clone();
+        stage.until("the clients", |_| tally(&shared).ended == CLIENTS)
+    };
+    let late = goes().err();
+    let (run, records) = (stage.sim.run_header(), stage.sim.trace());
+    let seen = &stage.seen;
+    let stands = |node: u64, range: u64| {
+        if seen.votes_in(node, range) {
+            Stands::Votes
+        } else if seen.held.contains(&(node, range)) {
+            Stands::Waits
+        } else {
+            Stands::Away
+        }
+    };
+    let right = seen.splits.last().copied();
+    Report {
+        seed,
+        course,
+        right: right.map(|right| (right, [1, 2, 3].map(|node| stands(node, right)))),
+        late,
+        still: back.map_or_else(Vec::new, |back| still(seen, &records, back)),
+        run,
+        records,
+    }
+}
+
+/// The ranges that have committed nothing new from the record `back` on and do not have the votes of all nodes, each with
+/// how many it has. One that has them all and is asked nothing stands still and is well.
+fn still(seen: &Seen, records: &[TraceRecord], back: usize) -> Vec<(u64, usize)> {
+    let committed = |records: &[TraceRecord]| {
+        let mut committed = BTreeMap::<u64, u64>::new();
+        for record in records {
+            if let TraceEvent::RaftCommit { range, index, .. } = record.event {
+                let furthest = committed.entry(range).or_default();
+                *furthest = (*furthest).max(index);
+            }
+        }
+        committed
+    };
+    let (before, since) = (committed(&records[..back]), committed(&records[back..]));
+    let ranges = seen.ranges().into_iter();
+    let ranges = ranges.filter(|range| since.get(range) <= before.get(range));
+    let votes = |range| {
+        (1..=NODES)
+            .filter(|node| seen.votes_in(*node, range))
+            .count()
+    };
+    let ranges = ranges.map(|range| (range, votes(range)));
+    ranges.filter(|(_, votes)| pick(NODES) > *votes).collect()
+}
+
+impl Report {
+    /// The run in one line.
+    #[must_use]
+    pub fn figures(&self) -> String {
+        format!(
+            "seed {}, {:?}, late: {:?}, still: {:?}, the right half: {:?}",
+            self.seed, self.course, self.late, self.still, self.right
+        )
+    }
+
+    /// What has to hold of a run.
+    ///
+    /// # Errors
+    ///
+    /// The first thing that does not.
+    pub fn check(&self) -> Result<(), String> {
+        let fail = |what: String| Err(format!("{what}: {}", self.figures()));
+        holds(&self.records).or_else(fail)?;
+        match (self.late, self.still.first()) {
+            (None, _) => Ok(()),
+            (Some(STILL), Some((range, votes))) => fail(format!(
+                "range {range} stands still with nodes 1, 2 and 3 alive, and {votes} of them votes there"
+            )),
+            (Some(what), _) => fail(format!("not in time: {what}")),
+        }
+    }
+
+    /// The trace as moirae JSONL (D-052).
+    ///
+    /// # Panics
+    ///
+    /// If the records do not export, which the export's own tests exclude.
+    #[must_use]
+    pub fn jsonl(&self) -> String {
+        let export = ananke_env::moirae::Export::new(&ananke_shard::frame::studio);
+        let trace = self.run.to_moirae(&self.records, &export);
+        trace.expect("the trace exports to moirae v2")
+    }
+}

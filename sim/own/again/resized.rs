@@ -43,6 +43,7 @@ use crate::identity::{FOUNDING, found_by, founder};
 use crate::own::{KEYS, NODES, addr, client_addr, file, pick, usual};
 use crate::tally;
 
+pub mod made_after;
 pub mod settled;
 
 /// The node that loses its engine first.
@@ -167,6 +168,18 @@ struct Seen {
     /// The nodes and ranges whose log has thrown that split away.
     // D-320
     thrown_away: BTreeSet<(u64, u64)>,
+    /// Where the last fence for the new store of a node lies in the log of its leader, by the range and the node.
+    // D-326
+    fences: BTreeMap<(u64, u64), u64>,
+    /// How far each range is committed.
+    // D-326
+    committed: BTreeMap<u64, u64>,
+    /// Where the log of a range has the last entry that the operator asked for.
+    // D-326
+    asked_at: BTreeMap<u64, u64>,
+    /// The last entry that a node's log took, by the node and the range.
+    // D-326
+    ends: BTreeMap<(u64, u64), u64>,
 }
 
 impl Seen {
@@ -192,6 +205,30 @@ impl Seen {
                     for of in [&mut self.held, &mut self.marked, &mut self.told] {
                         of.retain(|(node, _)| *node != on);
                     }
+                    self.ends.retain(|(node, _), _| *node != on);
+                }
+                TraceEvent::RaftFenced {
+                    range,
+                    follower,
+                    index,
+                    ..
+                } => {
+                    self.fences.insert((*range, *follower), *index);
+                }
+                TraceEvent::RaftCommit { range, index, .. } => {
+                    let furthest = self.committed.entry(*range).or_default();
+                    *furthest = (*furthest).max(*index);
+                }
+                TraceEvent::RaftProposed {
+                    range,
+                    client: OPERATOR,
+                    index,
+                    ..
+                } => {
+                    self.asked_at.insert(*range, *index);
+                }
+                TraceEvent::RaftAppend { range, index, .. } => {
+                    self.ends.insert((on, *range), *index);
                 }
                 TraceEvent::RaftReseeded { range, .. } => {
                     self.marked.insert((on, *range));
@@ -293,6 +330,13 @@ impl Seen {
         self.right().is_some()
     }
 
+    /// Whether the log of `range` on `node` has what the operator asked for last.
+    // D-326
+    fn has_what_was_asked(&self, node: u64, range: u64) -> bool {
+        let (end, asked) = (self.ends.get(&(node, range)), self.asked_at.get(&range));
+        asked.is_some_and(|asked| end.is_some_and(|end| end >= asked))
+    }
+
     fn is_merged(&self) -> bool {
         !self.splits.is_empty() && self.right().is_none()
     }
@@ -310,6 +354,8 @@ struct Stage {
     nodes: Vec<NodeId>,
     configs: Vec<ServerConfig>,
     timeout: Duration,
+    /// What is wrong with the network, by the seed.
+    net: NetFaults,
     drawn: Pcg32,
     when: When,
     wanted: Wanted,
@@ -542,6 +588,7 @@ fn staged(
         delay_max: Duration::from_millis([10, 30, 90][pick(drawn.below(3))]),
         ..usual()
     };
+    let net = config.net.clone();
     config.fs.latency_min = Duration::from_micros(100);
     config.fs.latency_max = Duration::from_millis(2);
     config.run_length_hint = SimConfig::run_length_hint_for(6, timeout * 60);
@@ -601,6 +648,7 @@ fn staged(
         nodes,
         configs,
         timeout,
+        net,
         drawn,
         when: when(seed),
         wanted,
