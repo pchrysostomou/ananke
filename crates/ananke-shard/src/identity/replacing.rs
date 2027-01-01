@@ -39,8 +39,8 @@
 //! late `Take` of Z comes to 1. Taken there, it would leave 1 alone beside two stores that have nothing, and
 //! would put out Y, which has everything. But it says how many stores node 2 has had when it was decided on.
 //!
-//! No program runs this yet: a start that finds `joining replace` ends (D-318).
-// D-319
+//! [`mod@super::ordered`] drives the node that gets the place, and the book of [`mod@super::named`] asks for S4.
+// D-319, D-321
 
 use std::collections::BTreeMap;
 
@@ -174,6 +174,26 @@ pub enum Waits {
 }
 
 impl Waits {
+    /// Its name in the trace, the node that it is about or 0, and that node's number of unsettled ranges.
+    // D-321
+    #[must_use]
+    pub fn parts(self) -> (&'static str, u64, Option<u32>) {
+        match self {
+            Waits::Beyond => ("beyond the three", 0, None),
+            Waits::AnotherCluster(node) => ("another [cluster]", node, None),
+            Waits::NoCluster => ("no cluster", 0, None),
+            Waits::TwoClusters => ("two clusters", 0, None),
+            Waits::Answer(node) => ("answer", node, None),
+            Waits::NoMember(node) => ("no member", node, None),
+            Waits::OldStore(node) => ("old store", node, None),
+            Waits::Unsettled(node, ranges) => ("unsettled", node, ranges),
+            Waits::OldRuns(node) => ("old runs", node, None),
+            Waits::Quiet => ("quiet", 0, None),
+            Waits::AnotherStore(node) => ("another store", node, None),
+            Waits::Behind(node) => ("behind", node, None),
+        }
+    }
+
     /// Whether waiting is of no use.
     #[must_use]
     pub fn ends(self) -> bool {
