@@ -3,7 +3,7 @@
 //! A blank machine gets the order `replace` while the old one of the same node still runs. By the seed both of the
 //! others hear the old one, or one of them does, or nobody from the start on. Then it falls silent: it is cut off and
 //! runs on, or it loses its power and keeps its disk. Later it is there again, at its old address, at one of eight
-//! places ([`Back`]): while the order is under way, just behind it, or once the new store is settled.
+//! places (`Back`): while the order is under way, just behind it, or once the new store is settled.
 //!
 //! What is asked beside the checks of [`super::course`]:
 //!
@@ -110,7 +110,7 @@ impl Old {
 }
 
 /// Whether a record is the write of node `of` by which it has another store of node `first` than `lost`.
-fn has_it(of: u64, first: u64, lost: u64) -> impl Fn(&TraceRecord) -> bool {
+pub(super) fn has_it(of: u64, first: u64, lost: u64) -> impl Fn(&TraceRecord) -> bool {
     move |record| {
         let TraceEvent::NodeWritten {
             node,
@@ -267,7 +267,7 @@ pub fn old_store(seed: u64, rules: Variant) -> Result<Steps, String> {
     let (first, back) = (1 + seed % 3, BACK[(seed % 8) as usize]);
     let (runs, hears) = ((seed / 8).is_multiple_of(2), seed / 3 % 3);
     let drawn = |most: u64| Duration::from_micros(seed * 7919 % (most * 1000));
-    let (mut it, wrote) = founded(seed, rules, (first, 0));
+    let (mut it, wrote) = founded(seed, rules, vec![first]);
     let mut steps = Steps::new();
     let mut others: Vec<u64> = [1, 2, 3].into_iter().filter(|id| *id != first).collect();
     if (seed / 5).is_multiple_of(2) {

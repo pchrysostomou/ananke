@@ -3,7 +3,9 @@
 // D-323
 
 use ananke_shard::identity::Variant;
+use ananke_sim::names::replacing::crashed::three_crashes;
 use ananke_sim::names::replacing::old::old_store;
+use ananke_sim::names::replacing::two::two_machines;
 use ananke_sim::names::replacing::{Steps, course, crashes};
 use ananke_sim::{seeds, sweep};
 
@@ -126,6 +128,60 @@ fn a_node_is_replaced_over_a_crash_at_each_of_its_writes() {
 #[test]
 fn a_store_that_was_replaced_ends_whenever_it_is_back() {
     sweeps(|seed| old_store(seed, Variant::Correct));
+}
+
+/// Two machines get the order for one lost node.
+#[test]
+fn one_of_two_machines_with_one_order_gets_the_place() {
+    sweeps(|seed| two_machines(seed, Variant::Correct));
+}
+
+/// Two nodes are replaced, and three machines lose their power meanwhile.
+#[test]
+fn two_nodes_are_replaced_over_three_crashes() {
+    sweeps(|seed| three_crashes(seed, Variant::Correct));
+}
+
+/// The old store is told that another one has its place, and goes on.
+#[test]
+fn an_old_store_that_goes_on_is_caught() {
+    is_caught(|seed| old_store(seed, Variant::OldStoreStays), "runs on");
+}
+
+/// The new node says `Take` while one of the others hears the old store.
+#[test]
+fn a_new_store_that_asks_beside_the_old_one_is_caught() {
+    is_caught(
+        |seed| old_store(seed, Variant::TakesBesideTheOld),
+        "asks for its place while the old store is heard",
+    );
+}
+
+/// A node has the new store on its list, and goes by what the old one sends.
+#[test]
+fn a_node_that_goes_by_the_old_store_is_caught() {
+    is_caught(
+        |seed| old_store(seed, Variant::CountsNotCompared),
+        "by the old store's",
+    );
+}
+
+/// A node writes the store of the second machine under the count that it has given to the first one.
+#[test]
+fn a_count_that_is_given_twice_is_caught() {
+    is_caught(
+        |seed| two_machines(seed, Variant::OneCountTwice),
+        "writes two stores of node",
+    );
+}
+
+/// A new store has its place once one of the two others has it, and that is so for both machines.
+#[test]
+fn a_new_store_that_runs_after_one_answer_is_caught() {
+    is_caught(
+        |seed| two_machines(seed, Variant::RunsAfterOneAnswer),
+        "does not have it on its disk",
+    );
 }
 
 /// A node says that it has the new store before that is on its disk. So the store has its place while one list is
