@@ -292,8 +292,8 @@ fn an_install_takes_back_that_a_node_is_settled() {
 }
 
 /// A machine that stood still with its clock has an old answer that it takes for a fresh one. Whoever asks its node by a
-/// new question hears no 0 that rests on such an answer. A node that gives the number at hand says 0, and the right half
-/// of a split has one store in the whole cluster.
+/// new question hears a 0 only where the right half of the split has a replica there that votes. A node that gives the
+/// number at hand says 0 while that range has one store in the whole cluster.
 #[test]
 fn a_settled_node_that_stood_still_gives_no_number_from_before_the_question() {
     let stood = |rules| sweep(40, |seed| settled::stood_still(seed, rules));
@@ -301,12 +301,13 @@ fn a_settled_node_that_stood_still_gives_no_number_from_before_the_question() {
     let on = |is: fn(&Stood) -> bool| right.iter().filter(|stood| is(stood)).count();
     let (answered, number) = (on(|stood| stood.answers > 0), on(|stood| stood.numbers > 0));
     println!(
-        "stood still: {} seeds split the range and threw the split away, node 3 answered behind that on {answered}, \
-         with a number on {number}, and the right half came to vote there on {}",
+        "stood still: {} seeds split the range and threw the split away, and node 3 answered after it went on on \
+         {answered}. It gave a number on {number} and a 0 on {}. The right half came to vote there on {}",
         right.len(),
+        on(|stood| stood.none > 0),
         on(|stood| stood.came)
     );
-    assert_eq!(answered, right.len(), "no answer behind the standstill");
+    assert_eq!(answered, right.len(), "no answer after the standstill");
     assert!(number > right.len() / 2, "a number on {number} seeds alone");
     let runs = stood(Variant::NumberAtHandAnswers);
     let wrong = runs.iter().filter_map(|run| run.as_ref().err());
@@ -314,7 +315,7 @@ fn a_settled_node_that_stood_still_gives_no_number_from_before_the_question() {
         "at hand",
         wrong,
         runs.len(),
-        "has no replica there that votes",
+        "is not there, by its answer at",
     );
     assert!(caught > runs.len() / 4, "caught on {caught} seeds alone");
 }
