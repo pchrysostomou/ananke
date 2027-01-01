@@ -55248,4 +55248,94 @@ the question, split again with node 1 while node 3 is cut off, and be gone befor
 
 ---
 
-_Next entry: D-321. Add one before implementing anything not covered above._
+## D-321 — A model searches the orders around a store that votes again, and real cores play its shortest faults
+
+**Decided 2027-01-01**, for the program that runs real nodes (D-292). It changes no line of the product.
+
+**Question.** A store that was built after a loss votes again (D-315, D-316). Why that is safe stood in a proof and a
+model outside this repository. Whoever changes the rule finds neither. What stays here, and what ties it to the code?
+
+**Decided.** Three things, and each rests on the one before.
+
+1. *The document.* `docs/VOTES_AFTER_A_LOSS.md` has the rule by itself, the proof for the rule as it is built, what goes
+   wrong without each part, and what is held by reading alone. The proof covers any number of servers, terms, losses and
+   changes.
+2. *The model.* `crates/ananke-raft/tests/votes_after_a_loss.rs` searches the orders of events of a small group. It has
+   one thread and no clock, and nothing in it is random. The whole rule holds, and without any one of nine parts the
+   test finds what goes wrong. The number of states is asserted, so that a search that leaves more out is seen.
+3. *The tie.* `votes_after_a_loss/cores.rs` plays the shortest courses on real cores, once with the part left out in the
+   core and once with nothing left out. After each act but the last, the terms, the leaders and the entries of the cores
+   are compared with the model's. Five parts are played there; five courses are in `sim/cores/tests/votes_again.rs`
+   already, by hand.
+
+**What the model leaves out.** Time, snapshots, splits, merges, placeholders that become replicas, a third loss, and a
+start without a loss, which by reading adds nothing: all but the role is on the disk. Its one change of the voters waits
+only for the commit of the last configuration, the code for more (D-231, D-317). So for this change and at this size it
+allows what the code allows and more. It has no switch for D-317.
+
+**What the search leaves out.** Orders where another one that it tries does no less: a loss, a word and an entry wait
+until somebody can tell, and who stands waits until it has won. A test compares it with a search that leaves out no
+order, for eleven rules on seven sizes (at most 3 servers with 2 terms and 3 entries or 3 and 2, or 4 servers with 2 and
+2; two of the sizes below 1,000 seeds), and from the course of the slow answer. It asks whether something is wrong, not
+what. In both an answer arrives at once, what nobody can ask for is forgotten, and servers that differ in name alone are
+one, so it shows nothing of these (run 53059167560 tried the last two). With no order left out the whole rule also held
+at the first size below (22,075,053 states) and beside the change (76,457,976), in runs 53053139982 and 53054569174.
+
+**Measured** (run 53054569174; the whole rule, one thread, the sweep profile):
+
+| Group | States | Time | Memory |
+|---|---|---|---|
+| 3 servers, 3 terms, 3 entries, 2 losses | 3,833,964 | 20.7 s (256.1 s without optimization) | 203 MB |
+| the same with 4 entries | 20,774,487 | 110.4 s | 892 MB |
+| 4 servers, a change of the voters, 2 terms, 1 loss | 14,427,915 | 59.3 s | 754 MB |
+| 5 servers, 2 terms, 3 entries, 2 losses | 32,097,402 | 211.1 s | 1,786 MB |
+
+The last three run from 1,000 seeds on. The first runs at the gate, and not at CI's 100 seeds, whose shard builds
+without optimization. The whole binary takes 17 s at 20 seeds and 256 s at 1,000, and without optimization 71 s at 100
+seeds and 240 s at 20, as the night's run of that build has it (run 53056050732).
+
+**Shown red** beside green controls. In the model: a marked store that votes, the fence asked where the rule leaves it
+out, and four faults of the reduced search: no store lost, no entry before a loss, the slow answer dropped, the fence
+asked where the full search does not. In the driver: a store that is not lost (runs 53056089353 and 53056050732). In the
+core (run 53049482276): a marked store that votes, a rebuilt store that counts at once, a word taken for another store.
+
+**What the runs showed.**
+- *The word for another store breaks one act earlier on the cores than in the model.* The store that takes it does not
+  look into its own log, so the third one takes it with an empty log. With the number in the word it cannot.
+- *An order was missing.* An entry that was under way when its leader lost its store was never taken after the loss.
+  With it the first size has 3,833,964 states for 2,971,334, and none is wrong. No course of a broken rule changed.
+- *From four servers on the count hangs on the hash that orders them,* since one state can count twice. With all orders
+  of like servers tried it is 14,427,119 and 32,088,891 under two hashes (run 53056050732).
+
+**Not decided here.** What the core does where a number is drawn twice. The proof takes it that none is.
+
+---
+
+## D-322 — What the checklist of a release asks besides, and that 0.3.0 has only a tag
+
+**Decided 2027-01-01** on D-292 (the checklist) and D-202 (several pull requests in one).
+
+**The checklist.**
+- *The last night runs on the very commit that goes out,* also before a beta and before 1.0. That stood there for an
+  alpha alone, so a beta could have gone out by the nights of an earlier commit.
+- *Each crate that a release depends on* is in the version that the tests ran with, and none of them was withdrawn.
+  `ananke-storage` 0.2.0 was withdrawn on 31 December 2026 for #468. The same can happen to a crate that we use, and
+  nobody tells us.
+- *The label `data`* is also for a fault that needs a disk that lies or a person's mistake first. #23 and #460 are such,
+  so the "none" of a beta means them too.
+
+**Several pull requests in one.** Where a check of the combined head is red, the pull request that caused it may come
+back with a new approved head, in a new branch. The rule had only the branch without it.
+
+**0.3.0** has the tag `v0.3.0` of 15 September 2026 and was never on crates.io, as RELEASES.md says since 0.4.0.
+SHARD.md said in two places that it was published, and BOOTSTRAP_PROMPT.md in its status of September. SHARD.md is put
+right, and the old status has a note.
+
+**The notes of the next release** left out what the entries of the last days had decided: what a server with an identity
+does on an empty disk (D-306), what a copy that is needed holds up (D-301), a rebuilt store that votes again (D-316,
+D-317), and the one thread and the closed connections of `ananke-env` (D-298, D-302). `docs/RUNNING.md` still said that
+a node that was filled again confirms no read any more. It does so again in each range where it votes again (D-316).
+
+---
+
+_Next entry: D-323. Add one before implementing anything not covered above._

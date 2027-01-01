@@ -238,7 +238,8 @@ Approved pull requests may be merged together, in one combined pull request (D-2
 - It carries no change of its own.
 - An independent reviewer checks the merges, and how the changes act together.
 - Every check above runs on the combined head. If one is red, the pull request that caused it
-  leaves, and a new branch is built without it.
+  leaves. A new branch is built without it, or with its new head once that is approved. The red
+  branch gets no further commit.
 - Its body names the issues to close. After the merge, check that each pull request shows as
   merged and that nothing else was closed.
 
