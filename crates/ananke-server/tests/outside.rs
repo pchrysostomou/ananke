@@ -40,7 +40,7 @@ use ananke_shard::identity::Named;
 use ananke_shard::system::META_RANGE;
 use ananke_sim::lin::{self, History, Op};
 use bytes::Bytes;
-use support::{KEYS, start, typed, write};
+use support::{KEYS, start, typed, wait, write};
 use three::{Ground, Node, three};
 
 /// The clients that know all three nodes. Each node has one more that knows nobody else, so a node that led
@@ -936,6 +936,11 @@ fn fits_one_order(plan: &Plan) {
     let mut cluster = Cluster { nodes, ground };
     let (code, said) = typed(&cluster.nodes[0].dir, &["--patience", "50"]);
     assert_eq!(code, Some(0), "{said}");
+    // `init` ends once node 1 is a member. The two others are joining then, and wait for node 1 if it is away.
+    for node in &cluster.nodes {
+        let member = || node.log().contains("is a member of cluster ");
+        wait("each node is a member", member);
+    }
 
     let run = RealEnv::run(|env| run(env, &mut cluster.nodes, plan));
     let ops = run.book.with(|book| std::mem::take(&mut book.ops));
