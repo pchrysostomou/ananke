@@ -141,3 +141,36 @@ fn a_body_is_read_with_bytes_behind_it_and_not_cut() {
     assert_eq!(asked(&[&ask(77)[..], b"later"].concat()), Some(77));
     assert_eq!(asked(&ask(77)[..7]), None);
 }
+
+/// A new store asks for its place with 9 bytes, and the no to it has 13.
+// D-319
+#[test]
+fn a_take_and_the_no_to_it_are_read_with_bytes_behind_them_and_not_cut() {
+    for gone in [false, true] {
+        let take = Take { question: 77, gone };
+        let whole = take.encode();
+        assert_eq!(whole.len(), 9);
+        let longer = [&whole[..], b"later"].concat();
+        assert_eq!(Take::decode(&longer), Some(take), "bytes behind it");
+        for at in 0..whole.len() {
+            assert_eq!(Take::decode(&whole[..at]), None, "cut at byte {at}");
+        }
+    }
+    let unsettled = [None, Some(0), Some(7)].map(No::Unsettled);
+    for why in [No::NoMember, No::AnotherStore, No::AnotherList]
+        .into_iter()
+        .chain(unsettled)
+    {
+        let no = Refused { question: 77, why };
+        let whole = no.encode();
+        assert_eq!(whole.len(), 13);
+        let longer = [&whole[..], b"later"].concat();
+        assert_eq!(Refused::decode(&longer), Some(no), "bytes behind it");
+        for at in 0..whole.len() {
+            assert_eq!(Refused::decode(&whole[..at]), None, "cut at byte {at}");
+        }
+        let mut later = whole.to_vec();
+        later[8] = 4;
+        assert_eq!(Refused::decode(&later), None, "a reason of a later version");
+    }
+}

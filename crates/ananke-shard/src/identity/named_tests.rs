@@ -3,6 +3,8 @@ use ananke_raft::apply::Command;
 use ananke_raft::client::Request;
 
 use super::*;
+use crate::identity::head::{No, Take};
+use crate::identity::replacing::{self, Answer};
 use crate::identity::{NodeFile, Order, Peer, Run};
 use crate::range::RangeId;
 
@@ -1222,4 +1224,137 @@ fn an_old_store_at_the_place_of_the_new_one_is_not_taken_for_it() {
     assert_eq!(book.judge(place(3), &new, &list, now), Verdict::Done);
     assert_eq!(book.whither(three), (place(3), Some(203)), "it is heard");
     assert!(!asked(&mut book, 2), "and asked for no more");
+}
+
+/// Node `node` with its store on file, and with `two` and `three` as the places of nodes 2 and 3.
+fn listing(node: u64, rules: Variant, two: (u64, u64), three: (u64, u64)) -> Book {
+    let mut who = is(Standing::Member, rules);
+    for (id, place) in [(2, two), (3, three)] {
+        let peer = who.node.peers.get_mut(&id).expect("on the list");
+        (peer.count, peer.store) = place;
+    }
+    let peer = &who.node.peers[&node];
+    (who.node.count, who.node.store) = (peer.count, peer.store);
+    who.node.node = node;
+    Book::new(who, 5)
+}
+
+/// The places of nodes 2 and 3 as `node` has them.
+fn two_and_three(node: &NodeFile) -> [(u64, u64); 2] {
+    [2, 3].map(|id| (node.peers[&id].count, node.peers[&id].store))
+}
+
+/// `one` asks where `by` runs, which answers with its list. Gives what goes into `NODE` of `one` by then.
+fn told_by(one: &mut Book, by: &Book) -> Option<[(u64, u64); 2]> {
+    let at = place(by.is.node.node);
+    let question = one.asks_at(at, Instant::ZERO).expect("asked");
+    let (head, list) = (by.head(Kind::Here, 101), answers(by, question));
+    assert_eq!(one.judge(at, &head, &list, Instant::ZERO), Verdict::Done);
+    one.unwritten().map(|node| two_and_three(&node))
+}
+
+const OLD_TWO: (u64, u64) = (1, 102);
+const NEW_TWO: (u64, u64) = (2, 202);
+const OLD_THREE: (u64, u64) = (1, 103);
+const NEW_THREE: (u64, u64) = (2, 203);
+
+/// Two orders, and no disk was lost. Node 3 is not heard for a while, and its new store lands at node 2. Then
+/// node 2 is not heard, and its own new store lands at node 1, by node 1 and the old node 3. Node 1 refuses the
+/// new store of node 3, and the old node 2, which has it, answers a question of node 1. With that list node 1
+/// would be alone beside two stores that have nothing.
+// D-319
+#[test]
+fn a_store_that_is_out_does_not_bring_what_the_node_has_refused() {
+    let lands = |book: &mut Book, node: u64, (count, store): (u64, u64)| {
+        let mut counts = [1; 3];
+        counts[usize::try_from(node).expect("small") - 1] = short(count);
+        let head = Head {
+            store,
+            counts,
+            ..from(node, Kind::Take, 0)
+        };
+        let take = Take {
+            question: 1,
+            gone: false,
+        };
+        let file = book.is.node.clone();
+        let answer = replacing::asked(&file, Some(0), "-", &head, &take, Variant::Correct);
+        if let Answer::Writes(file) = &answer {
+            book.wrote(file.clone());
+        }
+        answer
+    };
+    for (rules, brings) in [
+        (Variant::Correct, None),
+        (Variant::ListFromAnyStore, Some([NEW_TWO, NEW_THREE])),
+    ] {
+        let mut one = listing(1, rules, OLD_TWO, OLD_THREE);
+        let mut two = listing(2, rules, OLD_TWO, OLD_THREE);
+        lands(&mut two, 3, NEW_THREE);
+        assert_eq!(two_and_three(&two.is.node), [OLD_TWO, NEW_THREE]);
+        lands(&mut one, 2, NEW_TWO);
+        assert_eq!(two_and_three(&one.is.node), [NEW_TWO, OLD_THREE]);
+        let no = Answer::Refuses(No::AnotherList);
+        assert_eq!(lands(&mut one, 3, NEW_THREE), no, "it refuses the other");
+        assert_eq!(
+            told_by(&mut one, &two),
+            brings,
+            "{rules:?}: what the list of a store that is out brings"
+        );
+    }
+}
+
+/// Of the giver's place the highest count speaks: that on file, one that waits for its write, or the one in the
+/// list itself.
+// D-319
+#[test]
+fn a_list_counts_where_its_giver_stands_on_the_joined_one() {
+    let old = listing(2, Variant::Correct, OLD_TWO, NEW_THREE);
+    // Node 3 has told of the new node 2, and that is not written yet when the old one answers.
+    let mut one = listing(1, Variant::Correct, OLD_TWO, OLD_THREE);
+    let three = listing(3, Variant::Correct, NEW_TWO, OLD_THREE);
+    let waits = Some([NEW_TWO, OLD_THREE]);
+    assert_eq!(told_by(&mut one, &three), waits, "node 3 is on file");
+    assert_eq!(
+        told_by(&mut one, &old),
+        waits,
+        "the old node 2 is out by what waits for its write"
+    );
+    // A node with an older list takes the newer one from a store that it did not know.
+    let mut one = listing(1, Variant::Correct, OLD_TWO, OLD_THREE);
+    let new = listing(2, Variant::Correct, NEW_TWO, NEW_THREE);
+    assert_eq!(
+        told_by(&mut one, &new),
+        Some([NEW_TWO, NEW_THREE]),
+        "a new store says itself that it is one"
+    );
+    // Two stores under one count: the one on file stays, and the log tells of the other.
+    let mut one = listing(1, Variant::Correct, NEW_TWO, OLD_THREE);
+    let second = listing(2, Variant::Correct, (2, 212), NEW_THREE);
+    assert_eq!(told_by(&mut one, &second), None, "not the one on file");
+    let told = one.two_stores.iter().map(|it| (it.of, it.told, it.keeps));
+    assert_eq!(told.collect::<Vec<_>>(), [(2, (2, 212), NEW_TWO)]);
+}
+
+/// A version that does not know how a store is replaced drops both packets, as a member and before it is one.
+// D-319
+#[test]
+fn a_node_that_cannot_replace_drops_a_take_and_the_no_to_it() {
+    let begins = Standing::Joining(Order::Init);
+    for standing in [Standing::Member, begins] {
+        for kind in [Kind::Take, Kind::Refused] {
+            let is = is(standing, Variant::Correct);
+            let verdict = judged(
+                is,
+                place(3),
+                from(3, kind, 101),
+                &Bytes::from_static(&[1; 13]),
+            );
+            assert_eq!(
+                verdict,
+                Verdict::Drop(Why::NotYet),
+                "{standing:?}, {kind:?}"
+            );
+        }
+    }
 }
