@@ -55140,13 +55140,14 @@ replaces a store yet.
 **Several pull requests in one.** Where a check of the combined head is red, the pull request that caused it may come
 back with a new approved head, in a new branch. The rule had only the branch without it.
 
-**0.3.0** has the tag `v0.3.0` and was never on crates.io, as RELEASES.md says since 0.4.0. SHARD.md said in two places
-that it was published, and BOOTSTRAP_PROMPT.md in its status of September. SHARD.md is put right, and the old status has
-a note.
+**0.3.0** has the tag `v0.3.0` of 15 September 2026 and was never on crates.io, as RELEASES.md says since 0.4.0.
+SHARD.md said in two places that it was published, and BOOTSTRAP_PROMPT.md in its status of September. SHARD.md is put
+right, and the old status has a note.
 
 **The notes of the next release** left out what the entries of the last days had decided: what a server with an identity
 does on an empty disk (D-306), what a copy that is needed holds up (D-301), a rebuilt store that votes again (D-316,
-D-317), and the one thread and the queued frames of `ananke-env` (D-298, D-307).
+D-317), and the one thread and the closed connections of `ananke-env` (D-298, D-302). `docs/RUNNING.md` still said that
+a node that was filled again confirms no read any more. It does so again in each range where it votes again (D-316).
 
 ---
 

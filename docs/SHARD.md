@@ -4338,7 +4338,7 @@ to #47 record what an answer does not accept silently or leaves for later.
 lacks (`Scan`, `VoteBeforePersist`, `ApplyNotAtomicWithIndex`, the frame's field order
 `kind | from | term`, `src/read.rs`), with forward pointers as D-048 did, and SHARD.md's
 stale "not tagged / unpublished" lines. Reason: Phase 2 was tagged on
-2026-09-14, with `ananke-raft` at 0.3.0 (never published, D-322), so only the drift, which
+2026-09-15, with `ananke-raft` at 0.3.0 (never published, D-322), so only the drift, which
 has no entry, remains before code relies on RAFT.md. SHARD.md's stale lines were
 corrected with the approval (the preamble).
 
