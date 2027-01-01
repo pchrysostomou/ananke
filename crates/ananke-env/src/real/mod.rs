@@ -31,7 +31,7 @@ use tokio::runtime::Handle;
 pub use self::clock::RealClock;
 pub use self::fs::{Lock, RealFile, RealFs};
 pub use self::log::{say, start_log};
-pub use self::net::{RealNet, RealSocket, SEND_QUEUE_LEN};
+pub use self::net::{RealNet, RealSocket, SEND_QUEUE_BYTES, SEND_QUEUE_LEN};
 pub use self::rng::RealRng;
 pub use self::watch::Watch;
 use self::watch::{Runs, Watcher, measured, watched};
