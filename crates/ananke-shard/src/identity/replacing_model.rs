@@ -273,6 +273,7 @@ fn here(disk: &Disk) -> Here {
         founding: 1,
         unsettled: Some(u32::from(!disk.settled)),
         list: [listed(1), listed(2), listed(3)],
+        beyond: Some(Vec::new()),
     }
 }
 
@@ -307,6 +308,7 @@ impl Taking {
             let waiting = Places::new();
             asked(
                 &file(node, disk),
+                [1, 2, 3],
                 &waiting,
                 unsettled,
                 "-",

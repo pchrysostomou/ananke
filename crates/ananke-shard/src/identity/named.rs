@@ -1,14 +1,19 @@
 //! The socket of a node that knows who it is ([`Named`]): each packet names its sender and the store
 //! that it is for, and a node is known by a name and not by its address (ananke#43).
 //!
-//! *Names.* Inside a node each of the three that founded the cluster has a name in place of an address:
-//! `0.0.0.N:0`, which nobody can bind or reach. The routes, the lookups, the collector and the records
-//! of range 0 hold it. [`Named`] turns it into the place where the node is now, at each send, and
-//! gives it as the sender of what comes from there. Every other node and every client keeps its real
-//! address. A node's place is where the last packet of its store on file came from. Until one has come it
+//! *Names.* Inside a node each node of the cluster has a name in place of an address: `0.0.0.N:0`, which
+//! nobody can bind or reach. The routes, the lookups, the collector and the records of range 0 hold it.
+//! [`Named`] turns it into the place where the node is now, at each send, and gives it as the sender of
+//! what comes from there. A client alone keeps its real address.
+//! A node's place is where the last packet of its store on file came from. Until one has come it
 //! is where `NODE` has it, which keeps that place ([`Book::unwritten`]), and the node asks there and at the
 //! address of the configuration ([`Book::questions`]). So a wrong address costs packets, and it says nothing
 //! about who somebody is.
+//!
+//! *Beyond the three.* `NODE` has a line for each of these nodes too, and a packet of one counts only from the store
+//! on that line. The lines stand behind the list in each `Here` and are joined as the list is, and whoever has none
+//! for a number takes what is told of it. A head has the counts of the three alone. Whoever sends to a name whose
+//! line or place it does not have asks the three for it ([`Book::questions`]).
 //!
 //! *The wrong one.* Who hears `Found` from the place of a node asks there, and the answer says who that is.
 //! From then on the place is that one's, and the other is where the configuration has it, or nowhere until
@@ -37,12 +42,13 @@
 //!    address is on the disk.
 //!
 //! *Replaced.* Where one of the two others answers a question, by its store on file, that this node's own number
-//! has another store under a higher count, another disk has this node's place, and it ends
+//! has another store under a higher count, another disk has this node's place, and it ends. The others are
+//! every other node on file, for a node beyond the three as well
 //! ([`End::Replaced`](super::End::Replaced)).
 //!
 //! `Take`, `Refused` and `Gone` are dropped yet. The node names what it drops in its log, once a minute for
 //! each address and reason ([`TraceEvent::NodeDrops`]).
-// D-308, D-311, D-314, D-318
+// D-308, D-311, D-314, D-318, D-327
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
@@ -59,9 +65,9 @@ use ananke_raft::queue::Queue;
 use ananke_raft::types::ServerId;
 use bytes::Bytes;
 
-use super::head::{self, HEAD_LEN, Head, Here, Is, Kind, Listed, Read, ask, asked};
+use super::head::{self, Beyond, HEAD_LEN, Head, Here, Is, Kind, Listed, Read, ask, asked};
 use super::ordered::Replaces;
-use super::{Identity, NodeFile, Peer, Run, Standing, Told, Variant, lists};
+use super::{Identity, NodeFile, Order, Peer, Run, Standing, Told, Variant, lists};
 use crate::client::{RANGED_RESPONSE_TAG, RangedRequest, RangedResponse};
 use crate::server::lock;
 
@@ -115,8 +121,8 @@ pub enum Why {
     NotYet,
     /// It goes to a node whose store is not known. That node is asked first.
     StoreUnknown,
-    /// It goes to one of the three, and somebody else is where that one was.
-    // D-311
+    /// It goes to a node whose place is not known: somebody else is where that one was, or it has no line here.
+    // D-311, D-327
     PlaceUnknown,
     /// Its sender goes by another list.
     // D-314
@@ -214,8 +220,12 @@ pub struct Book {
     /// has said of each.
     older: Vec<Older>,
     told: BTreeMap<u64, Run>,
-    /// The other nodes that it heard of: each one's address and store.
-    beyond: BTreeMap<u64, (SocketAddr, u64)>,
+    /// Where the nodes beyond the three are whose lines wait for the write in `joined`, as far as that was told.
+    // D-327
+    there: BTreeMap<u64, SocketAddr>,
+    /// Whether the server has sent to a name without a line or a place since the three were last asked for one.
+    // D-327
+    wants: bool,
     /// When it last heard each of these stores.
     heard: BTreeMap<u64, Instant>,
     said: BTreeMap<(SocketAddr, Why), Instant>,
@@ -258,14 +268,14 @@ pub struct Book {
 
 /// A question who is there that waits for its answer. An answer counts for it alone, so whoever gave it was
 /// there after this node first asked.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Question {
     /// Its number. It is asked again under the same one until it is answered, and the next one has another.
     number: u64,
     /// When it was asked last.
     last: Instant,
-    /// The newest start of each of the three that this node knew of when it first asked.
-    known: [Run; 3],
+    /// The newest start of each node on file that this one knew of when it first asked.
+    known: BTreeMap<u64, Run>,
 }
 
 /// One of the others has answered, and its start cannot follow the one that was known before it was asked. No
@@ -315,23 +325,22 @@ fn due<K: Ord>(last: &mut BTreeMap<K, Instant>, key: K, now: Instant, after: Dur
     true
 }
 
-/// Where the three are at a start: where `NODE` has the others, and the node itself where its file has it.
+/// Where the nodes are at a start: where `NODE` has the others, and the node itself where its file has it.
 fn places(is: &Identity) -> BTreeMap<u64, SocketAddr> {
-    let mut places = is.places.clone();
-    for (id, place) in &mut places {
-        let peer = is.node.peers.get(id).filter(|_| *id != is.node.node);
-        if let Some(at) = peer.and_then(|peer| peer.at.parse().ok()) {
-            *place = at;
-        }
-    }
+    let (own, mut places) = (is.node.node, is.places.clone());
+    places.entry(own).or_insert(is.listen);
+    let others = is.node.peers.iter().filter(|(id, _)| **id != own);
+    places.extend(others.filter_map(|(id, peer)| Some((*id, peer.at.parse().ok()?))));
     places
 }
 
-/// The two others, which a member asks at its start.
+/// Every other node on file, which a member asks at its start.
+// D-327
 fn others(is: &Identity) -> BTreeSet<u64> {
     let member = is.node.standing == Standing::Member;
-    let others = is.three.into_iter().filter(|id| *id != is.node.node);
-    others.filter(|_| member).collect()
+    let on_file = is.node.peers.keys().copied();
+    let others = is.three.into_iter().chain(on_file);
+    others.filter(|id| member && *id != is.node.node).collect()
 }
 
 impl Book {
@@ -347,7 +356,8 @@ impl Book {
             older: Vec::new(),
             told: BTreeMap::new(),
             is,
-            beyond: BTreeMap::new(),
+            there: BTreeMap::new(),
+            wants: false,
             heard: BTreeMap::new(),
             said: BTreeMap::new(),
             found: BTreeMap::new(),
@@ -396,30 +406,33 @@ impl Book {
                 (peer.at, peer.run) = (at.to_string(), *run);
             }
         }
-        // D-314: nothing that was known of the old store holds for the new one.
+        // D-314: nothing that was known of the old store holds for the new one. D-327: the file has no place of a node
+        // beyond the three, so it is where it was told to be.
         for (id, (count, store)) in &self.joined {
-            if let (Some(peer), Some(at)) = (next.peers.get_mut(id), self.is.places.get(id)) {
-                *peer = Peer {
-                    count: *count,
-                    store: *store,
-                    run: Run::default(),
-                    at: at.to_string(),
-                };
-            }
+            let at = self.is.places.get(id).or_else(|| self.there.get(id));
+            let new = Peer {
+                count: *count,
+                store: *store,
+                run: Run::default(),
+                at: at.map_or_else(|| "-".to_owned(), SocketAddr::to_string),
+            };
+            next.peers.insert(*id, new);
         }
         (next != self.is.node).then_some(next)
     }
 
     /// Goes by `node`, which is on the disk. A new store on its list is where the configuration has it until
-    /// it is heard, and this node asks there. No start of the old store counts for it.
-    // D-311, D-314
+    /// it is heard, or where a node beyond the three was told to be, and this node asks there. No start of the old
+    /// store counts for it.
+    // D-311, D-314, D-327
     fn wrote(&mut self, node: NodeFile) {
         let old = std::mem::replace(&mut self.is.node, node);
         for (id, peer) in &self.is.node.peers {
-            let Some(before) = old.peers.get(id).filter(|old| old.store != peer.store) else {
+            let before = old.peers.get(id).map(|old| old.store);
+            if before == Some(peer.store) {
                 continue;
-            };
-            self.heard.remove(&before.store);
+            }
+            before.and_then(|store| self.heard.remove(&store));
             self.news.remove(id);
             self.told.remove(id);
             self.places.remove(id);
@@ -428,26 +441,25 @@ impl Book {
             if let Some(at) = there.or_else(|| self.is.places.get(id).copied()) {
                 self.places.insert(*id, at);
             }
-            for (at, known) in self
-                .asked
-                .values_mut()
-                .flat_map(|asked| self.is.three.into_iter().zip(asked.known.iter_mut()))
-            {
-                if at == *id {
-                    *known = Run::default();
-                }
+            for asked in self.asked.values_mut() {
+                asked.known.remove(id);
             }
             self.asks.insert(*id);
         }
         let on_file = |id: &u64| self.is.node.peers.get(id).map_or(0, |peer| peer.count);
         self.joined.retain(|id, (count, _)| *count > on_file(id));
+        self.there.retain(|id, _| self.joined.contains_key(id));
     }
 
-    /// The three of the list that `NODE` has, by their numbers. A file can name others by now.
-    // D-314
+    /// The three that founded the cluster, by their numbers: those of the digest that `NODE` has. The file has the
+    /// same digest, or a start ends. It can name others only where the node is still founding, and then the list has
+    /// its three and nobody else.
+    // D-314, D-327
     fn three(&self) -> [u64; 3] {
+        let founds = self.is.node.standing == Standing::Joining(Order::Init);
         let listed: Vec<u64> = self.is.node.peers.keys().copied().collect();
-        listed.try_into().unwrap_or(self.is.three)
+        let listed = <[u64; 3]>::try_from(listed).ok().filter(|_| founds);
+        listed.unwrap_or(self.is.three)
     }
 
     /// The count and the store of node `id` on the list that this node goes by.
@@ -462,13 +474,13 @@ impl Book {
     /// Whether the store that sent `head` is the one on file for its node.
     // D-314
     fn on_file(&self, head: &Head) -> bool {
-        let beyond = self.beyond.get(&head.node).map(|(_, store)| *store);
-        let listed = self.listed(head.node).map(|(_, store)| store);
-        listed.or(beyond) == Some(head.store)
+        self.listed(head.node).map(|(_, store)| store) == Some(head.store)
     }
 
-    /// Joins the list of the member that sent `head`, as [`lists::brings`] says.
-    // D-314, D-318, D-319
+    /// Joins the list of the member that sent `head`, as [`lists::brings`] says. Where that member has a node beyond the
+    /// three is used at once, if this node does not know it or that one has not answered it yet: an address says nothing
+    /// about who somebody is.
+    // D-314, D-318, D-319, D-327
     fn joins(&mut self, at: SocketAddr, head: &Head, here: &Here) {
         let (own, file) = (self.is.node.node, lists::places(&self.is.node));
         let brings = lists::brings(own, &file, &self.waiting(), head, here, self.is.rules);
@@ -488,6 +500,25 @@ impl Book {
             if told.0 > known {
                 self.joined.insert(id, told);
                 self.woken = true;
+                let mut beyond = here.beyond.iter().flatten();
+                let there = match id == head.node {
+                    true => Some(at),
+                    false => beyond
+                        .find(|one| one.listed.node == id)
+                        .and_then(|one| one.at),
+                };
+                self.there.remove(&id);
+                self.there.extend(there.map(|there| (id, there)));
+            }
+        }
+        for one in here.beyond.iter().flatten() {
+            let (id, store, heard) = (one.listed.node, one.listed.store, one.listed.heard);
+            let same = self.listed(id).is_some_and(|(_, listed)| listed == store);
+            let lacks =
+                !self.places.contains_key(&id) || self.asks.contains(&id) && heard.is_some();
+            let others = id != own && id != head.node;
+            if let Some(there) = one.at.filter(|_| same && lacks && others) {
+                self.places.insert(id, there);
             }
         }
     }
@@ -517,7 +548,9 @@ impl Book {
         if self.is.rules == Variant::CountsNotCompared || same && on_file || !carried && !ahead {
             return None;
         }
-        if same && let Some(keeps) = self.listed(head.node) {
+        // D-327: a head has no count of a node beyond the three, so only its answer says under which its store is.
+        let keeps = self.listed(head.node);
+        if same && let Some(keeps) = keeps.filter(|_| three.contains(&head.node)) {
             let told = (keeps.0, head.store);
             self.tells_two(TwoStores {
                 of: head.node,
@@ -545,12 +578,18 @@ impl Book {
 
     /// Where this node asks now who is there, once a second at most, and under which number: for each of the
     /// others that has not answered yet by the same list, at the place where it was last and at the one of the
-    /// configuration, and wherever a packet came from that gives a doubt.
-    // D-311
+    /// configuration, wherever a packet came from that gives a doubt, and at the three where the server has sent to a
+    /// name whose line or place this node does not have.
+    // D-311, D-327
     pub fn questions(&mut self, now: Instant) -> Vec<(SocketAddr, u64)> {
         let mut all = std::mem::take(&mut self.doubts);
         let at = |id: &u64| [self.places.get(id), self.is.places.get(id)];
         all.extend(self.asks.iter().flat_map(at).flatten());
+        if std::mem::take(&mut self.wants) {
+            let own = self.is.node.node;
+            let three = self.three().into_iter().filter(|id| *id != own);
+            all.extend(three.filter_map(|id| self.places.get(&id)));
+        }
         let asks = |at| Some((at, self.asks_at(at, now)?));
         all.into_iter().filter_map(asks).collect()
     }
@@ -573,7 +612,8 @@ impl Book {
         }
         let number = self.question;
         self.question = number.wrapping_add(1);
-        let known = self.is.three.map(|id| self.newest(id));
+        let on_file = self.is.node.peers.keys();
+        let known = on_file.map(|id| (*id, self.newest(*id))).collect();
         let last = now;
         self.asked.insert(
             at,
@@ -602,8 +642,8 @@ impl Book {
     /// says it once for each start of that node.
     // D-311
     fn looks_back(&mut self, at: SocketAddr, head: &Head, asked: &Question) {
-        let mut three = self.is.three.into_iter().zip(asked.known);
-        let Some((id, known)) = three.find(|(id, _)| *id == head.node) else {
+        let id = head.node;
+        let Some(known) = asked.known.get(&id).copied() else {
             return;
         };
         let peer = self.is.node.peers.get(&id);
@@ -619,10 +659,16 @@ impl Book {
         }
     }
 
-    /// Takes note of where the store that sent `head` is, if it is the one on file for one of the three.
+    /// Takes note of where the store that sent `head` is, if it is the one on file for its node. Where there is no
+    /// line for that node, and none waits for its write, this one asks there.
     fn hears(&mut self, at: SocketAddr, head: &Head, now: Instant) {
-        let three = self.is.three.contains(&head.node);
-        if !three || !self.on_file(head) {
+        if !self.on_file(head) {
+            // D-327: a node that only asks sends nothing else that would bring it on file.
+            let node = head.node != 0 && self.is.node.standing == Standing::Member;
+            let on_file = self.listed(head.node).is_some() || self.joined.contains_key(&head.node);
+            if node && !on_file && self.doubts.len() < KEPT {
+                self.doubts.insert(at);
+            }
             return;
         }
         // An address changes only with a start, so a late packet of an earlier one moves nothing, also
@@ -651,8 +697,9 @@ impl Book {
         self.news.get(&id).is_some_and(|(there, _)| *there == at) && !kept
     }
 
-    /// Whether `here` was said by the list that this node goes by.
-    // D-314
+    /// Whether `here` was said by the list that this node goes by, and by a node that has this one's store on file. The
+    /// list says that of the three, and the lines behind it of a node beyond them.
+    // D-314, D-327
     fn same_list(&self, here: &Here) -> bool {
         let same = |other: &Listed| {
             let mine = self
@@ -660,7 +707,11 @@ impl Book {
                 .map(|(count, store)| (short(count), store));
             mine == Some((other.count, other.store))
         };
-        here.list.iter().all(same)
+        let own = self.is.node.node;
+        let mut beyond = here.beyond.iter().flatten().map(|one| &one.listed);
+        let has_this_one =
+            self.three().contains(&own) || beyond.any(|one| one.node == own && same(one));
+        here.list.iter().all(same) && has_this_one
     }
 
     /// Node `id` has answered from `at`, so nobody else is there, and it is asked no more if that `ends` it.
@@ -711,12 +762,12 @@ impl Book {
         }
     }
 
-    /// Where a packet to `to` goes, and the store that it is for. `None` is a store not known. One of the
-    /// three whose place is not known has its name there.
+    /// Where a packet to `to` goes, and the store that it is for. `None` is a store not known. A node whose
+    /// place is not known has its name there.
     #[must_use]
     pub fn whither(&self, to: SocketAddr) -> (SocketAddr, Option<u64>) {
-        // The three have names here, so a real address is another node's, even where one of the three is
-        // now: range 0 keeps the address of a node beyond for good. The broken node knows no names.
+        // D-327: each node has a name here, so a real address is a client's, whoever of the nodes is there now. The
+        // broken node knows no names.
         let by_place = || match self.is.rules {
             Variant::RealAddressAsFrom => self.places.iter().find(|(_, at)| **at == to),
             _ => None,
@@ -729,25 +780,19 @@ impl Book {
                 store,
             );
         }
-        let mut beyond = self.beyond.values();
-        (
-            to,
-            beyond.find(|(at, _)| *at == to).map(|(_, store)| *store),
-        )
+        (to, None)
     }
 
     /// Whether it has heard the store that sent `head`.
     fn knows(&self, head: &Head) -> bool {
-        let beyond = self.beyond.get(&head.node);
         self.heard.contains_key(&head.store)
-            || beyond.is_some_and(|(_, store)| *store == head.store)
     }
 
     /// This node's answer to `question`, which came with the number of the cluster `of`.
     #[must_use]
     pub fn here(&self, question: u64, of: u64, now: Instant) -> Here {
-        let node = &self.is.node;
-        let list = self.three().map(|id| {
+        let (node, three) = (&self.is.node, self.three());
+        let listed = |id| {
             let Some((count, store)) = self.listed(id) else {
                 return Listed {
                     node: id,
@@ -764,6 +809,11 @@ impl Book {
                     .get(&store)
                     .map(|at| u32::try_from(ago(at)).unwrap_or(u32::MAX - 1)),
             }
+        };
+        let beyond = node.peers.keys().filter(|id| !three.contains(id));
+        let beyond = beyond.map(|id| Beyond {
+            listed: listed(*id),
+            at: self.places.get(id).copied(),
         });
         Here {
             question,
@@ -772,7 +822,8 @@ impl Book {
             given_up: of != 0 && node.gave_up.contains(&of),
             founding: node.founding,
             unsettled: self.says(question, now),
-            list,
+            list: three.map(listed),
+            beyond: Some(beyond.collect()),
         }
     }
 
@@ -903,8 +954,9 @@ impl Book {
         }
         // It is a node of this cluster.
         let here = Here::decode(body).filter(|_| head.kind == Kind::Here);
-        let open = self.asked.get(&at).copied();
-        let open = open.filter(|asked| here.is_some_and(|here| here.question == asked.number));
+        let open = self.asked.get(&at).cloned();
+        let number = here.as_ref().map(|here| here.question);
+        let open = open.filter(|asked| number == Some(asked.number));
         if let Some(asked) = &open {
             self.asked.remove(&at);
             self.looks_back(at, head, asked);
@@ -913,8 +965,12 @@ impl Book {
         // D-314: a list comes from a member alone, and from the answer to a question alone.
         let counts = answers || self.is.rules == Variant::ListFromAnyHere;
         let of_a_member = |here: &Here| here.is == Is::Stands(Standing::Member);
-        if let Some(here) = here.filter(|here| member && counts && of_a_member(here)) {
-            self.joins(at, head, &here);
+        if member
+            && counts
+            && let Some(here) = here.as_ref()
+            && of_a_member(here)
+        {
+            self.joins(at, head, here);
         }
         self.hears(at, head, now);
         if member && (carried || head.kind == Kind::Here && !answers) {
@@ -934,31 +990,44 @@ impl Book {
             if wrong && let Some(question) = self.asks_at(at, now) {
                 return Verdict::Answer(Kind::Ask, 0, ask(question));
             }
-            let three = self.is.three.contains(&head.node);
-            if answers && (!three || self.places.get(&head.node) == Some(&at)) {
+            let unknown = self.listed(head.node).is_none();
+            if answers && (unknown || self.places.get(&head.node) == Some(&at)) {
                 // D-314: by another list this node's store may not be on file there. It is asked on.
                 let ends = here.is_some_and(|here| self.same_list(&here));
                 self.answered(at, head, ends || self.is.rules == Variant::AnyAnswerEnds);
             }
         }
-        let from = if self.is.three.contains(&head.node) {
-            match self.is.rules {
-                Variant::RealAddressAsFrom => at,
-                _ => name(ServerId(head.node)),
-            }
-        } else {
-            if carried || answers {
-                // Whoever was at this address before is not there any more.
-                self.beyond.retain(|_, (there, _)| *there != at);
-                self.beyond.insert(head.node, (at, head.store));
-            }
-            at
+        if answers && self.is.rules == Variant::BeyondByLastAnswer {
+            self.goes_by_the_last(at, head, now);
+        }
+        let from = match self.is.rules {
+            Variant::RealAddressAsFrom => at,
+            _ if head.node == 0 => at,
+            _ => name(ServerId(head.node)),
         };
         if carried || !member {
             Verdict::Take(from)
         } else {
             Verdict::Done
         }
+    }
+
+    /// The broken node keeps a node beyond the three in memory alone, by whoever has answered for it last.
+    // D-327
+    fn goes_by_the_last(&mut self, at: SocketAddr, head: &Head, now: Instant) {
+        if self.three().contains(&head.node) {
+            return;
+        }
+        self.joined.remove(&head.node);
+        let last = Peer {
+            count: 1,
+            store: head.store,
+            run: head.run,
+            at: at.to_string(),
+        };
+        self.is.node.peers.insert(head.node, last);
+        self.places.insert(head.node, at);
+        self.heard.insert(head.store, now);
     }
 
     /// Rule 2, and what a client hears of a node that is no member yet.
@@ -1067,6 +1136,21 @@ impl<E: Environment> Named<E> {
         if let Speaks::Node(book) = &self.speaks {
             lock(book).becomes(is);
         }
+    }
+
+    /// `node` as it goes to the disk. The broken node leaves out the others beyond the three.
+    // D-327
+    pub(super) fn kept(&self, node: &NodeFile) -> NodeFile {
+        let mut kept = node.clone();
+        if let Speaks::Node(book) = &self.speaks {
+            let book = lock(book);
+            let broken = [Variant::BeyondNotKept, Variant::BeyondByLastAnswer];
+            if broken.contains(&book.is.rules) {
+                let (three, own) = (book.three(), kept.node);
+                kept.peers.retain(|id, _| three.contains(id) || *id == own);
+            }
+        }
+        kept
     }
 
     /// What `NODE` says, and what it is to say ([`Book::unwritten`]).
@@ -1382,6 +1466,7 @@ impl<E: Environment> Socket for Named<E> {
             let client = msg.first() == Some(&RANGED_RESPONSE_TAG);
             let store = store.or(client.then_some(0));
             let nowhere = named(at).is_some();
+            book.wants |= nowhere;
             let asks = store.is_none() && !nowhere;
             let question = asks.then(|| book.asks_at(at, now)).flatten();
             let broken = book.is.rules == Variant::NoReceiver;

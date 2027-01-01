@@ -15,6 +15,7 @@
 //! may grow.
 // D-308
 
+use std::net::SocketAddr;
 use std::ops::RangeInclusive;
 
 use ananke_storage::crc32c::crc32c;
@@ -216,8 +217,18 @@ pub struct Listed {
     pub heard: Option<u32>,
 }
 
-/// What a node answers to [`Kind::Ask`]. Its head says which node, store and cluster it is.
+/// A node beyond the three, on the list of whoever sends [`Here`].
+// D-327
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Beyond {
+    /// What the list has of it, as of each of the three.
+    pub listed: Listed,
+    /// Where the sender has it. `None` is a place that it does not know.
+    pub at: Option<SocketAddr>,
+}
+
+/// What a node answers to [`Kind::Ask`]. Its head says which node, store and cluster it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Here {
     /// The number of the question. The answer counts for that one alone.
     pub question: u64,
@@ -235,9 +246,14 @@ pub struct Here {
     pub unsettled: Option<u32>,
     /// The list, in the order of the nodes' numbers.
     pub list: [Listed; 3],
+    /// Every node beyond the three that the sender has on file, the sender too if it is beyond. It stands there always,
+    /// also where it is empty. `None` is a version of before, which does not say it.
+    // D-327
+    pub beyond: Option<Vec<Beyond>>,
 }
 
-/// The length of [`Here`] on the wire.
+/// The length of [`Here`] on the wire, as far as the list goes. Behind it stand how many nodes beyond the three follow, in
+/// two bytes, and each of them: its [`Listed`], the length of its address in one byte, and the address as a text.
 const HERE_LEN: usize = 8 + 1 + 1 + 1 + 4 + 4 + 3 * LISTED_LEN;
 
 /// The length of one of its [`Listed`].
@@ -259,29 +275,30 @@ impl Here {
         out.put_u32_le(self.founding);
         out.put_u32_le(self.unsettled.unwrap_or(NONE));
         for listed in &self.list {
-            out.put_u64_le(listed.node);
-            out.put_u16_le(listed.count);
-            out.put_u64_le(listed.store);
-            out.put_u32_le(listed.heard.unwrap_or(NONE));
+            listed.put(&mut out);
+        }
+        if let Some(beyond) = &self.beyond {
+            out.put_u16_le(u16::try_from(beyond.len()).unwrap_or(u16::MAX));
+            for one in beyond.iter().take(usize::from(u16::MAX)) {
+                one.listed.put(&mut out);
+                let at = one.at.map(|at| at.to_string()).unwrap_or_default();
+                out.put_u8(u8::try_from(at.len()).unwrap_or_default());
+                out.put_slice(at.as_bytes());
+            }
         }
         out.freeze()
     }
 
     /// The answer that `body` is. Bytes behind it are ignored. `None` is a body that is too short, or a
-    /// state that this version does not know.
+    /// state that this version does not know. One that ends with the list is that of a version of before.
     #[must_use]
     pub fn decode(body: &[u8]) -> Option<Self> {
-        let body = body.get(..HERE_LEN)?;
-        let known = |bytes: &[u8]| Some(small(bytes)).filter(|number| *number != NONE);
-        let listed = |at: usize| {
-            let one = &body[HERE_LEN - (3 - at) * LISTED_LEN..][..LISTED_LEN];
-            Listed {
-                node: number(&one[..8]),
-                count: u16::from_le_bytes([one[8], one[9]]),
-                store: number(&one[10..18]),
-                heard: known(&one[18..22]),
-            }
+        let (body, behind) = body.split_at_checked(HERE_LEN)?;
+        let beyond = match behind {
+            [] => None,
+            _ => Some(beyond(behind)?),
         };
+        let listed = |at: usize| Listed::read(&body[HERE_LEN - (3 - at) * LISTED_LEN..]);
         Some(Self {
             question: number(&body[..8]),
             is: *STATES.get(usize::from(body[8]))?,
@@ -290,8 +307,50 @@ impl Here {
             founding: small(&body[11..15]),
             unsettled: known(&body[15..19]),
             list: [listed(0), listed(1), listed(2)],
+            beyond,
         })
     }
+}
+
+impl Listed {
+    fn put(&self, out: &mut BytesMut) {
+        out.put_u64_le(self.node);
+        out.put_u16_le(self.count);
+        out.put_u64_le(self.store);
+        out.put_u32_le(self.heard.unwrap_or(NONE));
+    }
+
+    /// The one that `bytes` begin with. They have its length at least.
+    fn read(bytes: &[u8]) -> Self {
+        Listed {
+            node: number(&bytes[..8]),
+            count: u16::from_le_bytes([bytes[8], bytes[9]]),
+            store: number(&bytes[10..18]),
+            heard: known(&bytes[18..LISTED_LEN]),
+        }
+    }
+}
+
+/// A number of 32 bits that can say that it is none.
+fn known(bytes: &[u8]) -> Option<u32> {
+    Some(small(bytes)).filter(|number| *number != NONE)
+}
+
+/// The nodes beyond the three that `bytes` begin with. `None`: they are too short.
+// D-327
+fn beyond(bytes: &[u8]) -> Option<Vec<Beyond>> {
+    let (count, mut rest) = bytes.split_at_checked(2)?;
+    let count = u16::from_le_bytes([count[0], count[1]]);
+    let one = |_| {
+        let (listed, behind) = rest.split_at_checked(LISTED_LEN + 1)?;
+        let (at, behind) = behind.split_at_checked(usize::from(listed[LISTED_LEN]))?;
+        rest = behind;
+        Some(Beyond {
+            listed: Listed::read(listed),
+            at: std::str::from_utf8(at).ok().and_then(|at| at.parse().ok()),
+        })
+    };
+    (0..count).map(one).collect()
 }
 
 /// What a new store asks of the two others ([`Kind::Take`]): that they write it into their lists in the

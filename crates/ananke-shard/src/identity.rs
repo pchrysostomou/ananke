@@ -127,8 +127,8 @@ impl Identity {
 }
 
 /// Runs the server of a node that knows who it is: `config` has the addresses as its file has them, and
-/// `node` is what its `NODE` says. Inside the server each of the three has its name in place of its
-/// address, this node too, and its socket is a [`Named`]: `bound` is the one on which the node waited until
+/// `node` is what its `NODE` says. Inside the server each node has its name in place of its
+/// address, this one too, and its socket is a [`Named`]: `bound` is the one on which the node waited until
 /// it was a member ([`Wire`]), and `None` binds the address here.
 ///
 /// Whoever has waited gives the socket on and does not bind a second time. A real listener lives in a task
@@ -150,13 +150,10 @@ pub async fn run<E: Environment>(
     bound: Option<Named<E>>,
 ) -> io::Result<()> {
     let identity = Identity::new(&config, node, rules)?;
-    let inside = |id: u64, at: SocketAddr| match identity.three.contains(&id) {
-        true => named::name(ServerId(id)),
-        false => at,
-    };
-    config.listen = inside(config.id.0, config.listen);
+    // D-327: a node beyond the three has a name too, in the records of range 0 as well.
+    config.listen = named::name(config.id);
     for (id, at) in &mut config.servers {
-        *at = inside(id.0, *at);
+        *at = named::name(*id);
     }
     let sock = match bound {
         Some(bound) => {
@@ -338,6 +335,17 @@ pub enum Variant {
     /// asked the others after that question.
     // D-320
     NumberAtHandAnswers,
+    /// Known-buggy: a node has no line for a node beyond the three, and hears whichever store has answered for it last,
+    /// as before D-327.
+    // D-327
+    BeyondByLastAnswer,
+    /// Known-buggy: what a node knows of the others beyond the three never comes to its disk.
+    // D-327
+    BeyondNotKept,
+    /// Known-buggy: a node lays every line of its list beside the three counts of a head that asks for a new store's
+    /// place, as before D-327.
+    // D-327
+    AllLinesCompared,
     /// A rebuilt node asks nobody which ranges it lacks, and never knows in how many it is not settled. Everything else
     /// goes by the rules. So a test sees what they do without those questions, which both others hear.
     // D-320

@@ -34,6 +34,7 @@ fn here(list: [(u16, u64); 3]) -> Here {
         founding: 1,
         unsettled: Some(0),
         list: all,
+        beyond: Some(Vec::new()),
     }
 }
 
@@ -482,6 +483,7 @@ fn a_member_goes_by_a_store_that_waits_for_its_write() {
         };
         asked(
             &file(LIST),
+            [1, 2, 3],
             waiting,
             unsettled,
             "here",
@@ -531,7 +533,8 @@ fn a_member_says_why_it_does_not_take_a_store() {
     let with = |place| [LIST[0], LIST[1], place];
     let says = |file: &NodeFile, unsettled, gone, head: Head, rules| {
         let take = Take { question: 5, gone };
-        asked(file, &Places::new(), unsettled, "here", &head, &take, rules)
+        let (three, none) = ([1, 2, 3], Places::new());
+        asked(file, three, &none, unsettled, "here", &head, &take, rules)
     };
     let take = Head {
         store: 23,

@@ -1,17 +1,17 @@
-//! The list of the three that each node has: how many stores each number has had, and the last of them. What a
-//! node takes from another one's list is decided here, without a socket or a disk, for [`mod@super::named`] and
-//! for the model of a `replace` alike.
-// D-314, D-319
+//! The list that each node has: how many stores each number has had, and the last of them, of the three that
+//! founded the cluster and of every node beyond them. What a node takes from another one's list is decided here,
+//! without a socket or a disk, for [`mod@super::named`] and for the model of a `replace` alike.
+// D-314, D-319, D-327
 
 use std::collections::BTreeMap;
 
-use super::head::{Head, Here};
+use super::head::{Head, Here, Listed};
 use super::{NodeFile, Variant};
 
 /// How many stores a number has had, and the last of them.
 pub type Place = (u64, u64);
 
-/// The three as a list has them.
+/// The nodes as a list has them.
 pub type Places = BTreeMap<u64, Place>;
 
 /// The list of `node`.
@@ -23,14 +23,25 @@ pub fn places(node: &NodeFile) -> Places {
         .collect()
 }
 
-/// The list in an answer, less those that have no store on it.
-#[must_use]
-pub fn told(here: &Here) -> Places {
-    let listed = here.list.iter().filter(|one| one.count > 0);
-    let listed = listed.filter(|one| one.store != 0);
+/// Those of `listed` that have a store.
+fn with_a_store<'a>(listed: impl Iterator<Item = &'a Listed>) -> Places {
+    let listed = listed.filter(|one| one.count > 0 && one.store != 0);
     listed
         .map(|one| (one.node, (u64::from(one.count), one.store)))
         .collect()
+}
+
+/// The three in an answer, less those that have no store on its list.
+#[must_use]
+pub fn told(here: &Here) -> Places {
+    with_a_store(here.list.iter())
+}
+
+/// The nodes beyond the three in an answer, as [`told`] has the three.
+// D-327
+#[must_use]
+pub fn beyond(here: &Here) -> Places {
+    with_a_store(here.beyond.iter().flatten().map(|one| &one.listed))
 }
 
 /// The two lists node by node, by the higher count. Under one count `one` stays.
@@ -67,7 +78,9 @@ pub struct Brings {
 /// What the answer `here` of a member, behind `head`, brings node `own`, which has the list `file` on its disk
 /// and has heard of `waiting`, which is not written yet.
 ///
-/// Of each node the higher count counts. A list that has another store for `own` brings nothing: where the
+/// Of each node the higher count counts, and a node beyond the three that is not on file yet is taken as it is told.
+/// Nobody is a member before its store is the one of its number, so its own word is enough for that (D-327). A list
+/// that has another store for `own` brings nothing: where the
 /// store on file for its sender says so, this node has been replaced (D-318). Two stores under one count are
 /// never made, so nothing changes there.
 ///
@@ -85,10 +98,14 @@ pub fn brings(
     here: &Here,
     rules: Variant,
 ) -> Brings {
-    let theirs = told(here);
+    let mut theirs = beyond(here);
+    theirs.extend(told(here));
     let mut brings = Brings::default();
     for (id, told) in &theirs {
         let Some(keeps) = file.get(id) else {
+            if *id != own {
+                brings.newer.insert(*id, *told);
+            }
             continue;
         };
         let replaced = *id == own && told.0 > keeps.0;
