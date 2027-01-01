@@ -1,5 +1,5 @@
 //! What a node that knows who it is does beside its server ([`keep`]).
-// D-311, D-318
+// D-311, D-318, D-323
 
 use std::pin::pin;
 use std::time::Duration;
@@ -14,7 +14,8 @@ const BEAT: Duration = Duration::from_secs(1);
 /// Writes `NODE` for as long as the server runs, and nobody else does. What the socket's book has to say
 /// that is not in the file goes there, once a second at most and a new list at once, and is synced; only
 /// then the node goes by it ([`Named::wrote`]). While nothing is new it writes nothing. And it asks where the
-/// others are, at once and then each second, until each has answered by the same list.
+/// others are, at once and then each second, until each has answered by the same list. A new store that has asked
+/// for the place of a lost one gets its answer here, behind the write.
 ///
 /// It ends with a write that fails, and where another disk has this node's place. Of that nothing is written, so
 /// each start asks anew.
@@ -26,14 +27,23 @@ pub(super) async fn keep<E: Environment>(env: &E, named: &Named<E>, disk: &Disk<
         race(env, beat, pin!(named.new_list())).await;
         let (server, why) = if let Some((node, count)) = named.replaced() {
             (node, End::Replaced(count))
-        } else if let Some((last, next)) = named.unwritten() {
-            let Err(why) = disk.write(Some(&last), &next).await else {
-                named.wrote(next);
+        } else {
+            let failed = match named.unwritten() {
+                Some((last, next)) => match disk.write(Some(&last), &next).await {
+                    Ok(()) => {
+                        named.wrote(next);
+                        None
+                    }
+                    Err(why) => Some((next.node, End::from(why))),
+                },
+                None => None,
+            };
+            let Some(failed) = failed else {
+                // D-323: a new store hears that it has its place once that is on the disk.
+                named.decided().await;
                 continue;
             };
-            (next.node, End::from(why))
-        } else {
-            continue;
+            failed
         };
         let reason = why.to_string();
         env.trace(TraceEvent::RaftServerFailed { server, reason });

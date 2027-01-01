@@ -12,6 +12,8 @@
 //! - [`rebuilt`]: a node whose store was built anew hears its leader in packets that name that store.
 // D-308, D-311, D-312
 
+pub mod replacing;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -357,7 +359,16 @@ pub struct Moved {
 
 /// Three nodes in a cluster, each a process that goes by `rules`.
 fn cluster(seed: u64, rules: Variant) -> Cluster {
-    let configs = [1, 2, 3].map(|id| file(id, |id| id));
+    cluster_of(seed, rules, NodeVariants::correct())
+}
+
+/// [`cluster`], with nodes that are wrong in these ways.
+fn cluster_of(seed: u64, rules: Variant, nodes: NodeVariants) -> Cluster {
+    let configs = [1, 2, 3].map(|id| {
+        let mut config = file(id, |id| id);
+        config.node = nodes;
+        config
+    });
     let mut cluster = Cluster::with_sim(SimConfig::new(seed), configs, |sim, at, config| {
         let env = sim.env(at);
         env.clone().spawn("node", async move {

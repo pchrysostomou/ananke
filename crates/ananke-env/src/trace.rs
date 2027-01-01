@@ -927,6 +927,18 @@ pub enum TraceEvent {
         /// The cluster that it is about, or the other node that the founding waits for. 0 is none.
         cluster: u64,
     },
+    /// For what the order `replace` waits at this node, each time that this is something new (ananke#43).
+    // D-323
+    NodeReplaceWaits {
+        /// The node that gets a new store.
+        node: u64,
+        /// For what.
+        why: &'static str,
+        /// The node that it waits for. 0 is none.
+        of: u64,
+        /// In how many ranges that node is not settled, where the order waits for this and it says so.
+        ranges: Option<u32>,
+    },
     /// A node has taken the first packet of another store since its start (ananke#43).
     // D-308
     NodeHears {

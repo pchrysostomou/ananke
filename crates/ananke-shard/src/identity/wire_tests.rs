@@ -36,6 +36,7 @@ fn an_order_and_what_it_comes_to_are_read_as_they_were_written() {
         Told::TooMany,
         Told::Unknown,
         Told::Waits(2, 3),
+        Told::OtherNode(3),
     ];
     for (code, told) in told.into_iter().enumerate() {
         let bytes = told.encode();
@@ -44,7 +45,32 @@ fn an_order_and_what_it_comes_to_are_read_as_they_were_written() {
         assert_eq!(Told::decode(&bytes), Some(told));
     }
     assert_eq!(Asked::decode(&[4, 0, 0, 0, 0, 0, 0, 0, 0]), None);
-    assert_eq!(Told::decode(&[8; 17]), None);
+    assert_eq!(Told::decode(&[9; 17]), None);
+}
+
+/// A version of before reads it as an order that it does not know, and says so.
+// D-323
+#[test]
+fn the_order_replace_is_read_as_it_was_written() {
+    for gone in [false, true] {
+        let order = Replaces { node: 3, gone };
+        let mut bytes = order.encode().to_vec();
+        let before = Asked {
+            order: Order::Replace,
+            give_up: Some(3),
+        };
+        assert_eq!(Asked::decode(&bytes), Some(before));
+        assert_eq!(Replaces::decode(&bytes[..9]), None, "cut off");
+        bytes.push(9);
+        let read = Replaces::decode(&bytes);
+        assert_eq!(read, Some(order), "the person's word comes as it was typed");
+    }
+    let init = Asked {
+        order: Order::Init,
+        give_up: Some(3),
+    };
+    let init = [&init.encode()[..], &[1]].concat();
+    assert_eq!(Replaces::decode(&init), None, "an `init` is no `replace`");
 }
 
 fn place(id: u8) -> SocketAddr {
