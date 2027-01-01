@@ -143,7 +143,7 @@ impl Init {
                 "this is node {node}, and the order is for another one"
             )),
             // D-324
-            Told::Replaces(..) | Told::Unsettled(_) => refused(format!(
+            Told::Replaces(..) | Told::Unsettled(..) => refused(format!(
                 "node {id} is taking the place of its lost disk, and founds nothing beside that. To see how far \
                  it is, type: ananke-server replace {id} --config {path}"
             )),

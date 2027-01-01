@@ -76,6 +76,10 @@ impl Orders for Replace {
         Replaces { node, gone }.asking(self.question)
     }
 
+    fn question(&self) -> Option<u64> {
+        Some(self.question)
+    }
+
     /// An order that comes again goes on with the store that was drawn.
     fn goes_out(&self, silent: bool) -> bool {
         silent || self.member
@@ -85,12 +89,12 @@ impl Orders for Replace {
         let means = self.means(told, first);
         self.on_its_way |= match *told {
             Told::Replaces(..) => true,
-            Told::Unsettled(ranges) => ranges.is_some_and(|ranges| ranges > 0),
+            Told::Unsettled(_, ranges) => ranges.is_some_and(|ranges| ranges > 0),
             _ => false,
         };
         match *told {
             Told::Replaces(begun, _) => self.begun |= begun,
-            Told::Member(..) | Told::Unsettled(_) => self.member = true,
+            Told::Member(..) | Told::Unsettled(..) => self.member = true,
             _ => {}
         }
         means
@@ -194,7 +198,7 @@ impl Replace {
                 (None, text)
             }
             Told::Member(..) => (None, placed),
-            Told::Unsettled(ranges) => {
+            Told::Unsettled(_, ranges) => {
                 let before = match (first, self.member) {
                     (true, _) => {
                         format!("node {id} has its place, and this command has changed nothing\n")

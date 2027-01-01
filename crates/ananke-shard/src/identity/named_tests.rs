@@ -1300,13 +1300,21 @@ fn who_types_replace_at_a_member_hears_a_number_that_was_counted_for_him() {
     book.round = 2;
     book.counts(rests(2), now);
     let old = hears(&mut book, order(1).asking(7));
-    assert_eq!(old, Told::Unsettled(None), "a number of before the command");
+    assert_eq!(
+        old,
+        Told::Unsettled(7, None),
+        "a number of before the command"
+    );
     book.round = 3;
     book.counts(rests(3), now);
     let new = hears(&mut book, order(1).asking(7));
-    assert_eq!(new, Told::Unsettled(Some(4)), "a number for its question");
+    assert_eq!(
+        new,
+        Told::Unsettled(7, Some(4)),
+        "a number for its question"
+    );
     let next = hears(&mut book, order(1).asking(8));
-    assert_eq!(next, Told::Unsettled(None), "another command");
+    assert_eq!(next, Told::Unsettled(8, None), "another command");
     let member = Told::Member(1, CLUSTER);
     assert_eq!(
         hears(&mut book, order(1).encode()),

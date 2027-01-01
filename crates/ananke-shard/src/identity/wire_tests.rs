@@ -134,12 +134,13 @@ fn what_a_node_says_to_a_replace_is_read_as_it_was_written() {
     later[9] = 13;
     assert_eq!(Told::decode(&later), None, "a reason of a later version");
     for ranges in [None, Some(0), Some(41), Some(u32::MAX)] {
-        let bytes = Told::Unsettled(ranges).encode();
+        let told = Told::Unsettled(u64::MAX - 7, ranges);
+        let bytes = told.encode();
         assert_eq!((bytes.len(), bytes[0]), (17, 10));
         assert_eq!(
             Told::decode(&bytes),
-            Some(Told::Unsettled(ranges)),
-            "not known is no 0"
+            Some(told),
+            "the question comes back, and not known is no 0"
         );
     }
 }

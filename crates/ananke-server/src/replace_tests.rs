@@ -1,5 +1,11 @@
 //! The words of `replace`, each with its exit code (D-324).
 
+use std::pin::pin;
+
+use ananke_env::{Either, Network, RealEnv, Socket, race};
+use ananke_shard::identity::Named;
+use ananke_shard::identity::head::Kind;
+
 use super::*;
 use crate::node::{names_init_last, tells_nobody_to_delete};
 
@@ -156,17 +162,17 @@ fn a_replacement_is_said_from_its_first_question_to_the_last_range() {
         (Told::Replaces(true, None), None, begins.to_owned()),
         (Told::Replaces(true, None), None, String::new()),
         (Told::Member(3, 9), None, placed.to_owned()),
-        (Told::Unsettled(None), None, unknown.to_owned()),
-        (Told::Unsettled(Some(41)), None, count(41)),
+        (Told::Unsettled(5, None), None, unknown.to_owned()),
+        (Told::Unsettled(5, Some(41)), None, count(41)),
         (
-            Told::Unsettled(Some(1)),
+            Told::Unsettled(5, Some(1)),
             None,
             "node 3 waits for its word in 1 range".to_owned(),
         ),
-        (Told::Unsettled(Some(0)), Some(DONE), settled.to_owned()),
+        (Told::Unsettled(5, Some(0)), Some(DONE), settled.to_owned()),
     ] {
         // Once it has its place it speaks only where it is asked.
-        let member = matches!(told, Told::Unsettled(_));
+        let member = matches!(told, Told::Unsettled(..));
         assert_eq!(command.goes_out(false), member, "{told:?}");
         assert!(command.goes_out(true), "{told:?}");
         assert_eq!(command.hears(&told, first), (ends, says), "{told:?}");
@@ -175,7 +181,7 @@ fn a_replacement_is_said_from_its_first_question_to_the_last_range() {
     // The packet that says it once can be lost.
     let mut command = self::command();
     command.hears(&Told::Replaces(true, None), true);
-    let (ends, said) = command.hears(&Told::Unsettled(Some(0)), false);
+    let (ends, said) = command.hears(&Told::Unsettled(5, Some(0)), false);
     assert_eq!((ends, said), (Some(DONE), format!("{placed}\n{settled}")));
 }
 
@@ -188,16 +194,16 @@ fn only_a_node_that_was_seen_on_its_way_says_that_another_disk_may_go() {
         "only once the node that was replaced last says at its own machine that it is settled";
     for (before, on_its_way) in [
         (None, false),
-        (Some(Told::Unsettled(None)), false),
+        (Some(Told::Unsettled(5, None)), false),
         (Some(Told::Member(3, 9)), false),
-        (Some(Told::Unsettled(Some(1))), true),
+        (Some(Told::Unsettled(5, Some(1))), true),
         (Some(Told::Replaces(false, None)), true),
     ] {
         let mut command = command();
         if let Some(told) = &before {
             command.hears(told, true);
         }
-        let (ends, said) = command.hears(&Told::Unsettled(Some(0)), before.is_none());
+        let (ends, said) = command.hears(&Told::Unsettled(5, Some(0)), before.is_none());
         assert_eq!(ends, Some(DONE), "{said}");
         let says = (said.contains(now), said.contains(whose));
         assert_eq!(says, (on_its_way, !on_its_way), "behind {before:?}: {said}");
@@ -210,12 +216,12 @@ fn only_a_node_that_was_seen_on_its_way_says_that_another_disk_may_go() {
 fn each_other_answer_has_its_code_and_its_words() {
     for (told, code, says) in [
         (
-            Told::Unsettled(Some(0)),
+            Told::Unsettled(5, Some(0)),
             Some(DONE),
             ["this command has changed nothing", "node 3 is settled"],
         ),
         (
-            Told::Unsettled(Some(4)),
+            Told::Unsettled(5, Some(4)),
             None,
             ["this command has changed nothing", "in 4 ranges"],
         ),
@@ -281,7 +287,7 @@ fn a_command_that_ends_by_its_patience_says_the_last_word_and_who_goes_on() {
             "also after a new start",
         ),
         (
-            Told::Unsettled(Some(4)),
+            Told::Unsettled(5, Some(4)),
             "The last was: node 3 waits for its word in 4 ranges. Node 3",
             "also after a new start",
         ),
@@ -309,7 +315,7 @@ fn the_price_of_a_disk_that_is_gone_is_said_where_it_is_paid() {
         begins.contains(price) && !runs,
         "as it is written: {begins}"
     );
-    let counts = Told::Unsettled(Some(2));
+    let counts = Told::Unsettled(5, Some(2));
     command.hears(&counts, false);
     let said = command.waited(&counts, Duration::from_secs(60));
     let others = "In the others node 3 goes on by itself";
@@ -319,4 +325,34 @@ fn the_price_of_a_disk_that_is_gone_is_said_where_it_is_paid() {
     );
     tells_nobody_to_delete(&begins);
     tells_nobody_to_delete(&said);
+}
+
+/// The member answers the question of the order that it got, and a command passes over the answer to another one: with
+/// the same --bind that of a command of before can come late.
+#[test]
+fn an_answer_to_another_question_is_passed_over() {
+    let (ends, said) = RealEnv::run(|env| async move {
+        let any = SocketAddr::from(([127, 0, 0, 1], 0));
+        let node = env.net().bind(any).await.expect("a socket");
+        let at = node.local_addr();
+        let node = Named::client(env.clone(), node);
+        let sock = Named::client(env.clone(), env.net().bind(any).await.expect("a socket"));
+        let mut command = command();
+        command.asks.nodes[2].1 = at;
+        let answers = async {
+            let order = node.next().await.expect("the order");
+            for told in [Told::Unsettled(5, Some(2)), Told::Unsettled(4, Some(0))] {
+                let sent = node.say(order.at, Kind::Told, 0, &told.encode()).await;
+                sent.expect("sent");
+            }
+            std::future::pending::<()>().await;
+        };
+        let gives = order::gives(&env, &sock, &mut command, Duration::from_secs(2));
+        match race(&env, pin!(gives), pin!(answers)).await {
+            Either::Left(ended) => ended.map_or_else(|ended| ended, |said| (DONE, said)),
+            Either::Right(()) => unreachable!("it answers on"),
+        }
+    });
+    assert_eq!(ends, 3, "a 0 for another question ends the command: {said}");
+    assert!(said.contains("waits for its word in 2 ranges"), "{said}");
 }

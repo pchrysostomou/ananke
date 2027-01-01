@@ -135,9 +135,10 @@ pub enum Told {
     /// ([`Waits::ends`]), the order has ended with it.
     // D-324
     Replaces(bool, Option<Waits>),
-    /// This node has its place, and is not settled in so many ranges. `None` is a number that it does not know yet.
+    /// This node has its place, and is not settled in so many ranges. `None` is a number that it does not know yet. It
+    /// answers the question that stands first, and is no answer to whoever has drawn another one.
     // D-324
-    Unsettled(Option<u32>),
+    Unsettled(u64, Option<u32>),
 }
 
 impl State {

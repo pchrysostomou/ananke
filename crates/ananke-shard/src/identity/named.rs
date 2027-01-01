@@ -891,7 +891,7 @@ impl Book {
                 let told = match asks.and_then(|_| Replaces::question(body)) {
                     Some(question) => {
                         self.comes(question);
-                        Told::Unsettled(self.says(question, now))
+                        Told::Unsettled(question, self.says(question, now))
                     }
                     None => Told::Member(node, cluster),
                 };

@@ -8,7 +8,7 @@
 //! | `Order`, a `replace` | the order (1), the node that it is for (8), and 1 or 0 (1): a person's word that the lost disk is gone. Behind it the question (8) of whoever wants to hear how far it is |
 //! | `Told` | what the order comes to (1), and two numbers (8 each) that say more, or 0 |
 //! | `Told`, of a `replace` under way | 9 (1), the node that it waits for (8), why (1), 1 once its store is written (1), and that node's unsettled ranges and one more (6), or 0 where it does not know them |
-//! | `Told`, of a member | 10 (1), nothing (8), and its own unsettled ranges and one more (8), or 0 as above |
+//! | `Told`, of a member | 10 (1), the question that it answers (8), and its own unsettled ranges and one more (8), or 0 as above |
 //!
 //! A node shows its list only where its engine is whole too, so whoever hears a list hears that the node
 //! *has* it. Bytes behind a body are ignored, and so is an order that this version does not know.
@@ -151,7 +151,7 @@ impl Told {
                 let (why, of, _) = waits.parts();
                 (why, of, 0)
             }
-            Told::Unsettled(_) => ("unsettled", 0, 0),
+            Told::Unsettled(..) => ("unsettled", 0, 0),
         }
     }
 
@@ -165,7 +165,7 @@ impl Told {
                 let other = u64::from(why) | u64::from(begun) << 8 | counted(ranges) << 16;
                 (node, other)
             }
-            Told::Unsettled(ranges) => (0, counted(ranges)),
+            Told::Unsettled(question, ranges) => (question, counted(ranges)),
             _ => {
                 let (_, one, other) = self.parts();
                 (one, other)
@@ -187,7 +187,7 @@ impl Told {
             Told::Waits(..) => 7,
             Told::OtherNode(_) => 8,
             Told::Replaces(..) => 9,
-            Told::Unsettled(_) => 10,
+            Told::Unsettled(..) => 10,
         };
         let (one, other) = self.numbers();
         two(code, one, other)
@@ -216,7 +216,7 @@ impl Told {
                 }
                 Told::Replaces(begun != 0, waits)
             }
-            10 => Told::Unsettled(ranges(other)),
+            10 => Told::Unsettled(one, ranges(other)),
             _ => return None,
         })
     }

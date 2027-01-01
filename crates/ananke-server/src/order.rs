@@ -64,6 +64,12 @@ pub(crate) trait Orders {
     /// The body of the order.
     fn body(&self) -> Bytes;
 
+    /// The question that the order carries, if it asks one.
+    // D-324
+    fn question(&self) -> Option<u64> {
+        None
+    }
+
     /// Whether the order goes out in this second. `silent` is a node that has said nothing yet, or nothing for three
     /// seconds: one that starts again has forgotten whom to tell.
     fn goes_out(&self, silent: bool) -> bool;
@@ -112,7 +118,7 @@ pub(crate) fn run<O: Orders>(
 }
 
 /// Gives the order and hears the node, up to the end of the command.
-async fn gives(
+pub(crate) async fn gives(
     env: &RealEnv,
     sock: &Named<RealEnv>,
     order: &mut impl Orders,
@@ -151,7 +157,9 @@ async fn gives(
             Either::Right(()) => continue,
         };
         let is_told = taken.head.is_some_and(|head| head.kind == Kind::Told);
-        let Some(told) = Told::decode(&taken.body).filter(|_| is_told) else {
+        // The answer to a command of before can come late, where both have the same --bind.
+        let another = |told: &Told| matches!(*told, Told::Unsettled(question, _) if order.question() != Some(question));
+        let Some(told) = Told::decode(&taken.body).filter(|told| is_told && !another(told)) else {
             continue;
         };
         let now = clock.now();
