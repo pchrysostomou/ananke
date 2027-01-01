@@ -15,8 +15,9 @@
 
 use super::*;
 
-/// What is wrong in `records` with the two machines that want the place of node `first` from the addresses `both`.
-fn two_wrong(records: &[TraceRecord], first: u64, both: [SocketAddr; 2]) -> Option<String> {
+/// What is wrong in `records` with the two machines that want the place of node `first` from the places `both`.
+pub(super) fn against(records: &[TraceRecord], first: u64, both: [u64; 2]) -> Option<String> {
+    let both = both.map(server_addr);
     let mut given: BTreeMap<(u64, u64, u64), u64> = BTreeMap::new();
     let mut lists: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let mut stores: BTreeMap<SocketAddr, u64> = BTreeMap::new();
@@ -87,13 +88,7 @@ pub fn two_machines(seed: u64, rules: Variant) -> Result<Steps, String> {
     it.is_ordered_at(first, places[1]);
     it.lost.truncate(1);
     let machines = [one, it.places[&first].1];
-    let wrong = |it: &Course, what: Option<String>| -> Result<Steps, String> {
-        // A count that is given twice comes before all that it leads to.
-        match two_wrong(&it.cluster.sim.trace(), first, places.map(server_addr)) {
-            Some(two) => Err(format!("seed {seed}: {two}")),
-            None => it.fails(what.unwrap_or_default()),
-        }
-    };
+    it.two = Some(places);
     cuts(seed, &wrote, 1);
     // `NODE` is written in eight operations, so this one needs one or two seconds for its list, and the new node asks
     // again each second.
@@ -128,19 +123,13 @@ pub fn two_machines(seed: u64, rules: Variant) -> Result<Steps, String> {
     };
     let second = match has {
         [true, true] => {
-            return wrong(
-                &it,
-                Some(format!("both machines have the place of node {first}")),
-            );
+            return it.fails(format!("both machines have the place of node {first}"));
         }
         [false, false] => {
             for at in machines {
                 let why = waits(&it.cluster.sim, order, at);
                 if why != Some("another store") {
-                    return wrong(
-                        &it,
-                        Some(format!("no machine has the place, and one says {why:?}")),
-                    );
+                    return it.fails(format!("no machine has the place, and one says {why:?}"));
                 }
             }
             *steps
@@ -154,16 +143,21 @@ pub fn two_machines(seed: u64, rules: Variant) -> Result<Steps, String> {
         [one, _] => {
             let (has, other) = if one { (0, 1) } else { (1, 0) };
             *steps.entry("one of the two has the place").or_default() += 1;
+            // Each of them had it on one list before, and then a later count was given.
+            let later = it.cluster.sim.trace_from(order).iter().any(|record| {
+                matches!(&record.event, TraceEvent::NodeWritten { node, state: "member", known, counts, .. }
+                    if *node == first && known.iter().zip(counts).any(|(id, count)| *id == first && *count > 2))
+            });
+            *steps
+                .entry("it has the place under a later count")
+                .or_default() += usize::from(later);
             it.places.insert(first, (places[has], machines[has]));
             if comes(&mut it.cluster.sim, order, is_settled(first)).is_none() {
-                return wrong(
-                    &it,
-                    Some(format!("the new store of node {first} is not settled")),
-                );
+                return it.fails(format!("the new store of node {first} is not settled"));
             }
             let says = waits(&it.cluster.sim, order, machines[other]);
             if !matches!(says, Some("another store" | "old runs")) {
-                return wrong(&it, Some(format!("the other machine says {says:?}")));
+                return it.fails(format!("the other machine says {says:?}"));
             }
             // By the seed the other one goes on waiting to the end, or it is the one that is left.
             let goes = (seed / 4).is_multiple_of(2);
@@ -179,28 +173,19 @@ pub fn two_machines(seed: u64, rules: Variant) -> Result<Steps, String> {
         let mark = it.cluster.sim.trace_len();
         it.places.insert(first, (places[left], machines[left]));
         if comes(&mut it.cluster.sim, mark, has_its_place(first)).is_none() {
-            return wrong(
-                &it,
-                Some(format!(
-                    "the machine that is left gets no place as node {first}"
-                )),
-            );
+            return it.fails(format!(
+                "the machine that is left gets no place as node {first}"
+            ));
         }
         *steps
             .entry("the one that is left gets the place")
             .or_default() += 1;
         if comes(&mut it.cluster.sim, mark, is_settled(first)).is_none() {
-            return wrong(
-                &it,
-                Some(format!(
-                    "the store that is left is not settled as node {first}"
-                )),
-            );
+            return it.fails(format!(
+                "the store that is left is not settled as node {first}"
+            ));
         }
     }
     *steps.entry("their seconds are close").or_default() += usize::from(close);
-    if let Some(what) = two_wrong(&it.cluster.sim.trace(), first, places.map(server_addr)) {
-        return Err(format!("seed {seed}: {what}"));
-    }
     ends(it, &wrote, 1 + seed / 24 % 3, steps)
 }

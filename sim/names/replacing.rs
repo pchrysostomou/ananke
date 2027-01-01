@@ -270,6 +270,8 @@ struct Course {
     replaced: Vec<u64>,
     /// The machine with the old store of the first, where that one is not lost at all ([`old`]).
     old: Option<NodeId>,
+    /// Where the two machines are that want one place, if this is the course of them ([`two`]).
+    two: Option<[u64; 2]>,
     /// Whether the person at the last new machine types the order again.
     types: Arc<AtomicBool>,
 }
@@ -282,7 +284,12 @@ impl Course {
             let at = self.old?;
             old::against(&records, &self.lost, self.replaced[0], at)
         };
-        against(&records, &self.lost, &self.replaced).or_else(old)
+        let two = self
+            .two
+            .and_then(|at| two::against(&records, self.replaced[0], at));
+        // A count that is given twice comes before all that it leads to.
+        two.or_else(|| against(&records, &self.lost, &self.replaced))
+            .or_else(old)
     }
 
     /// What is wrong by the trace, and where nothing is, `what`.
@@ -627,6 +634,7 @@ fn founded(seed: u64, rules: Variant, replaced: Vec<u64>) -> (Course, Arc<Mutex<
         lost: Vec::new(),
         replaced,
         old: None,
+        two: None,
         types: Arc::default(),
     };
     let wrote = Arc::new(Mutex::new(Wrote::default()));

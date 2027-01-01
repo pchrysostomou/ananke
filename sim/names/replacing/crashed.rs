@@ -3,7 +3,7 @@
 //! While the first node is replaced that is one of the two others at S4, and then the new node behind both S4, so in
 //! S5, in S6 or just behind them. While the second node is replaced it is one of the two others at S4, by the seed the
 //! first new store or the third node, or it is the second new node behind both S4. Each of them has a slow disk, and
-//! the power goes up to 50 ms behind the `Take`, or up to 90 ms behind the later S4. What the next start finds is
+//! the power goes up to 50 ms behind the `Take`, or up to 150 ms behind the later S4. What the next start finds is
 //! read from the disk, as in [`super::crashes`].
 // D-323
 
@@ -36,7 +36,7 @@ fn loses_its_power(
         for other in [1, 2, 3].into_iter().filter(|id| *id != of) {
             (0..6).find_map(|_| since(sim, mark, step, has_it(other, of, lost)))?;
         }
-        90_000
+        150_000
     };
     sim.run_for(Duration::from_micros(seed * 7919 % most));
     let found = it.finds(id, away(seed));

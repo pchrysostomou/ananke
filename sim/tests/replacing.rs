@@ -15,8 +15,8 @@ const BROKEN: u64 = 60;
 /// How many seeds are said at most where a course is red.
 const SAID: usize = 12;
 
-/// How often the first course has come to each of its steps on 1,000 seeds (run 53071116586).
-const COURSE: [(&str, u64); 11] = [
+/// How often the first course has come to each of its steps on 1,000 seeds (run 53154585679).
+const COURSE: [(&str, u64); 12] = [
     ("a range is cut in two", 1000),
     ("the first has its place", 1000),
     ("a leader starts anew beside it", 500),
@@ -26,8 +26,33 @@ const COURSE: [(&str, u64); 11] = [
     ("the second has its place", 1000),
     ("the second is settled", 1000),
     ("each range goes on without a third", 1000),
-    ("writes", 5_047_842),
-    ("reads", 5_047_470),
+    ("two new stores take a third one in", 500),
+    ("writes", 6_328_617),
+    ("reads", 6_328_262),
+];
+
+/// The same of the course of an old store (run 53154585679).
+const OLD: [(&str, u64); 20] = [
+    ("both hear the old store", 334),
+    ("one hears the old store", 333),
+    ("the old store is back between S2 and S4", 125),
+    ("the old store is back between the two S4", 125),
+    ("the second S4 is not over then", 125),
+    ("the old store is back between S4 and S6", 125),
+    ("S6 is not over then", 125),
+    ("the old store is back just behind S6", 125),
+    ("the old store is back much later", 125),
+    ("the old store is back while one of the others is away", 125),
+    ("the old store is back and hears nobody", 125),
+    ("the old store is back with one of the others alone", 125),
+    ("it was cut off and ran on", 504),
+    ("it was started again", 496),
+    ("the new one has its place", 1000),
+    ("the old one ends", 1000),
+    ("each range goes on without a third", 1000),
+    ("a range is cut in two", 1000),
+    ("writes", 5_569_126),
+    ("reads", 5_568_798),
 ];
 
 /// The same of the second course (run 53073178879), without the steps that it has from the first.
@@ -127,7 +152,8 @@ fn a_node_is_replaced_over_a_crash_at_each_of_its_writes() {
 /// The node that counts as lost runs on, or its disk is started again.
 #[test]
 fn a_store_that_was_replaced_ends_whenever_it_is_back() {
-    sweeps(|seed| old_store(seed, Variant::Correct));
+    let steps = sweeps(|seed| old_store(seed, Variant::Correct));
+    came(&steps, &OLD);
 }
 
 /// Two machines get the order for one lost node.
