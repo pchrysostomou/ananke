@@ -130,20 +130,25 @@ The command says how far the node is. It can be stopped and typed again at any t
 | has its place with a new store | nodes 1 and 2 have it on their lists, and fill it |
 | waits for its word in 41 ranges | in so many ranges the node does not vote yet, or has nothing yet |
 | is settled: another disk may be replaced now | the node is whole, and the command ends with 0 |
+| is settled, and does not know how the others are | the command has changed nothing. It ends with 0 as well, and that is no word for another disk |
+| nodes 1 and 2 belong to no cluster | both have no data. Their disks may not be mounted: stop both nodes and look there. The command ends with 1 |
 
 It ends with 1 where waiting is of no use, and says why. With 3 it has heard nothing new for a minute, and the node goes on.
 
-**When a second disk may be replaced.** Once `replace 3` has ended with 0, and not before. Until then `replace 2` waits by
-itself. If the disk of node 2 can still be read, put it back: with it node 3 is filled, and then node 2 can have its new
-disk. `--disk-is-gone` goes on beside a node that is not settled. Ranges in which that one is not settled stand still for
-good then, and only a backup brings them back. So it is for a disk that nobody can read any more, and for nothing else.
-Where there are such ranges the command does not come to its 0. It ends with 3 and names that price once more.
+**When a second disk may be replaced.** Once `replace 3`, typed at the machine of node 3, has ended with 0, and not before. A
+0 that another node says of itself is not enough: one that has lost nothing is settled, and does not know how node 3 is. Until
+node 3 is settled `replace 2` waits by itself. If the disk of node 2 can still be read, put it back: with it node 3 is filled,
+and then node 2 can have its new disk. `--disk-is-gone` goes on beside a node that is not settled. Ranges in which that one is
+not settled stand still for good then, and only a backup brings them back. So it is for a disk that nobody can read any more,
+and for nothing else. Where there are such ranges the command does not come to its 0. It ends with 3 and names that price once
+more.
 
 **What not to do.** Do not start the old disk of node 3 again, in no node and under no number. Alone it does no harm: nodes 1
-and 2 take nothing of it, and it ends with 16. But beside an older copy of the disk of node 1 or 2, which does not know
-that it was replaced, it would be a majority, and the two would go on without what was written since
-([#460](https://github.com/pchrysostomou/ananke/issues/460)). Nothing stops that yet. So it stays out of every node from
-then on. And do not type `init` for a node whose cluster is there: it refuses, and names `replace`.
+and 2 take nothing of it, and it ends with 16. But beside an older copy of the disk of node 1 or 2, which does not know that
+it was replaced, it would be a majority, and the two would go on without what was written since
+([#460](https://github.com/pchrysostomou/ananke/issues/460)). Nothing stops that yet. So it stays out of every node from then
+on. And do not type `init` for a node whose cluster is there: it refuses, and names `replace`. Where none of the three disks
+is mounted it cannot refuse, and founds a second cluster.
 
 ## When a node gets another address
 
