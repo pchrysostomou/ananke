@@ -27,27 +27,27 @@ const COURSE: [(&str, u64); 11] = [
     ("reads", 5_047_470),
 ];
 
-/// The same of the second course, and what it has beside the steps of the first.
+/// The same of the second course (run 53073178879), without the steps that it has from the first.
 const CRASHES: [(&str, u64); 16] = [
     ("the power goes at S2", 200),
-    ("the power goes at S2, and the write is there", 60),
-    ("the power goes at S2, and the write is not there", 140),
+    ("the power goes at S2, and the write is there", 30),
+    ("the power goes at S2, and the write is not there", 170),
     ("the power goes at S4", 400),
-    ("the power goes at S4, and the write is there", 90),
-    ("the power goes at S4, and the write is not there", 310),
+    ("the power goes at S4, and the write is there", 63),
+    ("the power goes at S4, and the write is not there", 337),
     ("the power goes at S5", 200),
-    ("the power goes at S5, and the mark is there", 60),
-    ("the power goes at S5, and the mark is not there", 140),
+    ("the power goes at S5, and the mark is there", 44),
+    ("the power goes at S5, and the mark is not there", 156),
     ("the power goes at S6", 200),
-    ("the power goes at S6, and the write is there", 20),
-    ("the power goes at S6, and the write is not there", 180),
-    ("nobody types it again", 420),
+    ("the power goes at S6, and the write is there", 36),
+    ("the power goes at S6, and the write is not there", 164),
+    ("nobody types it again", 417),
     (
         "the second order waits while the first store is cut off",
         500,
     ),
-    ("writes", 4_008_660),
-    ("reads", 4_008_220),
+    ("writes", 4_033_803),
+    ("reads", 4_033_443),
 ];
 
 /// Asks that a course came to each step of `shown` at least half as often as that says, by the number of seeds.
