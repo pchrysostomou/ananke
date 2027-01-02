@@ -55556,8 +55556,7 @@ node, or the parent was made so itself.
 
 **Turned down.** To ask the candidate where R begins: an older version does not know the packet. To take X's word alone
 as proof: a split from before the loss can still lie ahead of X. To let a frozen X speak that had its word before the
-freeze: that is right, but by reading check 20, which asks for the left neighbour's word, would refuse the vote. So R
-gets a mark.
+freeze: that is right, but not enough by itself, as the first point under "What stays open" says. So R gets a mark.
 
 **How it was tested.** In each course node 3 of three, which lost its store once, is cut off while the range is split
 and comes back. Then R has to go on.
@@ -55580,6 +55579,11 @@ and comes back. Then R has to go on.
   It has no time, start or collection. How a split and an install apply is copied by reading (run 53213896912).
 
 **What stays open.**
+- A range that was split off behind a merge can still stand still for good (ananke#536). The range is split and merged
+  again, node 3 is cut off as the others apply the merge, they split once more and throw the log away, node 2 loses its
+  store, and node 3 comes back. What it has of the keys is a frozen X, so its placeholder is silent: on 98 of 100 seeds
+  to the end of the last step (run 53219254280), for good by reading. Where a frozen X did show its keys it was 98 as
+  well (run 53219267362): an install that ends X writes no note, so R got a mark.
 - On a slow network R's leader loses its office at each timeout in which the snapshot for node 3 did not get on, 37 to
   42 times in 20 seconds on five of 1,000 seeds (run 53181937462). R goes on once node 3 has it.
 - A store may be given up only once the node that was replaced before is settled (D-320), as before. By reading, a

@@ -127,6 +127,7 @@ came after the loss, and R after that.
 there too. The merge can then be older than the loss, and so can a split by which the left neighbour
 made R out of X's old keys, and the lost store can have voted in R. Where X had its word before the
 freeze, or was made after the loss itself, it would still be right, and R gets a mark all the same.
+Where node 3 is the only second vote that R can get, R then stands still for good (ananke#536).
 
 An install that takes keys from X writes down which, and X's generation. So this can still be shown
 once X has let go of them. The vote, that note and the end of an older note ask the same one
