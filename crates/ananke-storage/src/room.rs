@@ -167,10 +167,9 @@ mod tests {
             "one who has just come overtakes"
         );
         for n in 0..3 {
-            for other in n + 1..3 {
-                let place = &mut all[other].0;
+            for (place, _) in &mut all[n + 1..] {
                 let looked = line.look(place, &waker, || true, later);
-                assert_eq!(looked, Look::Waits(false), "{other} goes before {n}");
+                assert_eq!(looked, Look::Waits(false), "{place:?} goes before {n}");
             }
             let looked = line.look(&mut all[n].0, &waker, || true, later);
             assert_eq!((looked, all[n].0), (Look::Goes(None), None));

@@ -263,17 +263,21 @@ fn a_disk_that_is_slower_than_the_writers_makes_them_wait() {
             "seed {seed}: {most} full memtables waited for the flusher, where {BOUND} may"
         );
         assert_eq!(most, BOUND, "seed {seed}: the queue was never full");
-        let (began, ended) = run.waits();
-        assert!(began > 0, "seed {seed}: nobody waited");
-        assert_eq!(
-            began, ended,
-            "seed {seed}: each wait has an end in the trace"
-        );
         let waited = {
             let seen = run.seen.lock().unwrap();
             assert_eq!(seen.errors, Vec::<String>::new());
             seen.waited
         };
+        let (began, ended) = run.waits();
+        assert!(began > 0, "seed {seed}: nobody waited");
+        assert!(
+            4 * began <= waited,
+            "seed {seed}: {began} times in the trace for {waited} writes that waited"
+        );
+        assert_eq!(
+            began, ended,
+            "seed {seed}: each wait has an end in the trace"
+        );
         let all = run.after_a_loss_of_power();
         assert_eq!(all as u64, WRITERS * WRITES, "seed {seed}");
 
