@@ -160,7 +160,13 @@ both halves at a split, the merged range at a merge, the new voters after a `C_n
 and the node that sent it resends until the meta range's leader acknowledges it, whether
 or not it still leads the range (Q3). A leader also sends its
 range's descriptor when it takes office, which repairs an update lost with a leader that
-crashed between its apply and its send; a periodic repair is a later parameter (Q3). A
+crashed between its apply and its send; a periodic repair is a later parameter (Q3).
+Where a store that was built after a loss can vote again, a replica that asks for votes in vain
+sends it too, each time that its node asks whether the replica is still of use (§5): ten longest
+election timeouts without a leader lie before the first time, and ten between two. For a right half
+whose update was lost with the leader of its parent may get no leader before the meta range knows
+it (D-326). Such a replica need not lead. What it sends was so at its generation, and a record of
+that generation or of a later one stays. A
 record may name a range that no longer exists or replicas that no longer hold it; a
 client routed by it is answered `RangeMismatch` with better descriptors (§3). Check 16
 folds the meta range.
@@ -987,7 +993,9 @@ The apply cannot tell that replay from a first apply, since what would tell them
 in the engine the node lost, so a replica of R made by the apply of `s` on a quarantined
 replica of P takes the quarantine, in the same batch, and is stated quarantined at its
 creation (D-130). Where that replica of P was told that it votes again, the index that it keeps with the
-word tells them apart: an `s` behind it was made after the loss, and R has no quarantine (D-316). Q15 refuses a whole node at a loss and
+word tells them apart: an `s` behind it was made after the loss, and R has no quarantine (D-316). An install that makes R there
+gives it one, unless what installs took from the node's replicas shows that R was made after the loss. Then the
+placeholder of R votes too, and a replica that has R's key and is not frozen shows it as well (D-326). Q15 refuses a whole node at a loss and
 re-seeds each of its replicas from its own leader, so each re-seeded replica draws its
 own incarnation and carries its own quarantine flag; that is why both are per replica
 (Q26). Kept per node store, a node that lost one table would be quarantined in every
@@ -2271,7 +2279,7 @@ only when its consequence lands.
     an interval map.
 20. **A placeholder votes once** (a rule fold, Q22). Fold `RangeReplicaCreated`,
     `RangePromised`, `RangeCreated`, `RangesRestated`, `RangeRemoved`, `RaftRefused`,
-    `RaftRecovered`, `RaftTerm` and `RaftVote`. Node `n` holds a replica of R from a
+    `RaftRecovered`, `RaftTerm`, `RaftVote`, `RangeSplit` and `RaftVotesAgain`. Node `n` holds a replica of R from a
     `RangeCreated` of R or a `RangesRestated` naming it, to its `RangeRemoved` of R or its
     `RaftRefused`. The restatement counts because a creation can be durable and never
     traced: a node that crashed with a split's batch durable restates the right half at its
@@ -2279,7 +2287,10 @@ only when its consequence lands.
     replica's (Q15): what it holds after is what its re-seed restates or an install
     creates (D-136). A `RaftVote` with `granted`, vote or pre-vote, of R on `n` while `n`
     holds no replica of R is its placeholder's. These are violations (D-251):
-    - such a grant where `n` has traced a `RaftRefused`, or has ever held a replica of R;
+    - such a grant where `n` has ever held a replica of R, or where it has traced a `RaftRefused` and the trace does not
+      show that R was made after the last one. It shows that where the split that made R lies behind the `last_index` of
+      the `RaftVotesAgain` that `n` has traced of R's parent since, or the parent was made so itself. The split's index
+      is taken from whichever node traced it (D-326);
     - such a vote that is not the last promise of `n`'s last `RangePromised` of R, such a
       pre-vote that is for no later term than that, and either one where `n` has traced no
       `RangePromised` of R since its last start;

@@ -32,6 +32,7 @@ use ananke_server::settings::Settings;
 use ananke_shard::client::RangedRequest;
 use ananke_shard::identity::{Named, Variant};
 use ananke_shard::range::RangeId;
+use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::ServerConfig;
 use ananke_shard::system::FIRST_USER_RANGE;
 use ananke_shard::variant::{NodeVariant, NodeVariants};
@@ -43,6 +44,7 @@ use crate::identity::{FOUNDING, found_by, founder};
 use crate::own::{KEYS, NODES, addr, client_addr, file, pick, usual};
 use crate::tally;
 
+pub mod made_after;
 pub mod settled;
 
 /// The node that loses its engine first.
@@ -167,6 +169,26 @@ struct Seen {
     /// The nodes and ranges whose log has thrown that split away.
     // D-320
     thrown_away: BTreeSet<(u64, u64)>,
+    /// Through which entry a node's log was thrown away last, by the node and the range.
+    // D-326
+    compacted: BTreeMap<(u64, u64), u64>,
+    /// Where the last fence for the new store of a node lies in the log of its leader, by the range and the node.
+    // D-326
+    fences: BTreeMap<(u64, u64), u64>,
+    /// How far each range is committed.
+    // D-326
+    committed: BTreeMap<u64, u64>,
+    /// Where the log of a range has the last entry that the operator asked for.
+    // D-326
+    asked_at: BTreeMap<u64, u64>,
+    /// The last entry that a node's log took, by the node and the range.
+    // D-326
+    ends: BTreeMap<(u64, u64), u64>,
+    /// Where the log of a replica ended as its word came, and how far a replica has applied its log since its node
+    /// started last, both by the node and the range.
+    // D-326
+    word_at: BTreeMap<(u64, u64), u64>,
+    applied: BTreeMap<(u64, u64), u64>,
 }
 
 impl Seen {
@@ -192,6 +214,38 @@ impl Seen {
                     for of in [&mut self.held, &mut self.marked, &mut self.told] {
                         of.retain(|(node, _)| *node != on);
                     }
+                    for of in [&mut self.ends, &mut self.word_at, &mut self.applied] {
+                        of.retain(|(node, _), _| *node != on);
+                    }
+                }
+                TraceEvent::NodeCrashed { .. } => {
+                    self.applied.retain(|(node, _), _| *node != on);
+                }
+                TraceEvent::RaftApply { range, index, .. } => {
+                    self.applied.insert((on, *range), *index);
+                }
+                TraceEvent::RaftFenced {
+                    range,
+                    follower,
+                    index,
+                    ..
+                } => {
+                    self.fences.insert((*range, *follower), *index);
+                }
+                TraceEvent::RaftCommit { range, index, .. } => {
+                    let furthest = self.committed.entry(*range).or_default();
+                    *furthest = (*furthest).max(*index);
+                }
+                TraceEvent::RaftProposed {
+                    range,
+                    client: OPERATOR,
+                    index,
+                    ..
+                } => {
+                    self.asked_at.insert(*range, *index);
+                }
+                TraceEvent::RaftAppend { range, index, .. } => {
+                    self.ends.insert((on, *range), *index);
                 }
                 TraceEvent::RaftReseeded { range, .. } => {
                     self.marked.insert((on, *range));
@@ -199,11 +253,18 @@ impl Seen {
                 // A start and an install say just before this whether the store is marked, and a split says it of
                 // a right half with a mark. One without a mark has its first line as it hears its leader. That a
                 // range was made is in the trace some milliseconds before, and says nothing of a mark.
-                TraceEvent::RaftRecovered { range, .. } | TraceEvent::RaftTerm { range, .. } => {
+                TraceEvent::RaftRecovered { range, applied, .. } => {
+                    self.held.insert((on, *range));
+                    self.applied.insert((on, *range), *applied);
+                }
+                TraceEvent::RaftTerm { range, .. } => {
                     self.held.insert((on, *range));
                 }
-                TraceEvent::RaftVotesAgain { range, .. } => {
+                TraceEvent::RaftVotesAgain {
+                    range, last_index, ..
+                } => {
                     self.told.insert((on, *range));
+                    self.word_at.insert((on, *range), *last_index);
                 }
                 TraceEvent::NodeUnsettled { ranges, .. } if on == FIRST => self.unsettled = *ranges,
                 TraceEvent::RangeDescriptor {
@@ -226,6 +287,7 @@ impl Seen {
                     self.found += usize::from(self.held.contains(&(on, *right)));
                 }
                 TraceEvent::RaftCompacted { range, through, .. } => {
+                    self.compacted.insert((on, *range), *through);
                     let split = self.split_at.get(&(on, *range));
                     if split.is_some_and(|split| split <= through) {
                         self.thrown_away.insert((on, *range));
@@ -293,6 +355,23 @@ impl Seen {
         self.right().is_some()
     }
 
+    /// Whether the log of `range` on `node` has what the operator asked for last.
+    // D-326
+    fn has_what_was_asked(&self, node: u64, range: u64) -> bool {
+        let (end, asked) = (self.ends.get(&(node, range)), self.asked_at.get(&range));
+        asked.is_some_and(|asked| end.is_some_and(|end| end >= asked))
+    }
+
+    /// Whether each replica of `node` has applied what its log held as its word came. Before that the node cannot tell
+    /// whether a split from before its loss lies ahead there, and it is not settled (D-320).
+    // D-326
+    fn has_applied_its_words(&self, node: u64) -> bool {
+        let at = |of: &BTreeMap<(u64, u64), u64>, range| of.get(&(node, range)).copied();
+        let ranges = self.ranges().into_iter();
+        let mut ranges = ranges.map(|range| (at(&self.applied, range), at(&self.word_at, range)));
+        ranges.all(|(applied, word)| applied >= word)
+    }
+
     fn is_merged(&self) -> bool {
         !self.splits.is_empty() && self.right().is_none()
     }
@@ -310,6 +389,8 @@ struct Stage {
     nodes: Vec<NodeId>,
     configs: Vec<ServerConfig>,
     timeout: Duration,
+    /// What is wrong with the network, by the seed.
+    net: NetFaults,
     drawn: Pcg32,
     when: When,
     wanted: Wanted,
@@ -326,9 +407,19 @@ impl Stage {
     /// `what`, if it is not done in time. The next steps count on it: a second store is lost only once the
     /// first one votes. So the run ends there.
     fn until(&mut self, what: Late, done: impl Fn(&Seen) -> bool) -> Result<(), Late> {
+        self.until_within(what, MOST, done)
+    }
+
+    /// The same with `most` election timeouts behind the first second.
+    fn until_within(
+        &mut self,
+        what: Late,
+        most: u32,
+        done: impl Fn(&Seen) -> bool,
+    ) -> Result<(), Late> {
         // The first steps are short, so that what is asked for at once comes at once.
         let short = repeat_n(Duration::from_millis(1), 1_000);
-        let long = repeat_n(self.timeout, pick(MOST.into()));
+        let long = repeat_n(self.timeout, pick(most.into()));
         let in_time = short.chain(long).any(|step| {
             self.sim.run_for(step);
             self.seen.read(&self.sim, &self.nodes);
@@ -532,6 +623,20 @@ fn staged(
     clients: usize,
     entries: Option<u64>,
 ) -> Stage {
+    let (bug, ranges) = (NodeVariants::of(bug.as_slice()), RangeVariants::default());
+    staged_with(seed, course, (bug, ranges), rules, clients, entries)
+}
+
+/// The same with what is wrong with the nodes and with their ranges.
+// D-326
+fn staged_with(
+    seed: u64,
+    course: Course,
+    bugs: (NodeVariants, RangeVariants),
+    rules: Variant,
+    clients: usize,
+    entries: Option<u64>,
+) -> Stage {
     let file = file(seed);
     let timeout = Duration::from_millis(file.election_timeout_ms);
     let mut drawn = moirae_sched::stream(seed, "again-resized");
@@ -542,6 +647,7 @@ fn staged(
         delay_max: Duration::from_millis([10, 30, 90][pick(drawn.below(3))]),
         ..usual()
     };
+    let net = config.net.clone();
     config.fs.latency_min = Duration::from_micros(100);
     config.fs.latency_max = Duration::from_millis(2);
     config.run_length_hint = SimConfig::run_length_hint_for(6, timeout * 60);
@@ -557,9 +663,7 @@ fn staged(
         if course == Course::Merge {
             own.merge_wait = NonZeroU64::new(WAIT);
         }
-        if let Some(bug) = bug {
-            own.node = NodeVariants::of(&[bug]);
-        }
+        (own.node, own.range_variants) = bugs;
         if let Some(entries) = entries {
             own.raft.snapshot_threshold = entries;
         }
@@ -601,6 +705,7 @@ fn staged(
         nodes,
         configs,
         timeout,
+        net,
         drawn,
         when: when(seed),
         wanted,
