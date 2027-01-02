@@ -59,8 +59,8 @@ go on without it. A gate that was stopped prints no verdict: read its log instea
 one.
 
 `cargo test -p ananke-server --test outside` stops and kills three real nodes by a plan that a seed draws, and
-judges their answers. It prints the seed. `ANANKE_OUTSIDE_SEED=SEED` in front of it repeats the plan, and not the
-run (D-325).
+judges their answers (D-325). `--test cuts` cuts the network between them by such a plan (D-333). Each prints its
+seed. `ANANKE_OUTSIDE_SEED=SEED` in front of it repeats the plan, and not the run.
 
 ## The four tiers
 
