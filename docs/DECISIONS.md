@@ -55713,7 +55713,7 @@ check in each server alone:* a road into the log that somebody forgets would sta
   [53235679532](https://github.com/pchrysostomou/ananke/actions/runs/53235679532)). The library and the sweeps `own`,
   `node`, `raft` and `returning` are green at 100 seeds, in the run of the three nodes.
 
-**No seed is meant to move:** nothing draws a random number that did not before.
+**No seed moves:** the simulator's 185 older families have the digests of before (run 53236970640).
 
 ---
 
