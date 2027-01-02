@@ -9,7 +9,8 @@
 //!
 //! - While one of the others hears the old store the order says so, and nothing is written. No `Take` and no write of
 //!   the order comes before nobody has heard it for nine seconds.
-//! - Who has the new store on its disk leads nothing by the vote of the old one, and commits nothing by its yes.
+//! - What the old store says to a node that has the new one on its disk counts for nothing, no vote and no yes to an
+//!   entry. What it said before that may still count behind it: the node's own write of the entry can end later.
 //! - Alone, or with one of the others, the old store comes to no write.
 //! - It hears that another disk has its place, ends, and sends nothing more.
 // D-323
@@ -149,6 +150,7 @@ pub(super) fn against(
     // Who has the new store on its disk, and when the others heard the old one.
     let (mut has, mut heard) = (BTreeSet::new(), Vec::<Instant>::new());
     let mut ended = false;
+    // What each of the others was told by a store that it still heard then.
     let mut votes: BTreeSet<(u64, u64, u64)> = BTreeSet::new();
     let mut acks: BTreeMap<(u64, u64, u64), u64> = BTreeMap::new();
     let mut leads: BTreeSet<(u64, u64, u64)> = BTreeSet::new();
@@ -197,10 +199,10 @@ pub(super) fn against(
                     continue;
                 };
                 if *store == lost {
-                    if !has.contains(&of) {
-                        heard.push(record.at);
+                    if has.contains(&of) {
+                        continue;
                     }
-                    continue;
+                    heard.push(record.at);
                 }
                 for (range, message) in raft::messages_of(payload) {
                     match message {
