@@ -55654,4 +55654,137 @@ a frame that goes and one that comes (reckoned, not run).
 
 ---
 
-_Next entry: D-329. Add one before implementing anything not covered above._
+## D-329 — An append is cut by its bytes too, and what can never travel in one is refused before it is in a log (RAFT.md §1; ananke#454; after D-072, D-299 and D-301)
+
+**Decided 2027-01-02.**
+
+**What was wrong.** A leader cut an append by the number of its entries, 64, and by nothing else. A message above a
+frame of 16 MiB is never sent, and only a counter moved. So a follower that lacked 64 entries of more than 256 KiB each
+got nothing more: at each heartbeat its leader made the same append again. Where both followers of three lacked them,
+writes were not answered any more. A node with ranges refuses a value above 128 KiB (D-299), so it could not come to
+that there. The server of one group and a host of somebody else have no such bound.
+
+**Decision.**
+- *The cut.* `RaftConfig::max_append_bytes`, 1 MiB. An append ends before the entry that would take it over, and has one
+  entry at least. An entry counts its command and 128 bytes, as in D-301. In a frame it has 21 bytes beside its command,
+  so an append full of commands is shorter than it counts. A configuration counts 128 bytes too and has more: 5,354 from
+  five servers to five others with the longest addresses. 64 entries of such changes are 257 kB, far from a frame.
+- *Why 1 MiB.* Eight appends are on their way to a follower at most. That is 8 MiB for a range, half of a frame that
+  several ranges share, and a quarter of the 32 MiB that a node queues for one receiver (D-072). By the old rule eight
+  appends of the largest writes were 66 MiB. But what one step of a node makes for a receiver goes in one frame, and the
+  receiver has none of it before the last byte. So on a slow link a follower calls an election meanwhile: at 10 Mbit/s a
+  frame of 7.3 MB took 5.9 s, and 3 to 4 elections were won on each of four seeds. With a frame for each message none
+  was, nor at 100 Mbit/s (ananke#549, [53298738479](https://github.com/pchrysostomou/ananke/actions/runs/53298738479)).
+- *The refusal.* `RaftConfig::max_command`, 16 MiB less 1,024 bytes for what stands around a command in its frame. The
+  core refuses a longer one, whether it leads or not, and both servers answer `TooLarge`, which is final. All commands
+  of a client and of the node itself come this way. There is no batch and no transaction yet. A change of voters is
+  refused where its joint entry could be too long, with 1,024 bytes for each server.
+- *What a log has already.* An earlier version may have taken a longer command. It is sent if it fits a frame. If not,
+  the group answers nothing until another server leads, as before: on 2 of 8 seeds no write was answered in 20 s
+  ([53291416605](https://github.com/pchrysostomou/ananke/actions/runs/53291416605)). Now the trace shows it.
+- *At the door* a node now also refuses a split at a key above 4 KiB, and a record of a node whose address has more than
+  512 bytes. That address stands in the joint entry of each change that brings the node in.
+- *Nothing is silent.* A server that makes a message above a frame traces `RaftMessageTooLarge`, a node for the first of
+  a range and a receiver, and the program's log has it as a warning. The invariants' checker of `ananke-raft` takes it
+  for a violation, so each sweep that asks the checker turns red.
+- *A node's frames* are as long as `max_command` and 1,024 bytes, and never longer than its socket sends. So what the
+  core lets into a log fits, and a test can run with short frames.
+
+**A value keeps its bound of 128 KiB.** Nothing of the append hangs on it any more. It is not raised here: what larger
+values cost in a log of 8 MiB and in the memtable no run has shown.
+
+**Turned down.** *An entry cut over several messages:* nothing on the other side puts a message together (D-072). *A
+check in each server alone:* a road into the log that somebody forgets would stay open.
+
+**How it is tested**
+- *Cores alone* (`crates/ananke-raft/tests/append_bytes.rs`), 150 runs on a wire that loses, repeats and mixes up. Each
+  append is a piece of its sender's log, keeps the bound or has one entry, and has as many as fit; in the end all three
+  logs are the same. The leader of before is caught on each run.
+- *One group with the frames of the product* (`crates/ananke-raft/tests/large.rs`). A command of the longest length
+  reaches all three servers and is read back, and one byte more is refused. 90 clients write 300 KiB each while the
+  leader is cut off from both followers for 600 ms: all are answered, and by the leader of before not all, since it
+  makes an append that fits no frame for both (this and the cores:
+  [53227379993](https://github.com/pchrysostomou/ananke/actions/runs/53227379993)).
+- *Three nodes with frames of 256 KiB* (`sim/large.rs`), and all that counts in bytes as much smaller. A tier has 1,000
+  seeds of it at most, for its cost: 2,200 CPU seconds for the one where both followers lack the values. The four rows
+  of the night are weighed on two machines (run 53236981730). On 100 seeds the server that was away had all 80 values at
+  most 2 s after its start, and where both followers lacked them all 200 writes were answered within 4.5 s and had by
+  every server 1.1 s later. Both have 6 s. By the leader of before, on each of 20 seeds, that server still lacked values
+  after 6 s, and not every write was answered
+  ([53233596249](https://github.com/pchrysostomou/ananke/actions/runs/53233596249)). The largest write that a node takes
+  reaches all three and is read back. One byte more is refused, and so are a split at a longer key and a change to 256
+  servers.
+- *Eleven planted faults,* each red at the assertion that is meant for it, beside a green control of its run
+  ([53230288934](https://github.com/pchrysostomou/ananke/actions/runs/53230288934),
+  [53231731571](https://github.com/pchrysostomou/ananke/actions/runs/53231731571),
+  [53235679532](https://github.com/pchrysostomou/ananke/actions/runs/53235679532)). The library and the sweeps `own`,
+  `node`, `raft` and `returning` are green at 100 seeds, in the run of the three nodes.
+
+**No seed moves:** the simulator's 185 older families have the digests of before (run 53236970640).
+
+---
+
+## D-331 — The engine has a bound on its full memtables, and new work asks for room before it gets a number (`crates/ananke-storage/src/engine.rs`, `room.rs`; the engine's half of ananke#456; beside D-021, D-294 and D-301)
+
+**Decided 2027-01-02.**
+
+**What was missing.** A full memtable goes into a queue, and one flusher makes tables of the queue, oldest first. The
+queue had no bound, and nobody waited for the flusher. Where writes come faster than the disk takes tables the queue
+grows for as long as that lasts, and the log with it: to 76 to 78 full memtables in the test below.
+
+**Decision.** `EngineConfig::full_memtables` says how many full memtables may wait, four by default.
+- *Who brings new work awaits `Engine::room`* and then calls `write`, with nothing awaited between. Meanwhile he goes on
+  polling the writes that he has under way, or has dropped them: a write counts until it has its answer.
+- *There is room* while the full memtables, and those that will be full once everything that has a number has come to
+  its memtable, are fewer than that. Without the second part all who are let in at one moment go past the bound
+  together. So on one thread the queue holds `full_memtables` at most, whatever the size of a write, as long as
+  everybody asks and awaits his write.
+- *It does not hold where writes are given up behind their number.* Such a write counts no more, or its room would never
+  come back, and still comes to a memtable with the next one that is awaited. 200 of them, each of which had asked, made
+  22 full ones where three may wait (run 53297935773).
+- *`write` itself never waits.* It gives a record its number at once, and a record with a number must not wait for one
+  that has none: the log writes them in the order of their numbers.
+- *Those who wait stand in a line.* Only the first looks for room. As he goes on he calls the next, who finds the first
+  one's write counted. One who has just come does not overtake them. The first is called whenever there is less that
+  counts: behind a flush, a write that is done, failed or given up, and the end of the engine.
+- *Nobody waits for an engine that makes no table any more.* One that has failed or is replaced lets everybody on, and
+  once it has ended each write gets the error that it ended with (D-294, D-303). A quiesced one (D-044) takes them as
+  before. A retirement calls at its beginning: its flusher begins nothing from then on, and whoever asked can give it up
+  before its end. Until that end a write is still done, in the store that goes.
+- *What does not ask.* The flusher needs nothing that waits for room (D-023). A checkpoint, an install and a range
+  delete do not ask either, so none of them can wait for a flush that waits for them; an install adds the memtable that
+  is being filled to the queue. Any other write that does not ask goes in on top of the bound, so it has to be small.
+- *Why four.* Level 0 is compacted at four tables, and the flusher makes no table meanwhile, so as many memtables may
+  fill during a round as the next one takes in. That is 16 MiB with the program's memtable of 4, beside the one that is
+  being filled, and 256 with the engine's own of 64. A compaction that is too slow holds up the queue as well.
+- *It can be seen.* `EngineFull` says in the trace that the first one begins to wait, and each has one end, with the
+  time: `EngineHasRoom`, or `EngineWaitGivenUp` where the last one gives it up. That is an event of its own because the
+  engine can be full still, and the other one would say that it is not. The program's log has the first as a warning.
+
+**What is open.** No server asks for room yet, so nothing that a node does is different, and a node's memory still has
+no bound. #456 stays open for that. Three texts come with it: SHARD.md gives a node 64 MiB for its memtables, and with
+the engine's defaults it will be up to five times that; SPEC.md 2.3 reads as if everybody asked; RUNNING.md is silent.
+
+**Turned down.** *A wait inside `write`:* the number is given by then. *A bound in bytes:* a memtable has its size, so
+the number says it. *To call everybody after a flush:* all but a few would lie down again, and one who has just come
+could take the place of one who waits. *To slow the writers down by and by:* that needs a measure of the disk.
+
+**How it is tested.** `Sim::slow_writes` makes the writes to the files that a test means take a given time or longer. In
+`crates/ananke-storage/tests/room.rs` eight writers never pause and each write of a table takes 2 ms, 20 seeds a test.
+- At most three full memtables waited, where three may, and all 320 writes had their answer and were there after a loss
+  of power. 308 to 312 had waited, in one stretch, and it is the same over 500 seeds. `Variant::QueueHasNoBound`, the
+  engine as it was, is the pair on the same seeds.
+- While they wait the power goes, the disk refuses a table or a write of the log, another store takes the place of this
+  one, or a copy, an install and a range delete are made. Nobody waits for ever, and nobody is told what is not so.
+- *Mended since the first form, each with its test:* at a bound of one a memtable that is full to the byte, and writes
+  that counted twice; a wait or a retirement that is given up; a write that has failed and that its caller still has.
+- Planted faults, each red at words written before, beside green controls: twelve in runs 53229720304, 53231610709 and
+  53232101428, and seven in runs 53307222773, 53307244321 and 53308591788. One of the seven passed the first form of the
+  log's test, which is another one for that reason.
+
+**No seed moves.** No run of today asks for room, and what a write counts is drawn from nothing and traced nowhere. The
+digests of the 185 older families are the same, 1,850 runs (run 53308592028).
+
+---
+
+_Next entry: D-332. Add one before implementing anything not covered above._

@@ -39,6 +39,12 @@ pub fn encode(user: &[u8], seq: Seq) -> Bytes {
     out.freeze()
 }
 
+/// How long the internal key of `user` is, whatever its number.
+#[must_use]
+pub(crate) fn encoded_len(user: &[u8]) -> usize {
+    user.len() + user.iter().filter(|&&byte| byte == 0).count() + 10
+}
+
 /// The smallest internal key of `user`: what a seek to the start of a range passes.
 #[must_use]
 pub fn lower_bound(user: &[u8]) -> Bytes {

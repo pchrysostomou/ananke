@@ -2223,6 +2223,8 @@ fn swept(schedule: &Schedule, variant: Variant) -> EngineConfig {
     EngineConfig {
         dir: PathBuf::from(DIR),
         memtable_bytes: schedule.memtable_bytes,
+        // The writers of this sweep do not ask for room.
+        full_memtables: 4,
         segment_bytes: schedule.segment_bytes,
         variant,
         // PROPOSED(D-062): the WAL's supersede rule.
@@ -2462,6 +2464,8 @@ fn check_checkpoint(
     let config = EngineConfig {
         dir: checkpoint.dir.clone(),
         memtable_bytes: schedule.memtable_bytes,
+        // The writers of this sweep do not ask for room.
+        full_memtables: 4,
         segment_bytes: schedule.segment_bytes,
         variant: Variant::Correct,
         wal_variant: wal::Variant::Correct,
