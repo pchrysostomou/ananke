@@ -647,6 +647,7 @@ mod tests {
             node: 4,
             address: bytes(address),
             replaces: None,
+            store: None,
         };
         let (half, whole) = (MAX_VALUE_LEN / 2, MAX_VALUE_LEN);
         for largest in [

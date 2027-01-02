@@ -282,9 +282,9 @@ impl<'a, E: Environment> Wire<'a, E> {
         }
     }
 
-    /// A random number, never 0.
+    /// A random number, never 0 and never [`GONE`](super::lists::GONE).
     fn fresh(&self) -> u64 {
-        self.env.rng().next_u64().max(1)
+        self.env.rng().next_u64().clamp(1, super::lists::GONE - 1)
     }
 
     /// The next thing that happens: a minute, a second, a packet or an order.

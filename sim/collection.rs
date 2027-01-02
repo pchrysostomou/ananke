@@ -2454,6 +2454,7 @@ impl Bench {
                 node: n,
                 address,
                 replaces: Some(0),
+                store: None,
             },
         )?;
         added
