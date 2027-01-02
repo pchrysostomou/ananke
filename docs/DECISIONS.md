@@ -55671,7 +55671,7 @@ that there. The server of one group and a host of somebody else have no such bou
 - *Why 1 MiB.* Eight appends are on their way to a follower at most. That is 8 MiB for a range, half of a frame that
   several ranges share, and a quarter of the 32 MiB that a node queues for one receiver (D-072). By the old rule eight
   appends of the largest writes were 66 MiB. At 10 Mbit/s one append needs 0.9 s, less than the shortest election
-  timeout of the program. 64 commands of up to 16,256 bytes count for no more than 1 MiB.
+   timeout of the program.
 - *The refusal.* `RaftConfig::max_command`, 16 MiB less 1,024 bytes for what stands around a command in its frame. The
   core refuses a longer one, whether it leads or not, and both servers answer `TooLarge`, which is final. All commands
   of a client and of the node itself come this way. There is no batch and no transaction yet. A change of voters is
@@ -55680,8 +55680,8 @@ that there. The server of one group and a host of somebody else have no such bou
 - *At the door* a node now also refuses a split at a key above 4 KiB, and a record of a node whose address has more than
   512 bytes. That address stands in the joint entry of each change that brings the node in.
 - *Nothing is silent.* A server that makes a message above a frame traces `RaftMessageTooLarge`, a node for the first of
-  a range and a receiver. The invariants' checker of `ananke-raft` takes it for a violation, so each sweep that asks the
-  checker turns red.
+  a range and a receiver, and the program's log has it as a warning. The invariants' checker of `ananke-raft` takes it
+  for a violation, so each sweep that asks the checker turns red.
 - *A node's frames* are as long as `max_command` and 1,024 bytes, and never longer than its socket sends. So what the
   core lets into a log fits, and a test can run with short frames.
 
@@ -55694,13 +55694,12 @@ check in each server alone:* a road into the log that somebody forgets would sta
 **How it is tested**
 - *Cores alone* (`crates/ananke-raft/tests/append_bytes.rs`), 150 runs on a wire that loses, repeats and mixes up. Each
   append is a piece of its sender's log, keeps the bound or has one entry, and has as many as fit; in the end all three
-  logs are the same. The leader of before is caught on each run
-  ([53227379993](https://github.com/pchrysostomou/ananke/actions/runs/53227379993)).
+  logs are the same. The leader of before is caught on each run.
 - *One group with the frames of the product* (`crates/ananke-raft/tests/large.rs`). A command of the longest length
   reaches all three servers and is read back, and one byte more is refused. 90 clients write 300 KiB each while the
   leader is cut off from both followers for 600 ms: all are answered, and by the leader of before not all, since it
-  makes an append that fits no frame for both
-  ([53227379993](https://github.com/pchrysostomou/ananke/actions/runs/53227379993)).
+  makes an append that fits no frame for both (this and the cores:
+  [53227379993](https://github.com/pchrysostomou/ananke/actions/runs/53227379993)).
 - *Three nodes with frames of 256 KiB* (`sim/large.rs`), and all that counts in bytes as much smaller. On 100 seeds the
   server that was away had all 80 values at most 2 s after its start, and where both followers lacked them all 200
   writes were answered within 4.5 s and had by every server 1.1 s later. Both have 6 s. By the leader of before, on each
@@ -55712,8 +55711,7 @@ check in each server alone:* a road into the log that somebody forgets would sta
   ([53230288934](https://github.com/pchrysostomou/ananke/actions/runs/53230288934),
   [53231731571](https://github.com/pchrysostomou/ananke/actions/runs/53231731571),
   [53235679532](https://github.com/pchrysostomou/ananke/actions/runs/53235679532)). The library and the sweeps `own`,
-  `node`, `raft` and `returning` are green at 100 seeds
-  ([53233596249](https://github.com/pchrysostomou/ananke/actions/runs/53233596249)).
+  `node`, `raft` and `returning` are green at 100 seeds, in the run of the three nodes.
 
 **No seed is meant to move:** nothing draws a random number that did not before.
 
