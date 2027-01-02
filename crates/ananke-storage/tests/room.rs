@@ -164,7 +164,7 @@ fn at_work(config: EngineConfig, seed: u64, writers: u64) -> Writing {
 
 impl Writing {
     /// Goes on until no writer is at work any more.
-    fn to_the_end(&mut self) {
+    fn run_to_the_end(&mut self) {
         let end = self.sim.now() + LONG;
         let writers = self.writers as usize;
         let at_work = |seen: &Seen| writers - seen.through - seen.errors.len();
@@ -181,7 +181,7 @@ impl Writing {
     }
 
     /// Goes on for `time` and then to the next moment at which a writer waits for room.
-    fn to_a_wait(&mut self, time: Duration) {
+    fn run_to_a_wait(&mut self, time: Duration) {
         self.sim.run_for(time);
         while self.seen.lock().unwrap().waits.is_empty() {
             assert_eq!(self.sim.run_steps(1), 1, "no writer ever waited");
@@ -263,7 +263,7 @@ impl Writing {
 fn a_disk_that_is_slower_than_the_writers_makes_them_wait() {
     for seed in 0..SEEDS {
         let mut run = writing(Variant::Correct, seed);
-        run.to_the_end();
+        run.run_to_the_end();
         let most = run.most();
         assert!(
             most <= BOUND,
@@ -289,7 +289,7 @@ fn a_disk_that_is_slower_than_the_writers_makes_them_wait() {
         assert_eq!(all as u64, WRITERS * WRITES, "seed {seed}");
 
         let mut old = writing(Variant::QueueHasNoBound, seed);
-        old.to_the_end();
+        old.run_to_the_end();
         let most_then = old.most();
         println!(
             "seed {seed}: {most} full memtables at most, {waited} writes waited in {began} times, \
@@ -310,7 +310,7 @@ fn a_disk_that_is_slower_than_the_writers_makes_them_wait() {
 fn a_write_that_waits_for_room_leaves_nothing_behind_a_loss_of_power() {
     for seed in 0..SEEDS {
         let mut run = writing(Variant::Correct, seed);
-        run.to_a_wait(Duration::from_millis(5 + 3 * seed));
+        run.run_to_a_wait(Duration::from_millis(5 + 3 * seed));
         {
             let seen = run.seen.lock().unwrap();
             let waited = seen.waits.values().next().is_some();
@@ -333,7 +333,7 @@ fn nobody_waits_for_an_engine_that_has_ended() {
     for (fails, says) in [(true, "the disk refused"), (false, "another store takes")] {
         for seed in 0..SEEDS {
             let mut run = writing(Variant::Correct, seed);
-            run.to_a_wait(Duration::from_millis(5 + 3 * seed));
+            run.run_to_a_wait(Duration::from_millis(5 + 3 * seed));
             if fails {
                 let disk = run.sim.env(run.node);
                 disk.fs()
@@ -343,7 +343,7 @@ fn nobody_waits_for_an_engine_that_has_ended() {
                 let retired = async move { db.retire().await };
                 until_done(&mut run.sim, run.node, "the retirement", retired);
             }
-            run.to_the_end();
+            run.run_to_the_end();
             let seen = run.seen.lock().unwrap();
             assert_eq!(seen.errors.len() as u64, WRITERS, "seed {seed}");
             let same = seen.errors.iter().all(|error| error.starts_with(says));
@@ -383,7 +383,7 @@ fn a_bound_of_one_holds_nobody_back_for_good() {
         let mut store = config(Variant::Correct);
         store.full_memtables = 1;
         let mut run = at_work(store, seed, 3);
-        run.to_the_end();
+        run.run_to_the_end();
         let most = run.most();
         assert_eq!(most, 1, "seed {seed}: as many full memtables waited");
         assert_eq!(
@@ -436,7 +436,7 @@ fn a_memtable_that_is_full_to_the_byte_holds_nobody_back() {
 fn a_copy_an_install_and_a_removal_get_through_while_writers_wait() {
     for seed in 0..SEEDS {
         let mut run = writing(Variant::Correct, seed);
-        run.to_a_wait(Duration::from_millis(5 + 3 * seed));
+        run.run_to_a_wait(Duration::from_millis(5 + 3 * seed));
         let db = run.db.clone();
         let (copied, left) =
             until_done(&mut run.sim, run.node, "the work of the node", async move {
@@ -450,7 +450,7 @@ fn a_copy_an_install_and_a_removal_get_through_while_writers_wait() {
                 (installed.expect("an install").keys, left.len())
             });
         assert_eq!((copied, left), (10, 0), "seed {seed}");
-        run.to_the_end();
+        run.run_to_the_end();
         let most = run.most();
         assert!(
             most <= BOUND + 1,
