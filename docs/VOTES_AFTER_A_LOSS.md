@@ -10,8 +10,17 @@ S is a server, S1 its first store, S2, S3 … those that re-seeds built after ea
 of an entry is (term, index), and places are compared as Raft compares logs.
 
 The proof takes it that S1 says nothing more once S2 is there. After a re-seed that is so, since both
-are on one disk. With `replace` the old disk can still run. That nobody counts it then comes from the
-lists that each node keeps (D-314, D-318, D-319), and not from this proof.
+are on one disk. With `replace` the old disk can still run, and another node hears S1 until it has S2
+on the list on its own disk (D-314). *The loss is then the moment at which the last of the others has
+it there.* From there on nobody hears S1, and S2 gives its first answer only behind that (D-323). So
+whatever S1 said that somebody took was said before the loss, and the fence of S2 is appended after
+it. What a node took from S1 may still count with it later: a leader that writes an entry more slowly
+than S1 did commits it by S1's yes at a time when it hears only S2.
+
+S1's own yes and its own vote are no message, so S1 can still win a term, commit an entry or answer a
+client after the loss. It does so by what others said to it before their own writes. Each such
+majority has one of them in it, so S1 stood, or sent the entry, before the loss. And it hears nothing
+that is said behind those writes, no fence of S2 either.
 
 ## The rule
 
@@ -97,6 +106,57 @@ it stood with, and stood before the loss. This cannot be. The word comes only fr
 appended the fence, in that leader's own term: so in this last case the fence was committed in term
 W. And a store that never had the right half never had one of its right halves either.
 
+**A range that was made after the loss** (D-326). It gets no mark from an install, and its
+placeholder votes, where a replica X of this node held a key of it at a lower generation *after the
+loss*: X was not frozen for a merge, and it has its word and had applied the index that the word
+names, or has no mark. *Then the lost store never had a vote in it.* Call it R. It holds its start
+key as long as it lives, and along the ownership of a key generations strictly rise (SHARD.md §1).
+If R had been there before X held that key, it would have lost it to X, and would have ended. So R
+was made later, out of what X gave away after the state in which X held it here. X gives keys away
+in two ways:
+- *By a split.* Its entry stands in X's log, behind that state.
+- *By a merge.* Its entry stands in the log of X's left neighbour and not in X's. But it is proposed
+  only once X is frozen, and the freeze is an entry in X's log (SHARD.md §6). X was not frozen in
+  that state, so the freeze lies behind it.
+
+So either entry lies behind X's fence, or in the log of an X that was made after the loss itself. An
+entry that was committed before the loss lies before the fence, as above. So the split or the freeze
+came after the loss, and R after that.
+
+*A frozen X shows nothing.* Its log goes on behind the freeze, so its fence and its word can lie
+there too. The merge can then be older than the loss, and so can a split by which the left neighbour
+made R out of X's old keys, and the lost store can have voted in R. Where X had its word before the
+freeze, or was made after the loss itself, it would still be right, and R gets a mark all the same.
+Where node 3 is the only second vote that R can get, R then stands still for good (ananke#536).
+
+An install that takes keys from X writes down which, and X's generation. So this can still be shown
+once X has let go of them. The vote, that note and the end of an older note ask the same one
+question of X (`shown` in `made_after.rs`). For a vote, R's key and generation come from the node's
+replica of the meta range, and while that has no record of R the node is silent. The meta range
+hears of R from whoever led R's parent at the split, from each leader of R, and from each replica of
+R that asks for votes in vain. A record there can have lost its front to another range, and then it
+does not begin at R's start. So it counts only where R never gained a key by a merge: then R has had
+each of its keys since it was made.
+
+The other ways in which a key leaves a range, or a replica leaves this node, by reading:
+- *A freeze that was taken back.* X is freed only once its left neighbour has given that attempt up
+  for good (SHARD.md §6), so no merge took the keys. X shows them again. Its next freeze lies behind.
+- *A replica that was collected and made again.* It has a new store, with a mark or with a proof, and
+  the word names that store. What the old one gave away stays true. The node knows it until that
+  range is made here again or the node starts, and then a range can get a mark.
+- *A node that left the configuration and came back.* A replica that stayed here has its store, its
+  log and its word, and shows what it had applied. One that was collected is the case before.
+- *An install that covers the keys of a neighbour.* It ends that replica as a whole and writes no
+  note of it. The range that took the keys in shows them from there on, by its own word.
+- *The left neighbour has applied the merge here, and X's replica is still there.* X leaves the
+  node's table in the step in which the neighbour's span grows, so it is not asked any more. Until
+  then it is frozen, or its freeze lies ahead of it and so behind its fence.
+- *An X that is the left neighbour itself and has just grown.* It holds the new keys by an entry of
+  its own log that it has applied. It shows them once it has applied what its word names, and what it
+  gives away after that it gives away as above, whether it grew before the fence or behind it.
+- *A split on a node that is no voter there.* The keys go and no note is written, so the right half
+  gets a mark if it comes here later.
+
 ## Each part left out
 
 The first four points are the shortest courses that the test finds on three servers. It plays five
@@ -131,16 +191,22 @@ which the model has not.
 
 ## What is held by reading alone
 
-- *A placeholder* holds nothing of the log. It votes only on an engine that never held the range and
-  that no re-seed built (D-251). Its term and vote stand where the replica has its own, and whoever
-  makes the replica reads them. So it is the first store with an empty log. Without a store it says
-  the number 0 and counts nowhere.
+- *A placeholder* holds nothing of the log. It votes only on an engine that never held the range,
+  and that no re-seed built or that shows that the range was made after the loss (D-251, D-326). Its
+  term and vote stand where the replica has its own, and whoever makes the replica reads them. So it
+  is the first store with an empty log. Without a store it says the number 0 and counts nowhere.
 - *An install* makes the term, the vote, the kept tail, the mark, the word with its index and the
   number durable at once. One that kept the word and lost the tail would break the rule.
 - *A replica that was collected and made again* has a new number and, on a rebuilt engine, the mark.
   The word for the one before does not fit it.
-- *Merges* are in neither the proof nor the model (D-316 has them by reading). That a number is
-  never drawn twice is assumed.
+- *That a range was made after the loss* is searched in small worlds alone. The search asks the code
+  for the comparison of keys and generations, for what a replica and a record of the meta range
+  show, for the parts that an install writes down and for the descriptor of a merge. That all else
+  there is as in the code, and which orders it leaves out, is by reading (the head of
+  `crates/ananke-shard/src/made_after/orders.rs`).
+- *Merges* are in neither the proof of A and B nor the model of the votes (D-316 has them by
+  reading). The search for a range that was made after the loss has them. That a number is never
+  drawn twice is assumed.
 
 ## What rests on what
 
@@ -166,6 +232,17 @@ code's (D-231, D-317). For that change and at that size it allows what the code 
 has no time, no snapshots, splits, merges or placeholders that become replicas, and no more than two
 losses. It has no start without a loss either: by reading that adds nothing, since all but the role
 is on the disk.
+
+*The search for a range that was made after the loss* goes through all orders of splits, freezes,
+merges, installs, words and losses of node 3 on three nodes, and takes the one log of each range as
+given. The whole rule holds in four worlds at each tier (up to 528,082 states: three keys, two
+splits, two merges) and in six more at night (up to 21,276,740, where the two merges can be taken
+back too). Without one of its parts an order is found in which a second store votes where an earlier
+one had a vote: 4 events with a replica that has a mark, 5 without the index in the word, 5 without
+the generation, 8 where a part counts that another store wrote down, 12 with a frozen replica, and
+16 with a record of a range that gained keys. Six shortcuts are compared with a search that has none
+of them, for the whole rule and each broken one: on the smallest world at each tier, and on four
+more at night.
 
 *The real cores* play the shortest courses without the mark, without the fence,
 with the word before the commit, with the word for another store, and with a marked store that
