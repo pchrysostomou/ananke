@@ -46,7 +46,7 @@ use std::collections::BTreeMap;
 
 use super::founding::{Packet, To};
 use super::head::{Head, Here, Is, No, Refused, Take};
-use super::lists::{Places, joined, places, stands, told};
+use super::lists::{self, Places, joined, places, stands, told};
 use super::step::{Action, Configured, End, EngineSays, Own};
 use super::{NodeFile, Order, Peer, Run, Standing, Variant};
 
@@ -79,14 +79,18 @@ pub enum Answer {
 /// packet, and what this can say then goes by `waiting`. With the store itself in it the store is decided on: only
 /// a later one of the same node still speaks against it, and no number of ranges does. Without it, as the book of
 /// [`mod@super::named`] asks, each no can still come.
+///
+/// The head has the counts of the `three` that founded the cluster, by their numbers. A node beyond them is on the list
+/// too, and no count of the head is its.
+// D-327
 #[must_use]
 pub fn asked(
     node: &NodeFile,
+    three: [u64; 3],
     waiting: &Places,
     unsettled: Option<u32>,
     at: &str,
-    head: &Head,
-    take: &Take,
+    (head, take): (&Head, &Take),
     rules: Variant,
 ) -> Answer {
     let ours = node.standing == Standing::Member && node.cluster == head.cluster;
@@ -95,11 +99,11 @@ pub fn asked(
     }
     let file = places(node);
     let mine = joined(&file, waiting);
-    let counts: BTreeMap<u64, u64> = mine
-        .keys()
-        .copied()
-        .zip(head.counts.map(u64::from))
-        .collect();
+    let all = rules == Variant::AllLinesCompared;
+    let numbers = mine.keys().copied().filter(|id| all || three.contains(id));
+    let numbers: Vec<u64> = numbers.collect();
+    let counts = numbers.iter().copied().zip(head.counts.map(u64::from));
+    let counts: BTreeMap<u64, u64> = counts.collect();
     let (Some(&(count, store)), Some(&new)) = (mine.get(&head.node), counts.get(&head.node)) else {
         return Answer::Refuses(No::AnotherList);
     };
@@ -108,10 +112,11 @@ pub fn asked(
     if !has && !higher {
         return Answer::Refuses(No::AnotherStore);
     }
-    let same = |(id, (count, _)): (&u64, &(u64, u64))| {
-        *id == head.node || counts.get(id) == Some(count) || rules == Variant::TakeWithoutCompare
+    let same = |id: &u64| {
+        let count = mine.get(id).map(|(count, _)| count);
+        *id == head.node || counts.get(id) == count || rules == Variant::TakeWithoutCompare
     };
-    if !has && !mine.iter().all(same) {
+    if !has && !numbers.iter().all(same) {
         return Answer::Refuses(No::AnotherList);
     }
     let written = has && file.get(&head.node) == mine.get(&head.node);
@@ -243,6 +248,29 @@ impl Waits {
 /// What a node has heard: the head of an answer, and the answer.
 type Heard = (Head, Here);
 
+/// What `NODE` is to have of the nodes beyond the three, by the answers of both others.
+// D-327
+fn beyond(one: &Here, other: &Here) -> BTreeMap<u64, Peer> {
+    let lines = || {
+        [one, other]
+            .into_iter()
+            .flat_map(|here| here.beyond.iter().flatten())
+    };
+    let peer = |(id, (count, store))| {
+        let mut its = lines().filter(|one| (one.listed.node, one.listed.store) == (id, store));
+        let at = its.find_map(|one| one.at);
+        let peer = Peer {
+            count,
+            store,
+            run: Run::default(),
+            at: at.map_or_else(|| "-".to_owned(), |at| at.to_string()),
+        };
+        (id, peer)
+    };
+    let all = joined(&lists::beyond(one), &lists::beyond(other));
+    all.into_iter().map(peer).collect()
+}
+
 fn is_member(heard: &&Heard) -> bool {
     heard.1.is == Is::Stands(Standing::Member)
 }
@@ -274,6 +302,9 @@ struct Both {
     cluster: u64,
     /// Who of them does not have the store of this node under its count.
     lack: Vec<u64>,
+    /// The lines of `NODE` for the nodes beyond the three.
+    // D-327
+    beyond: BTreeMap<u64, Peer>,
 }
 
 /// The node that gets the place, from the order to where its server runs.
@@ -429,7 +460,8 @@ impl Replacing {
         }
         self.notes(head, here);
         self.refused.remove(&head.node);
-        self.heard.insert((head.node, head.store), (*head, *here));
+        let heard = (*head, here.clone());
+        self.heard.insert((head.node, head.store), heard);
         match self.fits() {
             Ok(both) if self.takes => self.takes_on(&both, fresh),
             Ok(both) => self.draws(both.list, both.cluster, fresh),
@@ -561,6 +593,7 @@ impl Replacing {
                 list,
                 cluster,
                 lack,
+                beyond: beyond(&one.1, &other.1),
             });
         }
         Err(why)
@@ -626,6 +659,8 @@ impl Replacing {
         }
         let store = node.store;
         (node.standing, node.rebuilt) = (Standing::Member, true);
+        // D-327: whoever comes later has on file whom the others have there, so nobody tells it of an older store.
+        node.peers.extend(both.beyond.clone());
         let mut actions = vec![
             Action::MarkLost(store),
             Action::Write(node.clone()),
@@ -648,10 +683,11 @@ impl Replacing {
         if !self.others().contains(&head.node) {
             return;
         }
-        let mine = places(node).into_values().map(|(count, _)| count);
-        let newer = mine
-            .zip(head.counts)
-            .any(|(have, there)| u64::from(there) > have);
+        // D-327: the head has the counts of the three alone, and `NODE` can have more lines.
+        let mine = places(node);
+        let three = mine.iter().filter(|(id, _)| self.is.three.contains(id));
+        let mut both = three.zip(head.counts);
+        let newer = both.any(|((_, (have, _)), there)| u64::from(there) > *have);
         match no.why {
             No::AnotherStore => self.back(Some(head.node)),
             No::AnotherList if newer => self.back(None),
