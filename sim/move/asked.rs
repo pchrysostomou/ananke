@@ -343,6 +343,7 @@ fn viewed(
         address: server_addr(node),
         draining: false,
         changes: 1,
+        store: None,
     };
     let nodes = (1..=INCOMING).map(|node| (ServerId(node), record(node)));
     let answers = last

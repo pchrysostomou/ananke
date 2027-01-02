@@ -201,6 +201,8 @@ workload (Raft log + MVCC versions) is write-heavy.
   The order of a flush is table, sync of the log through the table's last record,
   manifest (D-266).
 - Immutable memtables kept until flush completes; reads consult them.
+- At most `full_memtables` (default 4) of them wait for the flush. Whoever brings new work asks for room first and
+  waits for it (D-331).
 
 ### 2.4 SSTable
 
