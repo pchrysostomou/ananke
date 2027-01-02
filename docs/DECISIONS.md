@@ -55572,9 +55572,9 @@ and comes back. Then R has to go on.
 - The last step has 200 election timeouts, and 1,000 where a round trip can take as long as one: 899 and 101 of the
   1,000 seeds. A node that hears 300 timeouts late where R begins is red on 94 of 100, and with 1,000 for all on none
   (runs 53202393185 and 53204092057).
-- R stands still on each seed that comes to it with `YoungRangeMarked`, the node before, and on 79 of 150 with
-  `LeaderlessRangeUntold`, where only a leader tells. `MarkedReplicaProves` (X has a mark) votes too early on 93 of 150,
-  `WordProvesAtOnce` (X has not applied enough) on 2. A broken node runs 150 seeds in every tier. The courses merge
+- R stands still on each seed that comes to it with `YoungRangeMarked`, the node before, and on 77 of 150 with
+  `LeaderlessRangeUntold`, where only a leader tells. `MarkedReplicaProves` (X has a mark) votes too early on 87 of 150,
+  `WordProvesAtOnce` (X has not applied enough) on 3. A broken node runs 150 seeds in every tier. The courses merge
   nothing, so none comes to `ProofAtAnyGeneration` (R was merged away before the loss) or `FrozenReplicaProves` (this
   node until a review). The library asks the node for its vote and the mark of an install: these four and the node
   before are wrong in both, the right one in neither.

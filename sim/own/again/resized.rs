@@ -325,8 +325,8 @@ impl Seen {
     }
 
     /// The ranges that there are. Those that the cluster is founded with count before they have had a leader. On eight of
-    /// 20,000 runs one of them got its first leader only after the first loss, and as long as only ranges that had had one
-    /// counted, a run went on there without the votes of the rebuilt node in it (run 53234065773).
+    /// 20,000 runs one of them got its first leader only when the rebuilt node had its word in all the others. As long as
+    /// only ranges that had had a leader counted, such a run went on without that node's vote there (run 53234065773).
     fn ranges(&self) -> BTreeSet<u64> {
         let founded = [ROOT_RANGE.get(), META_RANGE.get(), FIRST_USER_RANGE];
         let all = founded.iter().chain(self.leaders.keys());

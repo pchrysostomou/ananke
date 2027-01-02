@@ -85,8 +85,9 @@ impl Stage {
     }
 
     /// Has each range led by the node that `wanted` names for it, if it names one. Whoever leads one besides goes down for
-    /// a moment until it is so. The network is fast as long as that takes: where a round trip can take longer than an
-    /// election timeout the leaders change by themselves, and on three of 10,000 seeds 300 rounds were too few for the two
+    /// a moment until it is so. The network is fast as long as that takes. A round leaves a leader up for three election
+    /// timeouts, and where a round trip can take longer than one that is too short for a node that is behind to get what
+    /// it lacks. Until it has it nobody votes for it. So on three of 10,000 seeds 300 rounds did not bring the two leaders
     /// that [`Course::Untold`] names (run 53234065773).
     fn has_them_lead(
         &mut self,
