@@ -56,7 +56,8 @@ story of each phase in its [devlog](docs/devlog).
   `SplitRefusal::TooLarge`, before it is in the log: a command above 16 MiB less 1,024 bytes by the server of one group too,
   and by a node also a split at a key above 4 KiB and a node whose address has more than 512 bytes. A program of your own
   that names each field of `RaftConfig` or each `Output` needs the new ones: `max_append_bytes`, `max_command` and
-  `Output::TooLarge`.
+  `Output::TooLarge`. One thing is as before: an entry that an earlier release let into a log, and that fits no frame alone,
+  stops its group until another server leads.
 - **A node with ranges refuses a read while as many of that range wait as its setting `reads_outstanding` allows.** The
   answer is `NotLeader` without a hint: ask again later. Up to 0.4.0 it kept each of them, however many they were, and
   said in its trace that it had failed ([#448](https://github.com/pchrysostomou/ananke/issues/448), D-295). So look at your

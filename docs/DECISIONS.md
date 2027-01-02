@@ -55667,8 +55667,8 @@ that there. The server of one group and a host of somebody else have no such bou
 **Decision.**
 - *The cut.* `RaftConfig::max_append_bytes`, 1 MiB. An append ends before the entry that would take it over, and has one
   entry at least. An entry counts its command and 128 bytes, as in D-301. In a frame it has 21 bytes beside its command,
-  so an append full of commands is shorter than it counts. A configuration counts 128 bytes too and has 3 kB at most,
-  which 64 of them do not make long.
+  so an append full of commands is shorter than it counts. A configuration counts 128 bytes too and has more: 5,354 from
+  five servers to five others with the longest addresses. 64 entries of such changes are 257 kB, far from a frame.
 - *Why 1 MiB.* Eight appends are on their way to a follower at most. That is 8 MiB for a range, half of a frame that
   several ranges share, and a quarter of the 32 MiB that a node queues for one receiver (D-072). By the old rule eight
   appends of the largest writes were 66 MiB. But what one step of a node makes for a receiver goes in one frame, and the
@@ -55706,10 +55706,11 @@ check in each server alone:* a road into the log that somebody forgets would sta
   makes an append that fits no frame for both (this and the cores:
   [53227379993](https://github.com/pchrysostomou/ananke/actions/runs/53227379993)).
 - *Three nodes with frames of 256 KiB* (`sim/large.rs`), and all that counts in bytes as much smaller. A tier has 1,000
-  seeds of it at most, for its cost: 2,200 CPU seconds for the one where both followers lack the values. On 100 seeds
-  the server that was away had all 80 values at most 2 s after its start, and where both followers lacked them all 200
-  writes were answered within 4.5 s and had by every server 1.1 s later. Both have 6 s. By the leader of before, on each
-  of 20 seeds, that server still lacked values after 6 s, and not every write was answered
+  seeds of it at most, for its cost: 2,200 CPU seconds for the one where both followers lack the values. The four rows
+  of the night are weighed on two machines (run 53236981730). On 100 seeds the server that was away had all 80 values at
+  most 2 s after its start, and where both followers lacked them all 200 writes were answered within 4.5 s and had by
+  every server 1.1 s later. Both have 6 s. By the leader of before, on each of 20 seeds, that server still lacked values
+  after 6 s, and not every write was answered
   ([53233596249](https://github.com/pchrysostomou/ananke/actions/runs/53233596249)). The largest write that a node takes
   reaches all three and is read back. One byte more is refused, and so are a split at a longer key and a change to 256
   servers.
