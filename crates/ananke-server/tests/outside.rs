@@ -272,6 +272,8 @@ impl Hand<'_> {
         let mut at = self.now();
         let alone = since.map(|since| (since, at));
         if fault.stops {
+            // It ended by itself before the others were killed. `kills` has written down how, and nobody is there to stop.
+            self.nodes[node].running.as_ref()?;
             // The connections stand before the node does, in both directions.
             direct.ask(KEYS, Asked::DescribeRange).await;
             direct.hear(self.now() + Duration::from_millis(100)).await;

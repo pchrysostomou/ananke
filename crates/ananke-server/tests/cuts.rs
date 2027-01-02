@@ -100,14 +100,16 @@ impl Plan {
         for kind in 0..10 {
             let drawn = [Way::Silent, Way::Closed][draws.below(2)];
             let (whom, way, least, most) = match kind {
-                // Longer than GOES_ON, so that the two others have to go on without it.
+                // This one and the one in which it hears nobody last longer than GOES_ON, so the two others have to go
+                // on before the end. A write after the end would count as well.
                 0 => (Whom::Alone, Way::Silent, 11_000, 13_000),
                 1 => (Whom::Alone, Way::Closed, 2_500, 5_000),
                 2 => (Whom::Alone, drawn, 1_500, 3_000),
                 3 | 4 => (Whom::Alone, drawn, 3_000, 6_000),
                 5 => (Whom::Apart, drawn, 3_000, 6_000),
                 6 => (Whom::Unheard, drawn, 3_000, 6_000),
-                7 => (Whom::Deaf, drawn, 3_000, 6_000),
+                // The others hear the old leader all the time, so it has to give the lead up by itself.
+                7 => (Whom::Deaf, drawn, 11_000, 13_000),
                 8 => (Whom::Alone, Way::Closed, 200, 1_900),
                 _ => {
                     let late = draws.millis(50, 1_500);
