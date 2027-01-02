@@ -459,3 +459,152 @@ fn both_others_hear_a_second_store_at_an_address_that_only_its_own_file_has() {
         );
     }
 }
+
+/// All power goes, and two nodes beyond the three come back alone, one of them at another address. They hold a majority of
+/// a range, and range 0 has none. Each finds the other by the line in its own `NODE`, and the three hear the one that moved.
+// D-327
+#[test]
+fn two_nodes_beyond_the_three_lead_their_range_while_range_0_has_nobody() {
+    let before = Reply::Outcome(Outcome::Value(Some(Bytes::from_static(b"before"))));
+    let (failed, all, first) = failing(seeds(), |seed| {
+        let ran = names::beyond::alone(seed, Variant::Correct);
+        match ran.led {
+            None => Err(format!(
+                "seed {seed}: the range on 3, 4 and 5 finds no leader"
+            )),
+            Some(_) if ran.read.as_ref() == Some(&before) && ran.heard == [1, 2, 3] => Ok(()),
+            Some(_) => Err(format!("seed {seed}: {ran:?}")),
+        }
+    });
+    assert_eq!(
+        failed, 0,
+        "the right node, {failed} of {all} seeds: {first}"
+    );
+    let (caught, all, first) = failing(seeds().min(BROKEN), |seed| {
+        match names::beyond::alone(seed, Variant::BeyondNotKept).led {
+            None => Err("the range on 3, 4 and 5 finds no leader".to_owned()),
+            Some(_) => Ok(()),
+        }
+    });
+    println!("lines in memory alone: on {caught} of {all} seeds {first}");
+    assert_eq!(caught, all, "the broken nodes do not find each other");
+}
+
+/// Two stores have the number of a node beyond the three. Under one count the others hear the first one alone, and under a
+/// higher one they go over to the second once, and the first one ends. The broken node hears both, in turn.
+// D-327
+#[test]
+fn of_two_stores_of_a_node_beyond_the_three_one_is_heard() {
+    let (old, done) = (names::beyond::first_store(4), Reply::Outcome(Outcome::Done));
+    // Whether a node hears the first store again after the second one.
+    let in_turn = |ran: &names::beyond::TwoStores| {
+        let back = |(node, stores): (&u64, &Vec<u64>)| stores[1..].contains(&old).then_some(*node);
+        ran.heard.iter().find_map(back)
+    };
+    let (failed, all, first) = failing(seeds(), |seed| {
+        let twin = names::beyond::two_stores(seed, Variant::Correct, 1);
+        let ran = names::beyond::two_stores(seed, Variant::Correct, 2);
+        if let Some(node) = in_turn(&twin).or_else(|| in_turn(&ran)) {
+            let words = "hears two stores of node 4 in turn";
+            return Err(format!("seed {seed}: node {node} {words}"));
+        }
+        if !twin.heard.is_empty() || twin.ended.is_some() || twin.wrote != done {
+            return Err(format!("seed {seed}: under one count: {twin:?}"));
+        }
+        let over = ran
+            .heard
+            .values()
+            .all(|stores| stores.len() == 1 && *stores != [old]);
+        let right = ran.heard.keys().eq(&[1, 2, 3, 5]) && over && ran.ended.is_some();
+        if right && ran.wrote == done {
+            return Ok(());
+        }
+        Err(format!("seed {seed}: under a higher count: {ran:?}"))
+    });
+    assert_eq!(
+        failed, 0,
+        "the right node, {failed} of {all} seeds: {first}"
+    );
+    let (caught, all, first) = failing(seeds().min(BROKEN), |seed| {
+        let ran = names::beyond::two_stores(seed, Variant::BeyondByLastAnswer, 1);
+        in_turn(&ran).map_or(Ok(()), |node| {
+            Err(format!("node {node} hears two stores of node 4 in turn"))
+        })
+    });
+    println!("a store by its last answer: on {caught} of {all} seeds {first}");
+    assert_eq!(caught, all, "the broken nodes hear both");
+}
+
+/// A lost disk of one of the three is replaced as before where the others have a fourth node on file, and the new store
+/// has that node's line from the first `NODE` on that says `member`.
+// D-327
+#[test]
+fn one_of_the_three_is_replaced_beside_a_fourth_node() {
+    let (failed, all, first) = failing(
+        seeds(),
+        |seed| match names::beyond::replaced_beside_a_fourth(seed, Variant::Correct) {
+            Some((_, known)) if known == [1, 2, 3, 4] => Ok(()),
+            Some((after, known)) => Err(format!("seed {seed}: after {after} s it knows {known:?}")),
+            None => Err(format!("seed {seed}: node 3 has no place after a minute")),
+        },
+    );
+    assert_eq!(
+        failed, 0,
+        "the right node, {failed} of {all} seeds: {first}"
+    );
+    let (caught, all, first) =
+        failing(
+            seeds().min(BROKEN),
+            |seed| match names::beyond::replaced_beside_a_fourth(seed, Variant::AllLinesCompared) {
+                None => Err("node 3 has no place after a minute".to_owned()),
+                Some(_) => Ok(()),
+            },
+        );
+    println!("every line beside three counts: on {caught} of {all} seeds {first}");
+    assert_eq!(caught, all, "the broken nodes refuse for good");
+}
+
+/// Node 2 alone has taken a second store of node 3, and has been replaced since. Node 4 hears of that store from it. So
+/// nobody else gets it: the old node 3 runs on, and nodes 3 and 4 hear each other. Of the broken nodes the first one
+/// carries the store to the others, and the second one keeps it for itself.
+// D-327
+#[test]
+fn a_store_that_the_three_refuse_comes_to_nobody_by_a_node_beyond() {
+    let old = names::beyond::first_store;
+    let (failed, all, first) = failing(seeds(), |seed| {
+        let ran = names::beyond::refused(seed, Variant::Correct);
+        if let Some(why) = ran.ended {
+            return Err(format!("seed {seed}: the old node 3 ends: {why}"));
+        }
+        if !ran.commits {
+            return Err(format!("seed {seed}: node 4 hears nobody"));
+        }
+        let three = [1, 2, 3].map(|id| ran.hears.get(&id).map(|store| *store == old(id)));
+        let done = ran.wrote == Some(Reply::Outcome(Outcome::Done));
+        if three == [Some(true), Some(false), Some(true)] && done {
+            return Ok(());
+        }
+        Err(format!("seed {seed}: {ran:?}"))
+    });
+    assert_eq!(
+        failed, 0,
+        "the right node, {failed} of {all} seeds: {first}"
+    );
+    // Both broken nodes show that node 4 is given that store: up to its answer a seed runs as with the right one.
+    let (caught, all, first) = failing(seeds().min(BROKEN), |seed| {
+        match names::beyond::refused(seed, Variant::BeyondSpeaksForTheThree).ended {
+            Some(why) => Err(format!("the old node 3 ends: {why}")),
+            None => Ok(()),
+        }
+    });
+    println!("a node beyond speaks for the three: on {caught} of {all} seeds {first}");
+    assert_eq!(caught, all, "the old node 3 ends by the word of node 4");
+    let (caught, all, first) = failing(seeds().min(BROKEN), |seed| {
+        match names::beyond::refused(seed, Variant::BeyondGoesByOne).commits {
+            false => Err("node 4 hears nobody".to_owned()),
+            true => Ok(()),
+        }
+    });
+    println!("a node beyond goes by one of the three: on {caught} of {all} seeds {first}");
+    assert_eq!(caught, all, "node 4 has a store that nobody else has");
+}

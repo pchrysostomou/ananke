@@ -62,6 +62,7 @@ fn says(node: u64, question: u64, is: Is, fresh: u64) -> Event {
         founding: IS.founding,
         unsettled: Some(0),
         list,
+        beyond: Some(Vec::new()),
     };
     Event::Answer(head, here, fresh)
 }

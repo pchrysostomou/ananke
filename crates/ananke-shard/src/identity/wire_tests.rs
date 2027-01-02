@@ -294,6 +294,7 @@ async fn reads<E: Environment>(env: E, rules: Variant, read: Arc<Mutex<Vec<bool>
                 store: 100 + node,
                 heard: None,
             }),
+            beyond: Some(Vec::new()),
         };
         let head = Head {
             kind: Kind::Here,

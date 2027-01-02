@@ -15,7 +15,8 @@ use std::time::Duration;
 
 use ananke_env::{Clock, Environment, RealEnv};
 use ananke_raft::store::mark_store_lost;
-use ananke_shard::identity::Run;
+use ananke_server::file;
+use ananke_shard::identity::{Disk, Failure, Peer, Run, Variant};
 use ananke_shard::system::META_RANGE;
 use kept::{Cluster, NO_VALUE, NOT_DONE, begin, client, end};
 use support::{
@@ -452,6 +453,112 @@ fn a_store_that_was_replaced_ends_at_each_start_and_the_two_others_go_on() {
     assert_eq!(keep(&cluster), kept, "what the two others keep");
     cluster.put("after", 3);
     cluster.read_all(&[1, 2]);
+}
+
+/// The disk of a node 4, in the directory `name` beside those of the three: its file has their `[cluster]`, its own number
+/// and the address `at`. Its engine has nothing, and its `NODE` the lines of the three and its own, for the store `store`.
+/// No command makes one yet.
+// D-327
+fn fourth(cluster: &Cluster, name: &str, at: SocketAddr, store: u64) -> Node {
+    let one = &cluster.nodes[0];
+    one.shell(".", &format!("mkdir -p '../{name}/data'"));
+    let dir = one.dir.with_file_name(name);
+    let mut text = read(&one.dir.join("node.toml"));
+    let data = |dir: &std::path::Path| format!("data = {:?}", dir.join("data"));
+    let listens = format!("id = 4\nlisten = {:?}\n", at.to_string());
+    let own = [
+        ("id = 1\n".to_owned(), listens),
+        (data(&one.dir), data(&dir)),
+    ];
+    for (theirs, own) in own {
+        assert_eq!(text.matches(&theirs).count(), 1, "{theirs} in {text}");
+        text = text.replace(&theirs, &own);
+    }
+    write(&dir.join("node.toml"), text.clone());
+    let config = file::read(&text).expect("a file").settings.server_config();
+    let config = config.expect("a configuration");
+    let mut node = one.is();
+    let own = Peer {
+        count: 1,
+        store,
+        run: Run::default(),
+        at: at.to_string(),
+    };
+    node.peers.retain(|id, _| *id <= 3);
+    node.peers.insert(4, own);
+    (node.node, node.store, node.count, node.run) = (4, store, 1, Run::default());
+    let made: Result<(), Failure> = RealEnv::run(|env| async move {
+        let disk = Disk::new(env, config.engine, None, Variant::Correct);
+        disk.make_engine(None, store).await?;
+        disk.write(None, &node).await
+    });
+    made.expect("the disk takes it");
+    let (running, addr) = (None, at);
+    Node { running, dir, addr }
+}
+
+/// Each of the three gets a line for node 4 by that node's own word, and has it at another port once it has moved. A second
+/// machine with that number and another store does not get the line. And once the list of one of them has a newer store
+/// for that number, node 4 ends at its start and says so.
+// D-327
+#[test]
+fn a_fourth_node_has_one_store_on_file_may_move_and_ends_once_it_is_replaced() {
+    let mut cluster = Cluster::new("");
+    cluster.put("before", 3);
+    let (ports, _lock) = addresses();
+    let (own, other) = (0x4a01_77c3_0b5e_91d2, 0x6c2f_e0a9_15d8_3b47);
+    let lines = |cluster: &Cluster| -> Vec<Option<(u64, u64, String)>> {
+        let line = |node: &Node| {
+            let peers = node.is().peers;
+            peers
+                .get(&4)
+                .map(|four| (four.count, four.store, four.at.clone()))
+        };
+        cluster.nodes.iter().map(line).collect()
+    };
+    let all = |at: SocketAddr| vec![Some((1, own, at.to_string())); 3];
+    assert_eq!(lines(&cluster), [None, None, None]);
+    let mut four = fourth(&cluster, "four", ports[0], own);
+    four.running = Some(start(&four.dir));
+    wait("each of the three has node 4", || {
+        lines(&cluster) == all(ports[0])
+    });
+    let mut twin = fourth(&cluster, "twin", ports[2], other);
+    twin.running = Some(start(&twin.dir));
+    RealEnv::run(|env| async move { env.clock().sleep(Duration::from_secs(5)).await });
+    assert_eq!(
+        lines(&cluster),
+        all(ports[0]),
+        "the first store has the number"
+    );
+    (twin.running, four.running) = (None, None);
+
+    let file = four.dir.join("node.toml");
+    let text = read(&file).replace(&ports[0].to_string(), &ports[1].to_string());
+    write(&file, text);
+    four.running = Some(start(&four.dir));
+    wait("each of the three has node 4 at its new port", || {
+        lines(&cluster) == all(ports[1])
+    });
+    cluster.put("while", 3);
+
+    four.running = None;
+    let one = &mut cluster.nodes[0];
+    one.running = None;
+    let mut next = one.is();
+    let line = next.peers.get_mut(&4).expect("it is on file");
+    (line.count, line.store, line.run) = (2, other, Run::default());
+    let text = String::from_utf8(next.encode()).expect("a text");
+    write(&one.dir.join("data/NODE"), text);
+    one.running = Some(start(&one.dir));
+    let code = end_of("node 4", &mut start(&four.dir));
+    let log = four.log();
+    let last = log.lines().last().unwrap_or_default();
+    assert_eq!(code, Some(16), "{last}");
+    let words = "another disk has taken the place of this one as node 4 (count 2)";
+    assert!(last.contains(words), "{last}");
+    cluster.put("after", 3);
+    cluster.read_all(&[1, 2, 3]);
 }
 
 /// ananke#43: node 1 may not make a file in its data directory any more while it runs. Node 2 starts again, which

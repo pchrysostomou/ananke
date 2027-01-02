@@ -127,6 +127,8 @@ pub struct MoveDriver<E: Environment> {
     env: E,
     socket: Named<E>,
     roots: BTreeMap<ServerId, SocketAddr>,
+    /// Where nodes are that range 0 has only by their names ([`Self::with_places`]).
+    places: BTreeMap<ServerId, SocketAddr>,
     client: u64,
     seq: u64,
     timeout: Duration,
@@ -184,11 +186,21 @@ impl<E: Environment> MoveDriver<E> {
             env,
             socket,
             roots,
+            places: BTreeMap::new(),
             client,
             seq: 0,
             timeout,
             variants: RangeVariants::correct(),
         })
+    }
+
+    /// The driver with the address of each node beyond the root voters. Where the nodes know who they
+    /// are, range 0 has the name of each, and only a node turns a name into a place.
+    // D-327
+    #[must_use]
+    pub fn with_places(mut self, places: BTreeMap<ServerId, SocketAddr>) -> Self {
+        self.places = places;
+        self
     }
 
     /// The driver with the range layer's known bugs `variants`, for a test: it reads
@@ -348,10 +360,10 @@ impl<E: Environment> MoveDriver<E> {
             .transpose()
     }
 
-    /// Where server `id` is: the operator knows the root voters, and the root registered the
-    /// others.
+    /// Where server `id` is: the operator knows the root voters and its own places, and the root
+    /// registered the others.
     async fn address(&mut self, id: ServerId) -> io::Result<Option<SocketAddr>> {
-        if let Some(addr) = self.roots.get(&id) {
+        if let Some(addr) = self.roots.get(&id).or_else(|| self.places.get(&id)) {
             return Ok(Some(*addr));
         }
         Ok(self.lookup(id).await?.map(|record| record.address))
@@ -431,9 +443,10 @@ impl<E: Environment> MoveDriver<E> {
         if target.draining {
             return Ok(MoveStart::Ineligible);
         }
+        let there = self.places.get(&to).copied().unwrap_or(target.address);
         let probed = self
             .read(
-                &BTreeSet::from([target.address]),
+                &BTreeSet::from([there]),
                 range,
                 generation,
                 Command::ProbeReplica,
@@ -482,7 +495,7 @@ impl<E: Environment> MoveDriver<E> {
         };
         self.send(&BTreeSet::from([leader]), range, generation, command)
             .await?;
-        endpoints.insert(target.address);
+        endpoints.insert(there);
         let mut attempt = MoveAttempt {
             range,
             generation,

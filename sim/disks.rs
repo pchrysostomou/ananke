@@ -40,6 +40,7 @@ use ananke_env::{Clock, Environment, Instant, Network, NodeId, RebalancePhase, T
 use ananke_raft::ServerId;
 use ananke_raft::core::Variants;
 use ananke_raft::invariants::election_safety;
+use ananke_shard::identity::named::name;
 use ananke_shard::identity::{Named, Variant};
 use ananke_shard::movement::{self, MoveDriver, MoveStart};
 use ananke_shard::range_variant::RangeVariants;
@@ -281,12 +282,21 @@ async fn moves_beyond<E: Environment>(env: E, range: u64, knows: Knows) -> io::R
     let roots = (1..=NODES).map(|id| (ServerId(id), raft::server_addr(id)));
     let at = raft::admin_addr(1);
     let (own, roots) = (env.clone(), roots.collect());
-    let mut driver = match knows {
-        Knows::Nothing => MoveDriver::bind(own, at, OPERATOR, roots, ANSWER).await?,
-        Knows::Itself(_) => MoveDriver::bind_named(own, at, OPERATOR, roots, ANSWER).await?,
-    };
     let (from, to) = (ServerId(NODES), ServerId(BEYOND));
-    while !driver.register_node(to, raft::server_addr(BEYOND)).await? {}
+    let there = raft::server_addr(BEYOND);
+    // D-327: among nodes that know who they are, range 0 holds the name of each. No packet of
+    // theirs goes to an address, and the operator itself has to know where node 4 is.
+    let (mut driver, on_record) = match knows {
+        Knows::Nothing => {
+            let driver = MoveDriver::bind(own, at, OPERATOR, roots, ANSWER).await?;
+            (driver, there)
+        }
+        Knows::Itself(_) => {
+            let driver = MoveDriver::bind_named(own, at, OPERATOR, roots, ANSWER).await?;
+            (driver.with_places([(to, there)].into()), name(to))
+        }
+    };
+    while !driver.register_node(to, on_record).await? {}
     let hosted = ranges::ranges();
     let first = hosted.iter().find(|held| held.id.0 == range);
     let key = first.expect("a user range").start.clone();

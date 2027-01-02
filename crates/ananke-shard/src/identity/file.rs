@@ -133,8 +133,9 @@ pub struct NodeFile {
     pub rebuilt: bool,
     /// The digest of the cluster's part of the configuration that it was made with.
     pub founding: u32,
-    /// Every node that this one knows, itself too. The counts and the stores of the first three are
-    /// *the list*.
+    /// Every node that this one knows, itself too. The counts and the stores of the three that founded the cluster
+    /// are *the list*, and each of the others counts only by the store on its line here as well.
+    // D-327
     pub peers: BTreeMap<u64, Peer>,
     /// The clusters that this node had begun to found and has given up.
     pub gave_up: Vec<u64>,
