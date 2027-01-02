@@ -55656,21 +55656,21 @@ a frame that goes and one that comes (reckoned, not run).
 
 ## D-330 — Range 0 has on record which disk a number has, and gives a number to one disk alone
 
-**Decided 2027-01-02** as the first part of the second piece of `add`, in the program that runs real nodes (D-292, D-327,
-#43, #459). The command and its steps come behind it.
+**Decided 2027-01-02** as the first part of the second piece of `add`, in the program that runs real nodes (D-292,
+D-327, #43, #459). The command and its steps come behind it.
 
 **Question.** Two machines can say that they are node 4. Who says which one is? Range 0 compared an address and whether
 the node is to go, and no store, so it told both "done".
 
 **Decided** (`registry.rs`; SHARD.md §2).
-- *The record names the store, and how many the number has had:* `NAME CHANGES store STORE count COUNT`, behind `draining`
-  as before. `AddNode` carries both under a new tag, 27.
+- *The record names the store, and how many the number has had:* `NAME CHANGES store STORE count COUNT`, behind
+  `draining` as before. `AddNode` carries both under a new tag, 27.
 - *One compared write.* A store goes on record where the number has no record at all, with the count 1 and by the node's
-  name. The same store hears the record as its answer, so the order can come twice. Another one is refused, also where the
-  record names no store. An old copy of an order is refused by the count of the changes, as before (D-277).
+  name. The same store hears the record as its answer, so the order can come twice. Another one is refused, also where
+  the record names no store. An old copy of an order is refused by the count of the changes, as before (D-277).
 - *Three rules for what a record holds from now on.* None is deleted, and no number given twice. The store
-  `ffffffffffffffff` means gone for good: no node draws it, and no order takes such a record back. An `AddNode` that takes
-  `draining` back names the store on record: it brings back a node, never a disk.
+  `ffffffffffffffff` means gone for good: no node draws it, and no order takes such a record back. An `AddNode` that
+  takes `draining` back names the store on record: it brings back a node, never a disk.
 - *Without a store nothing changes.* The command and the record have the bytes of before. A cluster whose nodes have no
   identity names none, and neither does one that never adds a node.
 - *An older program reads no record that names a store.* It skips the entry that brings it, so its data differs, and an
@@ -55678,17 +55678,31 @@ the node is to go, and no store, so it told both "done".
   version. `Here` says it: only an older one leaves out the lines beyond the three (D-327). RELEASES.md names the order.
 
 **Turned down.**
-- *A command of its own for the store.* Each place that tells an `AddNode` from other commands would need it beside that.
+- *A command of its own for the store.* Each place that tells an `AddNode` from other commands would need it beside
+  that.
 - *Range 0 refuses an `AddNode` without a store.* It cannot know whether the nodes have an identity, and all of its
   replicas have to come to the same answer.
 
 **What was found on the way.** In the first form an order that named `ffffffffffffffff` itself took back the record of a
 node that is gone for good. The test that was written before it was red there.
 
-RUNS
+**Tested.**
+- *The rules,* on an engine with the first state of a cluster (`registry.rs`): ten orders one after the other, with a
+  second machine, a removal and late copies among them, and what may be a first record. `StoreNotCompared` is range 0 as
+  it was: it gives the second machine the record of the first as its answer. `ReplacesIgnored` gives the number to
+  whoever comes last. Both are caught there.
+- *An older program:* the test holds its reader as it was. That one reads each record without a store as this version
+  does, and none with one. The bytes of the command are written out.
+- *In place of the right code,* each red at the words written down before, beside a green control of the same run: both
+  broken nodes, `draining` taken back without a store, and the count and the store swapped (run 53229041408); a record
+  taken back that is gone for good, and a record without a store that says its count (run 53233606440).
+- *Beside it* (run 53230232623): all tests of `ranges`, `names` on 100 seeds, and the libraries of ananke-raft,
+  ananke-shard and ananke-server.
 
 **Left open.**
 - Nothing writes such a record yet. The command does, and the node that comes has to ask the three first.
 - `replace` of a node beyond the three writes the next count with a new store. Range 0 refuses that until then.
+
+---
 
 _Next entry: D-331. Add one before implementing anything not covered above._
