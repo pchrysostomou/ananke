@@ -246,6 +246,8 @@ beyond the three. The lines travel in the answer `Here` to an open question: the
 list, and behind it each node beyond them, with its place. Of two lines for one number the higher
 count wins, and a number without a line gets the one that is told. It is on the disk before it
 counts. So two nodes beyond the three need nobody to find each other after a loss of all power.
+Only the three speak for the three. A node beyond them takes their list once two of them have given
+it alike, and its own answers bring nobody a store of theirs.
 Who sends to a name whose line or place it does not have asks the three for it, once a second.
 Two stores under one count are not to be, and the node keeps the first one that it had.
 
