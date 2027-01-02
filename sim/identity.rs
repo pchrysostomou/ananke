@@ -25,11 +25,16 @@ pub fn store(id: u64) -> u64 {
 }
 
 /// What `NODE` says at the node of `config` once its cluster is founded. Each of the three has the
-/// same list: the first store of each.
+/// same list: the first store of each. A node beyond them has a line for itself too (D-327).
 #[must_use]
 pub fn member(config: &ServerConfig) -> NodeFile {
     let three = config.servers.iter();
     let three = three.filter(|(id, _)| config.bootstrap.contains(id));
+    let beyond = [(config.id, config.listen)];
+    let beyond = beyond
+        .iter()
+        .filter(|(id, _)| !config.bootstrap.contains(id));
+    let listed = three.map(|(id, at)| (*id, *at)).chain(beyond.copied());
     let peer = |at: String, id| Peer {
         count: 1,
         store: store(id),
@@ -45,7 +50,7 @@ pub fn member(config: &ServerConfig) -> NodeFile {
         standing: Standing::Member,
         rebuilt: false,
         founding: FOUNDING,
-        peers: three
+        peers: listed
             .map(|(id, at)| (id.0, peer(at.to_string(), id.0)))
             .collect(),
         gave_up: Vec::new(),

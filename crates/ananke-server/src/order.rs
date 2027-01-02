@@ -51,8 +51,8 @@ impl Asks {
         let at = self.at(id).map_or(String::new(), |at| at.to_string());
         let why = trouble.map_or(String::new(), |error| format!(" ({error})"));
         format!(
-            "node {id} at {at} has not answered for {seconds} seconds{why}. See that it runs and that it \
-             reaches the address of --bind, and type this again"
+            "node {id} at {at} has not answered for {seconds} seconds{why}. See that it runs, that this machine \
+             reaches it there, and that it reaches the address of --bind if you gave one, and type this again"
         )
     }
 }

@@ -31,6 +31,7 @@
 //! | `MemtableRotated` / `MemtableFlushed`    | `log` `ananke.memtable.rotated` / `.flushed`  |
 //! | `LongStep` / `DiskCallHangs`             | `log` `ananke.task.long-step` / `ananke.fs.call-hangs` |
 //! | `PeerUnreachable` / `PeerReached`        | `log` `ananke.net.peer-unreachable` / `.peer-reached` |
+//! | `PeerConnectionBroken`                   | `log` `ananke.net.peer-connection-broken` |
 //! | `FlusherFailed`                          | `log` `ananke.engine.flusher-failed`          |
 //! | `CheckpointWritten`                      | `log` `ananke.engine.checkpoint-written`      |
 //! | `SstWritten` / `SstDropped` / `SstDeleted` | `log` `ananke.sst.written` / `.dropped` / `.deleted` |
@@ -2454,6 +2455,14 @@ fn convert(
         ),
         TraceEvent::PeerUnreachable { node, addr, error } => log(
             "ananke.net.peer-unreachable",
+            Some(Json::obj(vec![
+                ("node", int(*node)),
+                ("addr", Json::str(&addr.to_string())),
+                ("error", Json::str(error)),
+            ])),
+        ),
+        TraceEvent::PeerConnectionBroken { node, addr, error } => log(
+            "ananke.net.peer-connection-broken",
             Some(Json::obj(vec![
                 ("node", int(*node)),
                 ("addr", Json::str(&addr.to_string())),

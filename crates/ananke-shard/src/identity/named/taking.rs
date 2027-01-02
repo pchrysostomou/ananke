@@ -50,11 +50,11 @@ impl Book {
         let unsettled = self.at_hand(now);
         asked(
             &self.is.node,
+            self.three(),
             waiting,
             unsettled,
             &at,
-            &it.head,
-            &it.take,
+            (&it.head, &it.take),
             rules,
         )
     }

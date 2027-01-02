@@ -430,6 +430,7 @@ impl<'a, E: Environment> Wire<'a, E> {
             founding: here.founding,
             unsettled: None,
             list,
+            beyond: Some(Vec::new()),
         }
     }
 

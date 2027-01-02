@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use super::super::head::{FORM, Kind, Listed};
+use super::super::head::{Beyond, FORM, Kind, Listed};
 use super::super::step::EngineDir;
 use super::*;
 
@@ -34,6 +34,7 @@ fn here(list: [(u16, u64); 3]) -> Here {
         founding: 1,
         unsettled: Some(0),
         list: all,
+        beyond: Some(Vec::new()),
     }
 }
 
@@ -81,7 +82,14 @@ fn hear(order: &mut Replacing, question: u64, answers: &[Heard]) -> Vec<Action> 
     let mut does = Vec::new();
     for (head, here) in answers {
         let fresh = if order.takes { draws() } else { Z.1 };
-        does.extend(order.hears(head, &Here { question, ..*here }, fresh));
+        does.extend(order.hears(
+            head,
+            &Here {
+                question,
+                ..here.clone()
+            },
+            fresh,
+        ));
     }
     does
 }
@@ -219,7 +227,7 @@ fn the_first_write_comes_ten_seconds_after_the_old_store_was_heard() {
     for (heard, writes) in [(None, 11), (Some(6), 16)] {
         let mut order = order();
         let wrote = (1..30).find(|second| {
-            let mut answers = both;
+            let mut answers = both.clone();
             if heard == Some(*second) {
                 answers[0].1.list[2].heard = Some(0);
             }
@@ -482,11 +490,11 @@ fn a_member_goes_by_a_store_that_waits_for_its_write() {
         };
         asked(
             &file(LIST),
+            [1, 2, 3],
             waiting,
             unsettled,
             "here",
-            &head,
-            &take,
+            (&head, &take),
             Variant::Correct,
         )
     };
@@ -531,7 +539,8 @@ fn a_member_says_why_it_does_not_take_a_store() {
     let with = |place| [LIST[0], LIST[1], place];
     let says = |file: &NodeFile, unsettled, gone, head: Head, rules| {
         let take = Take { question: 5, gone };
-        asked(file, &Places::new(), unsettled, "here", &head, &take, rules)
+        let (three, none) = ([1, 2, 3], Places::new());
+        asked(file, three, &none, unsettled, "here", (&head, &take), rules)
     };
     let take = Head {
         store: 23,
@@ -610,4 +619,59 @@ fn a_start_goes_on_only_with_its_own_disk() {
     other.founding = 2;
     assert_eq!(goes(other, &node, &none), Err(End::AnotherFounding));
     assert_eq!(goes(three(3), &node, &foreign), Err(End::AnotherEngine));
+}
+
+/// The three are nodes 1, 3 and 4, and node 2 is beyond them. The counts of a no are of the three alone.
+// D-327
+#[test]
+fn a_no_is_laid_beside_the_lines_of_the_three() {
+    let mut order = in_s3();
+    order.is.three = [1, 3, 4];
+    let peers = &mut order.node.as_mut().expect("behind S2").peers;
+    let other = peers[&2].clone();
+    peers.insert(4, other);
+    let question = asks(&mut order);
+    let no = Refused {
+        question,
+        why: No::AnotherList,
+    };
+    let from = Head {
+        counts: [1, 2, 1],
+        ..head(1, LIST)
+    };
+    order.refused(&from, &no);
+    assert!(order.takes, "node 1 has no newer list");
+    assert_eq!(order.waits(), Some(Waits::Behind(1)));
+}
+
+/// Each of the two others has a line that the other one lacks, and a later store of one node. The new store has them all.
+// D-327
+#[test]
+fn a_new_store_has_the_lines_of_both_others() {
+    let with = |lines: [(u64, u16, u64); 2]| Here {
+        beyond: Some(Vec::from(lines.map(|(node, count, store)| Beyond {
+            listed: Listed {
+                node,
+                count,
+                store,
+                heard: None,
+            },
+            at: None,
+        }))),
+        ..here(LIST)
+    };
+    let (one, two) = (
+        with([(4, 1, 14), (5, 2, 25)]),
+        with([(5, 1, 15), (6, 1, 16)]),
+    );
+    for (one, other) in [(&one, &two), (&two, &one)] {
+        let lines = beyond(one, other);
+        let lines = lines.iter().map(|(id, peer)| (*id, peer.count, peer.store));
+        let lines: Vec<_> = lines.collect();
+        assert_eq!(
+            lines,
+            [(4, 1, 14), (5, 2, 25), (6, 1, 16)],
+            "the lines of both"
+        );
+    }
 }

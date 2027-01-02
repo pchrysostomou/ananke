@@ -266,43 +266,77 @@ fn a_name_goes_where_the_node_was_last_heard() {
         (place(5), None),
         "nobody is known there"
     );
-    // D-314: a node beyond the three is asked who it is, and its answer puts it on file.
+    // D-314, D-327: a node beyond the three is asked who it is, and its answer puts it on file, by its name.
+    let four = name(ServerId(4));
     let beyond = from(4, Kind::Carried, 101);
     let verdict = book.judge(place(5), &beyond, &Bytes::new(), Instant::ZERO);
     let asked = matches!(verdict, Verdict::Lists(Why::NotOnFile, _));
     assert!(asked, "{verdict:?}");
-    assert_eq!(book.whither(place(5)), (place(5), None), "not on file yet");
+    assert_eq!(book.whither(four), (four, None), "not on file yet");
     let question = book.asked[&place(5)].number;
-    let list = answers(&with_three(Variant::Correct, 1, 103), question);
     let answer = from(4, Kind::Here, 101);
-    book.judge(place(5), &answer, &list, Instant::ZERO);
-    assert_eq!(book.whither(place(5)), (place(5), Some(104)));
+    book.judge(place(5), &answer, &says_it(4, question), Instant::ZERO);
+    assert_eq!(book.whither(four), (four, None), "not on the disk yet");
+    let next = book.unwritten().expect("a line for it");
+    book.wrote(next);
+    assert_eq!(book.whither(four), (place(5), Some(104)));
+    assert_eq!(book.whither(place(5)), (place(5), None), "a client's");
 }
 
-/// The three have names, so a real address is another node's, whoever of the three is there now. And of
-/// two nodes that were heard at one address the last one is there.
+/// What node `id` beyond the three answers to `question`: the list of node 1, and its own line.
+// D-327
+fn says_it(id: u64, question: u64) -> Bytes {
+    let listed = Listed {
+        node: id,
+        count: 1,
+        store: 100 + id,
+        heard: None,
+    };
+    let one = Book::new(is(Standing::Member, Variant::Correct), 5);
+    let here = Here {
+        beyond: Some(vec![Beyond { listed, at: None }]),
+        ..one.here(question, CLUSTER, Instant::ZERO)
+    };
+    here.encode()
+}
+
+/// Of two nodes that were heard at one address the last one is there, and no packet for the other goes there any more.
+/// Each node has a name, so a real address is a client's, and no packet of a node is for anybody there.
+// D-308, D-327
 #[test]
-fn a_real_address_is_the_last_other_node_that_was_heard_there() {
-    let store_at = |rules, at, heard: &[u64]| {
+fn of_two_nodes_at_one_address_the_last_that_was_heard_is_there() {
+    let at_last = |rules, at, heard: &[u64]| {
         let mut book = Book::new(is(Standing::Member, rules), 5);
         for id in heard {
             let question = book.asks_at(place(at), Instant::ZERO).expect("asked");
-            let here = book.here(question, CLUSTER, Instant::ZERO).encode();
+            let here = match id {
+                1..=3 => book.here(question, CLUSTER, Instant::ZERO).encode(),
+                _ => says_it(*id, question),
+            };
             book.judge(place(at), &from(*id, Kind::Here, 101), &here, Instant::ZERO);
+            if let Some(next) = book.unwritten() {
+                book.wrote(next);
+            }
         }
-        book.whither(place(at)).1
+        let goes = |id| {
+            let (there, store) = book.whither(name(ServerId(id)));
+            store.filter(|_| there == place(at))
+        };
+        let all: Vec<u64> = (2..=5).filter_map(goes).collect();
+        (all, book.whither(place(at)).1)
     };
-    let cases: [(&str, u64, &[u64], Option<u64>); 5] = [
-        ("node 3 where range 0 has node 4", 6, &[4, 3], Some(104)),
-        ("node 3 where nobody was heard", 6, &[3], None),
-        ("node 5 where a file has node 3", 3, &[5], Some(105)),
-        ("node 5 after node 4", 6, &[4, 5], Some(105)),
-        ("node 4 after node 5", 6, &[5, 4], Some(104)),
+    let cases: [(&str, u64, &[u64], &[u64]); 5] = [
+        ("node 3 where node 4 was", 6, &[4, 3], &[103]),
+        ("node 3 where nobody was heard", 6, &[3], &[103]),
+        ("node 5 where a file has node 3", 3, &[5], &[105]),
+        ("node 5 after node 4", 6, &[4, 5], &[105]),
+        ("node 4 after node 5", 6, &[5, 4], &[104]),
     ];
     for (what, at, heard, store) in cases {
-        assert_eq!(store_at(Variant::Correct, at, heard), store, "{what}");
+        let right = at_last(Variant::Correct, at, heard);
+        assert_eq!(right, (store.to_vec(), None), "{what}");
     }
-    let broken = store_at(Variant::RealAddressAsFrom, 6, &[3]);
+    let broken = at_last(Variant::RealAddressAsFrom, 6, &[3]).1;
     assert_eq!(broken, Some(103), "the broken node knows no names");
 }
 
@@ -1508,7 +1542,8 @@ fn a_store_that_is_out_does_not_bring_what_the_node_has_refused() {
         };
         let (file, waiting) = (book.is.node.clone(), book.joined.clone());
         let rules = Variant::Correct;
-        let answer = replacing::asked(&file, &waiting, Some(0), "-", &head, &take, rules);
+        let three = [1, 2, 3];
+        let answer = replacing::asked(&file, three, &waiting, Some(0), "-", (&head, &take), rules);
         if let Answer::Writes(file) = &answer {
             book.wrote(file.clone());
         }
@@ -1579,6 +1614,14 @@ fn a_take_is_for_a_member_and_the_no_to_it_for_who_has_asked() {
         assert_eq!(verdict, drops, "{standing:?}, {kind:?}");
     }
 }
+
+// D-311, ananke#534
+#[path = "named/older_tests.rs"]
+mod older;
+
+// D-327
+#[path = "named/beyond_tests.rs"]
+mod beyond;
 
 // D-323
 #[path = "named/taking_tests.rs"]

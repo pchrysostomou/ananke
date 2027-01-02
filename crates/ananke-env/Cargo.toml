@@ -11,6 +11,10 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+# A wire between two machines, for the tests of other crates (D-328).
+wire = []
+
 [dependencies]
 bytes.workspace = true
 getrandom.workspace = true
