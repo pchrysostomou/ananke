@@ -543,9 +543,9 @@ fn who_waits_goes_on_once_the_writes_before_him_have_failed() {
     assert_eq!(said(&sim).len(), 2, "he waited, and went on");
 }
 
-/// The disk refuses a write of the log while writers wait, in every second run while all eight do. That
-/// alone does not end the engine: the next flush does, which asks the log for a sync. Each writer gets
-/// the error of the disk.
+/// All eight wait, and the disk refuses a write of the log: one of the node's own, which did not ask for
+/// room. That makes no room and does not end the engine. The next flush does, which asks the log for a
+/// sync, so each writer goes on and gets the error of the disk.
 // D-331: the full memtables have a bound.
 #[test]
 fn a_log_that_refuses_a_write_keeps_nobody_waiting() {
@@ -553,11 +553,15 @@ fn a_log_that_refuses_a_write_keeps_nobody_waiting() {
     for seed in 0..SEEDS {
         let mut run = writing(Variant::Correct, seed);
         run.run_to_a_wait(moment(seed));
-        if seed % 2 == 0 {
-            run.run_until_all_wait();
-        }
-        let disk = run.sim.env(run.node);
+        run.run_until_all_wait();
+        let (db, disk) = (run.db.clone(), run.sim.env(run.node));
         disk.fs().refuse_next(Refused::Write { kept: 0 }, is_a_log);
+        let own = async move {
+            let own = Bytes::from_static(OTHERS.start);
+            db.put(own.clone(), own).await.is_err()
+        };
+        let refused = until_done(&mut run.sim, run.node, "the node's own write", own);
+        assert!(refused, "seed {seed}: the disk took the node's own write");
         run.run_to_the_end();
         let seen = run.seen.lock().unwrap();
         assert_eq!(seen.errors.len() as u64, WRITERS, "seed {seed}");
@@ -574,6 +578,7 @@ fn a_log_that_refuses_a_write_keeps_nobody_waiting() {
     println!(
         "{ended_by_a_flush} of {SEEDS} where a flush failed before the last writer was through"
     );
+    assert!(ended_by_a_flush > 0, "no flush ended the engine in any run");
 }
 
 /// What the trace says of those who wait: each beginning, and each end with its time.
