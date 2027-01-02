@@ -55530,46 +55530,40 @@ simulator moves.
 
 **What was wrong.** A leader cut an append by the number of its entries, 64, and by nothing else. A message above a
 frame of 16 MiB is never sent, and only a counter moved. So a follower that lacked 64 entries of more than 256 KiB each
-got nothing more: at each heartbeat its leader made the same append again. Where both followers of three lacked them, no
-write was answered any more. A node with ranges refuses a value above 128 KiB (D-299), and 64 of those are 8.3 MiB, so
-it could not come to that there. The server of one group has no such bound, and neither has a host of somebody else. And
-the bound on a value could not be raised.
+got nothing more: at each heartbeat its leader made the same append again. Where both followers of three lacked them,
+writes were not answered any more. A node with ranges refuses a value above 128 KiB (D-299), so it could not come to
+that there. The server of one group and a host of somebody else have no such bound.
 
 **Decision.**
 - *The cut.* `RaftConfig::max_append_bytes`, 1 MiB. An append ends before the entry that would take it over, and has one
   entry at least. An entry counts its command and 128 bytes, as in D-301. In a frame it has 21 bytes beside its command,
   so a full append is shorter than it counts.
-- *Why 1 MiB.* Eight appends are on their way to a follower at most (`max_inflight`). That is 8 MiB for a range, half of
-  a frame that several ranges share, and a quarter of the 32 MiB that a node queues for one receiver (D-072). By the old
-  rule eight appends of the largest writes were 66 MiB, twice that queue, which drops its oldest. At 10 Mbit/s one
-  append needs 0.9 s, which is less than the shortest election timeout of the program, and at 100 Mbit/s all eight need
-  0.7 s. 64 commands of up to 16,256 bytes count for no more than 1 MiB, so the bound moves no run with small values.
+- *Why 1 MiB.* Eight appends are on their way to a follower at most. That is 8 MiB for a range, half of a frame that
+  several ranges share, and a quarter of the 32 MiB that a node queues for one receiver (D-072). By the old rule eight
+  appends of the largest writes were 66 MiB. At 10 Mbit/s one append needs 0.9 s, less than the shortest election
+  timeout of the program. 64 commands of up to 16,256 bytes count for no more than 1 MiB.
 - *The refusal.* `RaftConfig::max_command`, 16 MiB less 1,024 bytes for what stands around a command in its frame. The
-  core refuses a longer one, whether it leads or not, and both servers answer `TooLarge`, which is final. Every put,
-  delete and compare-and-set comes this way, and so do the node's own commands: a split, the steps of a merge, the
-  records of ranges and of nodes. There is no batch and no transaction yet. A change of voters is refused where its
-  joint entry could be too long, with 1,024 bytes for each server.
-- *At the door* a node refuses as before what is above 4 KiB and 128 KiB, and now also a split at a key above 4 KiB, and
-  a record of a node whose address has more than 512 bytes. That address stands in the joint entry of each change that
-  brings the node in.
-- *An entry that is in a log already* is sent whatever its length is: an earlier version may have taken it.
+  core refuses a longer one, whether it leads or not, and both servers answer `TooLarge`, which is final. All commands
+  of a client and of the node itself come this way. There is no batch and no transaction yet. A change of voters is
+  refused where its joint entry could be too long, with 1,024 bytes for each server. An entry that is in a log already
+  is sent whatever its length is: an earlier version may have taken it.
+- *At the door* a node now also refuses a split at a key above 4 KiB, and a record of a node whose address has more than
+  512 bytes. That address stands in the joint entry of each change that brings the node in.
 - *Nothing is silent.* A server that makes a message above a frame traces `RaftMessageTooLarge`, a node for the first of
   a range and a receiver. The invariants' checker of `ananke-raft` takes it for a violation, so each sweep that asks the
   checker turns red.
 - *A node's frames* are as long as `max_command` and 1,024 bytes, and never longer than its socket sends. So what the
   core lets into a log fits, and a test can run with short frames.
 
-**A value keeps its bound of 128 KiB.** Since this entry nothing of the append hangs on it. It is not raised here: what
-larger values cost in the log of a range, which holds 8 MiB, and in the memtable no run has shown.
+**A value keeps its bound of 128 KiB.** Nothing of the append hangs on it any more. It is not raised here: what larger
+values cost in a log of 8 MiB and in the memtable no run has shown.
 
 **Turned down.** *An entry cut over several messages:* nothing on the other side puts a message together (D-072). *A
-check in each server alone:* a road into the log that somebody forgets, or adds later, would stay open. *To refuse an
-old entry that is too long:* it is committed, or can be.
+check in each server alone:* a road into the log that somebody forgets would stay open.
 
-**Looked at, by reading, and left as it is.** A follower's answer has a fixed length. A read's answer has a value that
-came in through an append, and less around it. A chunk of a snapshot has 256 KiB, and the first one of a stream the list
-of open splits as well. Range 1 gets one record in a message, and a node's summary has a bound of its own. *Open:* a
-full frame of 16 MiB needs 1.3 s at 100 Mbit/s, and the heartbeats in it with it.
+**Looked at, by reading, and left as it is:** a follower's answer, a read's answer, the chunks of a snapshot, the
+records of range 1, a node's summary. Of these a read's answer alone grows with what a client writes, and its value came
+in through an append.
 
 **How it is tested**
 - *Cores alone* (`crates/ananke-raft/tests/append_bytes.rs`), 150 runs on a wire that loses, repeats and mixes up. Each
@@ -55595,8 +55589,7 @@ full frame of 16 MiB needs 1.3 s at 100 Mbit/s, and the heartbeats in it with it
   `node`, `raft` and `returning` are green at 100 seeds
   ([53233596249](https://github.com/pchrysostomou/ananke/actions/runs/53233596249)).
 
-**No seed is meant to move:** no sweep writes commands above 16,256 bytes, and nothing draws a random number that did
-not before.
+**No seed is meant to move:** nothing draws a random number that did not before.
 
 ---
 
