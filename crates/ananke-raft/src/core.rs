@@ -448,6 +448,11 @@ pub enum Variant {
     /// server that has none, and stops with all the others up.
     // D-317: a change goes in once those that vote have taken an entry newer than it.
     AsksNobodyWhoStays,
+    /// The leader cuts an append by the number of its entries alone, as before D-329. 64 large ones are more than a
+    /// frame holds, and such an append is never sent: at each heartbeat the leader makes the same one again. The
+    /// follower gets nothing more, and with both followers of three like that nothing commits any more.
+    // D-329: an append is cut by its bytes too.
+    AppendCutByCount,
 }
 
 impl Variant {
@@ -519,6 +524,7 @@ impl Variant {
         Variant::ToldStorePromisesNothing,
         Variant::UnknownStoreCounts,
         Variant::AsksNobodyWhoStays,
+        Variant::AppendCutByCount,
     ];
 
     /// This variant's bit in a [`Variants`] set. [`Variant::Correct`] owns no
@@ -591,6 +597,7 @@ impl Variant {
             Variant::ToldStorePromisesNothing => 1 << 60,
             Variant::UnknownStoreCounts => 1 << 61,
             Variant::AsksNobodyWhoStays => 1 << 62,
+            Variant::AppendCutByCount => 1 << 63,
         }
     }
 }
@@ -747,6 +754,21 @@ pub const STREAM_ROOM: u64 = 4;
 // D-301: a bound on the bytes of the log.
 pub const ENTRY_COST: u64 = 128;
 
+/// The room in a frame for what stands around a command that travels alone, in bytes: 74 of the append, 8 more
+/// where it names a store, and what the host puts in front.
+// D-329
+pub const FRAME_ROOM: usize = 1024;
+
+/// The longest command that gets into a log by default, in bytes: an append that carries it alone fits into a
+/// frame, [`ananke_env::MAX_FRAME_LEN`].
+// D-329: what can never travel in an append is refused.
+pub const MAX_COMMAND_LEN: usize = ananke_env::MAX_FRAME_LEN - FRAME_ROOM;
+
+/// How many bytes of a joint entry each of its servers is counted for, when a change is asked for: its number in
+/// two lists, and its address, which a node with ranges takes up to 512 bytes of. On the safe side.
+// D-329
+const SERVER_COST: usize = 1024;
+
 /// The core's parameters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RaftConfig {
@@ -756,6 +778,17 @@ pub struct RaftConfig {
     pub heartbeat_ticks: u64,
     /// Entries per AppendEntries.
     pub max_batch: usize,
+    /// How many bytes the entries of one AppendEntries count for at most, by the measure of
+    /// [`log_bytes`](Self::log_bytes). It ends before the entry that would take it over this bound, and has
+    /// one entry at least, however large that is.
+    // D-329: an append is cut by its bytes too.
+    pub max_append_bytes: u64,
+    /// The longest command that gets into the log, in bytes. A longer one could never be sent, not even in an
+    /// append of its own, so whoever proposes it hears [`Output::TooLarge`]. An entry that is in a log already
+    /// is not looked at. A node with ranges makes its frames this long and [`FRAME_ROOM`], and never longer than its
+    /// socket sends.
+    // D-329: what can never travel in an append is refused.
+    pub max_command: usize,
     /// AppendEntries with entries in flight per follower.
     pub max_inflight: usize,
     /// How long one tick is, in nanoseconds: what the lease's arithmetic on the
@@ -857,6 +890,8 @@ impl Default for RaftConfig {
             election_ticks: (10, 20),
             heartbeat_ticks: 2,
             max_batch: 64,
+            max_append_bytes: 1 << 20,
+            max_command: MAX_COMMAND_LEN,
             max_inflight: 8,
             tick_nanos: 10_000_000,
             drift_bound_ppm: 1_000,
@@ -1112,6 +1147,11 @@ pub enum Output {
         /// The leader, if known, or the server that this leader hands over to.
         leader: Option<ServerId>,
     },
+    /// A command was proposed that is longer than [`RaftConfig::max_command`], or a change was asked for whose
+    /// configuration can be. It is not in the log and never will be, here or at another server, so the client is
+    /// told that for good.
+    // D-329: what can never travel in an append is refused.
+    TooLarge,
     /// The read `id` may be served from the state machine: every entry through
     /// `index` is applied, and this server was leader when the read arrived by a
     /// lease or a heartbeat round since.
@@ -4046,6 +4086,12 @@ impl Raft {
     }
 
     fn on_propose(&mut self, command: Bytes) {
+        // D-329: what can never travel in an append is refused. Every server says so, since the answer
+        // is the same everywhere and at any time.
+        if command.len() > self.config.max_command {
+            self.outputs.push(Output::TooLarge);
+            return;
+        }
         if self.role != Role::Leader {
             self.outputs.push(Output::Rejected {
                 leader: self.leader,
@@ -4107,6 +4153,12 @@ impl Raft {
         let mut target = voters;
         target.sort_unstable();
         target.dedup();
+        // D-329: the joint entry has to travel too. It names the voters in force and the new ones.
+        let named = self.membership.voters.len() + target.len();
+        if named.saturating_mul(SERVER_COST) > self.config.max_command {
+            self.outputs.push(Output::TooLarge);
+            return;
+        }
         // PROPOSED(D-069): `RaftChangeAccepted`, traced below for every change
         // this leader takes on — the cases the caller answers `Done`.
         let accepted: Vec<u64> = target.iter().map(|server| server.0).collect();
@@ -4599,7 +4651,7 @@ impl Raft {
         let last = self.last_index();
         let commit = self.commit;
         let term = self.term;
-        let (max_batch, max_inflight) = (self.config.max_batch, self.config.max_inflight);
+        let max_inflight = self.config.max_inflight;
         let Some(progress) = self.progress.get(&to) else {
             return;
         };
@@ -4675,7 +4727,7 @@ impl Raft {
         let limit = if probing { 1 } else { max_inflight };
         let mut sends = Vec::new();
         while inflight.len() < limit && next <= last {
-            let end = last.min(next + max_batch as Index - 1);
+            let end = self.end_of_append(next);
             let at = (next - self.snap_index) as usize - 1;
             let entries: Vec<Entry> = self.log[at..at + (end - next) as usize + 1].to_vec();
             sends.push(Message::AppendEntries {
@@ -4719,6 +4771,25 @@ impl Raft {
         for message in sends {
             self.send(to, named(message));
         }
+    }
+
+    /// The last entry of an append whose first one is at `first`: as many as
+    /// [`max_batch`](RaftConfig::max_batch) and [`max_append_bytes`](RaftConfig::max_append_bytes) let
+    /// through, and that one in any case.
+    // D-329: an append is cut by its bytes too.
+    fn end_of_append(&self, first: Index) -> Index {
+        let by_count = self
+            .last_index()
+            .min(first + self.config.max_batch as Index - 1);
+        if self.config.variants.contains(Variant::AppendCutByCount) {
+            return by_count;
+        }
+        let before = self.held_through(first - 1);
+        let fits = |&end: &Index| self.held_through(end) - before <= self.config.max_append_bytes;
+        (first + 1..=by_count)
+            .take_while(fits)
+            .last()
+            .unwrap_or(first)
     }
 
     /// The election restriction (§5.4.1): the candidate's log is at least as up to

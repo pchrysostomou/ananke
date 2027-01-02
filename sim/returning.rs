@@ -476,7 +476,7 @@ impl Group {
                         self.wire.push((id, to, Carried::Core(message)));
                     }
                     Output::Trace(event) => self.record(id, event),
-                    Output::Rejected { .. } => refused = true,
+                    Output::Rejected { .. } | Output::TooLarge => refused = true,
                     Output::ReadReady {
                         id: read, lease, ..
                     } => {

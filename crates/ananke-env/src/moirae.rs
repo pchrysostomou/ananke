@@ -54,6 +54,7 @@
 //! | `RaftRecovered` / `RaftProposed` / `RaftRefused` / `RaftServerFailed` / `RaftInboxDropped` | `log` `ananke.raft.recovered` / `.proposed` / `.refused` / `.failed` / `.inbox-dropped` |
 //! | `RaftReplicaRefused`                     | `log` `ananke.raft.replica-refused`           |
 //! | `RaftReadsOutstanding` / `RaftReadsFull` | `log` `ananke.raft.reads-outstanding` / `.reads-full` |
+//! | `RaftMessageTooLarge`                    | `log` `ananke.raft.message-too-large`         |
 //! | `RaftReadsConfirmable` / `RaftReadRefused` | `log` `ananke.raft.reads-confirmable` / `.read-refused` |
 //! | `RaftReadRound`                          | `log` `ananke.raft.read-round`                |
 //! | `RaftRead` / `RaftLeaseRevoked` / `RaftQuorumLost` / `RaftTransfer` | `log` `ananke.raft.read` / `.lease-revoked` / `.quorum-lost` / `.transfer` |
@@ -1439,6 +1440,21 @@ fn convert(
                 ("server", int(*server)),
                 ("range", int(*range)),
                 ("waiting", int(*waiting)),
+            ])),
+        ),
+        // D-329: a message that fits no frame.
+        TraceEvent::RaftMessageTooLarge {
+            server,
+            range,
+            to,
+            len,
+        } => log(
+            "ananke.raft.message-too-large",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("to", int(*to)),
+                ("len", int(*len as u64)),
             ])),
         ),
         // D-129: a leader refuses a read it can never confirm.

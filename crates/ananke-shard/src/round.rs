@@ -1069,6 +1069,7 @@ pub fn describe(output: &Output) -> &'static str {
         Output::Send { .. } => "send",
         Output::Apply { .. } => "apply",
         Output::Rejected { .. } => "rejected",
+        Output::TooLarge => "too-large",
         Output::ReadReady { .. } => "read-ready",
         Output::ReadDropped { .. } => "read-dropped",
         Output::Trace(_) => "trace",

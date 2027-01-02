@@ -1494,7 +1494,7 @@ impl<E: Environment> Engine<E> {
     /// below them.
     ///
     /// The first that waits traces `EngineFull`, and the one behind whom nobody waits any more
-    /// `EngineHasRoom`, or `EngineWaitGivenUp` if he is dropped before there was room.
+    /// `EngineHasRoom`, or `EngineWaitGivenUp` if he is dropped before he went on.
     // D-331: the full memtables have a bound.
     pub fn room(&self) -> Room<E> {
         Room {
