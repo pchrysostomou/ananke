@@ -34,6 +34,10 @@ fn is_a_table(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == "sst")
 }
 
+fn is_a_log(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "wal")
+}
+
 fn config(variant: Variant) -> EngineConfig {
     let mut config = EngineConfig::new("/db".into());
     config.memtable_bytes = 2000;
@@ -198,6 +202,13 @@ impl Writing {
         self.sim.run_for(time);
         while self.seen.lock().unwrap().waits.is_empty() {
             assert_eq!(self.sim.run_steps(1), 1, "no writer ever waited");
+        }
+    }
+
+    /// Goes on until all the writers wait for room, so none of them has a write under way.
+    fn run_until_all_wait(&mut self) {
+        while self.seen.lock().unwrap().waits.len() < self.writers as usize {
+            assert_eq!(self.sim.run_steps(1), 1, "not all of them ever waited");
         }
     }
 
@@ -506,25 +517,63 @@ fn who_waits_goes_on_once_the_writes_before_him_are_given_up() {
         db.room().await;
     };
     until_done(&mut sim, node, "a wait behind writes given up", work);
+    assert_eq!(said(&sim).len(), 2, "he waited, and went on");
 }
 
-/// A write that got its error counts no more, also where its caller still has it.
+/// Writes that take the room fail, and their caller still has them. They count no more, and nothing else
+/// happens: whoever waits is called and goes on.
 // D-331: the full memtables have a bound.
 #[test]
-fn a_write_that_has_failed_takes_no_room() {
+fn who_waits_goes_on_once_the_writes_before_him_have_failed() {
     let (mut sim, node) = slow_disk(1);
     let env = sim.env(node);
     let work = async move {
         let (db, mut held) = full(env.clone()).await;
-        let of_the_log = |path: &Path| !is_a_table(path);
-        env.fs().refuse_next(Refused::Write { kept: 0 }, of_the_log);
-        for write in &mut held {
-            write.await.expect_err("the disk refused it");
-        }
+        env.fs().refuse_next(Refused::Write { kept: 0 }, is_a_log);
+        env.spawn("holder", async move {
+            for write in &mut held {
+                write.await.expect_err("the disk refused it");
+            }
+            std::future::pending::<()>().await;
+            drop(held);
+        });
         db.room().await;
-        drop(held);
     };
     until_done(&mut sim, node, "a wait behind writes that failed", work);
+    assert_eq!(said(&sim).len(), 2, "he waited, and went on");
+}
+
+/// The disk refuses a write of the log while writers wait, in every second run while all eight do. That
+/// alone does not end the engine: the next flush does, which asks the log for a sync. Each writer gets
+/// the error of the disk.
+// D-331: the full memtables have a bound.
+#[test]
+fn a_log_that_refuses_a_write_keeps_nobody_waiting() {
+    let mut ended_by_a_flush = 0;
+    for seed in 0..SEEDS {
+        let mut run = writing(Variant::Correct, seed);
+        run.run_to_a_wait(moment(seed));
+        if seed % 2 == 0 {
+            run.run_until_all_wait();
+        }
+        let disk = run.sim.env(run.node);
+        disk.fs().refuse_next(Refused::Write { kept: 0 }, is_a_log);
+        run.run_to_the_end();
+        let seen = run.seen.lock().unwrap();
+        assert_eq!(seen.errors.len() as u64, WRITERS, "seed {seed}");
+        let same = |error: &String| error.starts_with("the disk refused");
+        assert!(
+            seen.errors.iter().all(same),
+            "seed {seed}: {:?}",
+            seen.errors
+        );
+        let failed = |event: &TraceEvent| matches!(event, TraceEvent::FlusherFailed { .. });
+        let trace = run.sim.trace();
+        ended_by_a_flush += u64::from(trace.iter().any(|r| failed(&r.event)));
+    }
+    println!(
+        "{ended_by_a_flush} of {SEEDS} where a flush failed before the last writer was through"
+    );
 }
 
 /// What the trace says of those who wait: each beginning, and each end with its time.
@@ -604,9 +653,7 @@ fn a_retirement_that_is_given_up_keeps_nobody_waiting() {
     for seed in 0..SEEDS {
         let mut run = writing(Variant::Correct, seed);
         run.run_to_a_wait(moment(seed));
-        while run.seen.lock().unwrap().waits.len() < WRITERS as usize {
-            assert_eq!(run.sim.run_steps(1), 1, "seed {seed}: not all of them wait");
-        }
+        run.run_until_all_wait();
         let (db, before) = (run.db.clone(), run.sim.trace_len());
         let gives_up = async move {
             let mut cx = Context::from_waker(Waker::noop());

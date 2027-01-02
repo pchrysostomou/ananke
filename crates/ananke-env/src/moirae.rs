@@ -824,12 +824,18 @@ fn convert(
                 ("memtables", int(*memtables)),
             ])),
         ),
-        TraceEvent::EngineHasRoom { dir, waited }
-        | TraceEvent::EngineWaitGivenUp { dir, waited } => log(
-            match event {
-                TraceEvent::EngineHasRoom { .. } => "ananke.engine.has-room",
-                _ => "ananke.engine.wait-given-up",
-            },
+        TraceEvent::EngineHasRoom { dir, waited } => log(
+            "ananke.engine.has-room",
+            Some(Json::obj(vec![
+                ("path", Json::str(&dir.display().to_string())),
+                (
+                    "waitedNs",
+                    int(u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX)),
+                ),
+            ])),
+        ),
+        TraceEvent::EngineWaitGivenUp { dir, waited } => log(
+            "ananke.engine.wait-given-up",
             Some(Json::obj(vec![
                 ("path", Json::str(&dir.display().to_string())),
                 (
