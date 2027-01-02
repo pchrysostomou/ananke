@@ -35,7 +35,8 @@ id = 1
 # is, and the node ends with 15 where that is not the number above.
 data = "data-1"
 
-# The address that the node listens on. Without it, the one that [cluster.nodes] has for this node.
+# The address that the node listens on. Without it, the one that [cluster.nodes] has for this node. The others go by
+# that one in any case, so this may be another address of the machine, or 0.0.0.0 for each that it has.
 #listen = "127.0.0.1:7101"
 
 # Nothing between the nodes is encrypted and nobody has to log in. Whoever reaches this address can read and
