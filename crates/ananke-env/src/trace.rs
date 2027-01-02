@@ -377,6 +377,34 @@ pub enum TraceEvent {
         /// The store directory.
         dir: PathBuf,
     },
+    /// New work waits for the engine from here on: as many full memtables wait for its flusher as
+    /// may, or will once what is under way has come to its memtable. The disk is slower than the
+    /// writers. The first that waits says it, for all that come while somebody waits.
+    // D-331: the full memtables have a bound.
+    EngineFull {
+        /// The store directory.
+        dir: PathBuf,
+        /// How many full memtables wait for the flusher.
+        memtables: u64,
+    },
+    /// The last of those who waited for the engine goes on. This or
+    /// [`EngineWaitGivenUp`](Self::EngineWaitGivenUp) is the end of each [`EngineFull`](Self::EngineFull).
+    // D-331: the full memtables have a bound.
+    EngineHasRoom {
+        /// The store directory.
+        dir: PathBuf,
+        /// For how long somebody has waited without a break.
+        waited: Duration,
+    },
+    /// The last of those who waited for the engine waits no more and did not go on. So nobody waits, and
+    /// whether the engine has room is not said.
+    // D-331: the full memtables have a bound.
+    EngineWaitGivenUp {
+        /// The store directory.
+        dir: PathBuf,
+        /// For how long somebody has waited without a break.
+        waited: Duration,
+    },
     /// Recovery could not read the manifest `CURRENT` names, or `CURRENT` itself, and
     /// used an older manifest whose every table is intact; everything flushed after
     /// it is lost.
@@ -1095,6 +1123,20 @@ pub enum TraceEvent {
         range: u64,
         /// The reads that wait there, without the one that was refused.
         waiting: u64,
+    },
+    /// A server made a Raft message that does not fit into a frame, so it was not sent, and a copy of it never
+    /// will be. Appends are cut to fit and nothing larger gets into a log, so no server should trace this. A
+    /// node with ranges traces the first of a range and a receiver, and a server with one group each.
+    // D-329: an append is cut by its bytes too.
+    RaftMessageTooLarge {
+        /// The server that made it.
+        server: u64,
+        /// The range that it is about.
+        range: u64,
+        /// The server that it is for.
+        to: u64,
+        /// Its length in bytes.
+        len: usize,
     },
     /// A leader's reads changed sides, at an answer that showed it (RAFT.md §1): it and
     /// the followers able to confirm a read stopped, or started again, to form a majority
@@ -2197,6 +2239,15 @@ pub enum TraceEvent {
         min: Duration,
         /// The most time an operation takes.
         max: Duration,
+    },
+    /// Every write that a node issues from now on to one of the files that a scenario means takes
+    /// this long or longer.
+    // D-331
+    WritesSlowed {
+        /// The node.
+        node: NodeId,
+        /// The least time such a write takes. Zero ends it.
+        least: Duration,
     },
     /// The disk of a node without power was taken out. The node has an empty one now.
     // D-305

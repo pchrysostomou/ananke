@@ -104,6 +104,7 @@ pub(crate) fn as_the_nodes_say(
         address: ([127, 0, 0, 1], 7000).into(),
         draining: node.draining,
         changes: 1,
+        store: None,
     };
     let described = |(id, range): (&RangeId, &RangeView)| RangeDescriptor {
         range: *id,

@@ -55524,6 +55524,79 @@ simulator moves.
 
 ---
 
+## D-326 — A range that was made after a node's loss needs no mark there, and a replica without a leader tells the meta range of its range (ananke#520)
+
+**Decided 2027-01-01.**
+
+**What was wrong.** A node that had lost its store gave a mark to each range that it did not have, also to one that was
+made after the loss, and its placeholders voted for nobody. So where a second node lost its store, a range split off in
+between stood still, though one node had all its data: in the simulator on each of 1,000 seeds (run 53167961425).
+
+**What is done.**
+- *The proof.* A rebuilt node takes a range R that it holds nothing of as any other node does, if a replica X here had
+  R's start key at a lower generation after the loss. X shows that if it has no mark, or has its word and has applied
+  the index that the word names, and if it is not frozen for a merge. R was made later then, and the lost store never
+  voted there (docs/VOTES_AFTER_A_LOSS.md). An install gives R no mark, and R's placeholder votes.
+- *A frozen X shows nothing.* Its keys go by an entry in its left neighbour's log, and its own log goes on behind the
+  freeze. So its word can come after a merge, and a split into R, that are older than the loss.
+- *The note.* An install that takes a part of its span from such an X writes the part and X's generation into its batch,
+  32 parts at most, with the number of X's store. A start reads it back. The vote, the note and the end of an older note
+  ask the same question of X (`shown`).
+- *Where R begins.* An install brings R's descriptor. For a vote the node looks into its replica of the meta range, and
+  answers at the next question. A record counts only where R never gained a key by a merge, since one that was cut need
+  not begin at R's start.
+- *Who tells the meta range.* The node that led R's parent at the split can have lost its store before it told, and then
+  R has no leader to tell. So a replica tells too that asks for votes and has heard no leader for ten longest election
+  timeouts, and again after ten more (the clock of D-234).
+- All of it holds only where a store that was built after a loss can vote again (D-315).
+
+**Check 20 is changed.** It refused each vote of a placeholder on a node that had lost a store. Now it lets one pass
+where the trace shows that the range was made after the last loss: the split lies behind the word of its parent on that
+node, or the parent was made so itself.
+
+**Turned down.** To ask the candidate where R begins: an older version does not know the packet. To take X's word alone
+as proof: a split from before the loss can still lie ahead of X. To let a frozen X speak that had its word before the
+freeze: that is right, but not enough by itself, as the first point under "What stays open" says. So R gets a mark.
+
+**How it was tested.** In each course node 3 of three, which lost its store once, is cut off while the range is split
+and comes back. Then R has to go on.
+- *Behind* (node 2 loses its store behind the split) goes on on 1,000 of 1,000 seeds. On 514 of them node 3 goes down
+  once more behind X's install, so it has the note from its disk. *Untold*, where nobody had told the meta range, goes
+  on on 1,000 as well. *Before* (node 2 had no word yet at the split) does on all 589 that come to it. In *Early* nothing
+  can show R's age, and R waits for its word as before, on 1,000 seeds (run 53289525670).
+- The first night over 10,000 seeds was red on eleven runs of *Behind* and *Untold* (run 53234065773), by two steps of
+  the scenario. On eight it went on before node 3 had its vote in every range: one that had had no leader yet did not
+  count. On three the two leaders that *Untold* needs did not come in 300 rounds, where a round trip takes longer than
+  an election timeout. Now the ranges of the founding count from the start, and the network is fast while leaders are
+  placed. All eleven go on. With the first step as before five are red again, with the second three (run 53289525670).
+- The last step has 200 election timeouts, and 1,000 where a round trip can take as long as one: 899 and 101 of the
+  1,000 seeds. A node that hears 300 timeouts late where R begins is red on 94 of 100, and with 1,000 for all on none
+  (runs 53202393185 and 53204092057).
+- R stands still on each seed that comes to it with `YoungRangeMarked`, the node before, and on 77 of 150 with
+  `LeaderlessRangeUntold`, where only a leader tells. `MarkedReplicaProves` (X has a mark) votes too early on 87 of 150,
+  `WordProvesAtOnce` (X has not applied enough) on 3. A broken node runs 150 seeds in every tier. The courses merge
+  nothing, so none comes to `ProofAtAnyGeneration` (R was merged away before the loss) or `FrozenReplicaProves` (this
+  node until a review). The library asks the node for its vote and the mark of an install: these four and the node
+  before are wrong in both, the right one in neither.
+- Fifteen planted faults are red at words written down before, beside green controls (these two runs, 53187612138 and
+  53188878835). Without a written note, or a start that reads it, R stands still on 52 of 100 seeds of *Behind*.
+- A search goes through all orders of splits, freezes, merges, installs, words and losses of node 3 on up to four keys.
+  The rule holds in ten worlds (up to 21,276,740 states), and each part left out is wrong in an order of 4 to 16 events.
+  It has no time, start or collection. How a split and an install apply is copied by reading (run 53213896912).
+
+**What stays open.**
+- A range that was split off behind a merge can still stand still for good (ananke#536). The range is split and merged
+  again, node 3 is cut off as the others apply the merge, they split once more and throw the log away, node 2 loses its
+  store, and node 3 comes back. What it has of the keys is a frozen X, so its placeholder is silent: on 98 of 100 seeds
+  to the end of the last step (run 53219254280), for good by reading. Where a frozen X did show its keys it was 98 as
+  well (run 53219267362): an install that ends X writes no note, so R got a mark.
+- On a slow network R's leader loses its office at each timeout in which the snapshot for node 3 did not get on, 37 to
+  42 times in 20 seconds on five of 1,000 seeds (run 53181937462). R goes on once node 3 has it.
+- A store may be given up only once the node that was replaced before is settled (D-320), as before. By reading, a
+  program of a version before ignores the note. Nobody ran one on such a store.
+
+---
+
 ## D-327 — A node has a line for each node beyond the three, and hears it by the store on that line alone
 
 **Decided 2027-01-01** as the first piece of `add`, in the program that runs real nodes (D-292, #43, #459).
@@ -55654,4 +55727,259 @@ a frame that goes and one that comes (reckoned, not run).
 
 ---
 
-_Next entry: D-329. Add one before implementing anything not covered above._
+## D-329 — An append is cut by its bytes too, and what can never travel in one is refused before it is in a log (RAFT.md §1; ananke#454; after D-072, D-299 and D-301)
+
+**Decided 2027-01-02.**
+
+**What was wrong.** A leader cut an append by the number of its entries, 64, and by nothing else. A message above a
+frame of 16 MiB is never sent, and only a counter moved. So a follower that lacked 64 entries of more than 256 KiB each
+got nothing more: at each heartbeat its leader made the same append again. Where both followers of three lacked them,
+writes were not answered any more. A node with ranges refuses a value above 128 KiB (D-299), so it could not come to
+that there. The server of one group and a host of somebody else have no such bound.
+
+**Decision.**
+- *The cut.* `RaftConfig::max_append_bytes`, 1 MiB. An append ends before the entry that would take it over, and has one
+  entry at least. An entry counts its command and 128 bytes, as in D-301. In a frame it has 21 bytes beside its command,
+  so an append full of commands is shorter than it counts. A configuration counts 128 bytes too and has more: 5,354 from
+  five servers to five others with the longest addresses. 64 entries of such changes are 257 kB, far from a frame.
+- *Why 1 MiB.* Eight appends are on their way to a follower at most. That is 8 MiB for a range, half of a frame that
+  several ranges share, and a quarter of the 32 MiB that a node queues for one receiver (D-072). By the old rule eight
+  appends of the largest writes were 66 MiB. But what one step of a node makes for a receiver goes in one frame, and the
+  receiver has none of it before the last byte. So on a slow link a follower calls an election meanwhile: at 10 Mbit/s a
+  frame of 7.3 MB took 5.9 s, and 3 to 4 elections were won on each of four seeds. With a frame for each message none
+  was, nor at 100 Mbit/s (ananke#549, [53298738479](https://github.com/pchrysostomou/ananke/actions/runs/53298738479)).
+- *The refusal.* `RaftConfig::max_command`, 16 MiB less 1,024 bytes for what stands around a command in its frame. The
+  core refuses a longer one, whether it leads or not, and both servers answer `TooLarge`, which is final. All commands
+  of a client and of the node itself come this way. There is no batch and no transaction yet. A change of voters is
+  refused where its joint entry could be too long, with 1,024 bytes for each server.
+- *What a log has already.* An earlier version may have taken a longer command. It is sent if it fits a frame. If not,
+  the group answers nothing until another server leads, as before: on 2 of 8 seeds no write was answered in 20 s
+  ([53291416605](https://github.com/pchrysostomou/ananke/actions/runs/53291416605)). Now the trace shows it.
+- *At the door* a node now also refuses a split at a key above 4 KiB, and a record of a node whose address has more than
+  512 bytes. That address stands in the joint entry of each change that brings the node in.
+- *Nothing is silent.* A server that makes a message above a frame traces `RaftMessageTooLarge`, a node for the first of
+  a range and a receiver, and the program's log has it as a warning. The invariants' checker of `ananke-raft` takes it
+  for a violation, so each sweep that asks the checker turns red.
+- *A node's frames* are as long as `max_command` and 1,024 bytes, and never longer than its socket sends. So what the
+  core lets into a log fits, and a test can run with short frames.
+
+**A value keeps its bound of 128 KiB.** Nothing of the append hangs on it any more. It is not raised here: what larger
+values cost in a log of 8 MiB and in the memtable no run has shown.
+
+**Turned down.** *An entry cut over several messages:* nothing on the other side puts a message together (D-072). *A
+check in each server alone:* a road into the log that somebody forgets would stay open.
+
+**How it is tested**
+- *Cores alone* (`crates/ananke-raft/tests/append_bytes.rs`), 150 runs on a wire that loses, repeats and mixes up. Each
+  append is a piece of its sender's log, keeps the bound or has one entry, and has as many as fit; in the end all three
+  logs are the same. The leader of before is caught on each run.
+- *One group with the frames of the product* (`crates/ananke-raft/tests/large.rs`). A command of the longest length
+  reaches all three servers and is read back, and one byte more is refused. 90 clients write 300 KiB each while the
+  leader is cut off from both followers for 600 ms: all are answered, and by the leader of before not all, since it
+  makes an append that fits no frame for both (this and the cores:
+  [53227379993](https://github.com/pchrysostomou/ananke/actions/runs/53227379993)).
+- *Three nodes with frames of 256 KiB* (`sim/large.rs`), and all that counts in bytes as much smaller. A tier has 1,000
+  seeds of it at most, for its cost: 2,200 CPU seconds for the one where both followers lack the values. The four rows
+  of the night are weighed on two machines (run 53236981730). On 100 seeds the server that was away had all 80 values at
+  most 2 s after its start, and where both followers lacked them all 200 writes were answered within 4.5 s and had by
+  every server 1.1 s later. Both have 6 s. By the leader of before, on each of 20 seeds, that server still lacked values
+  after 6 s, and not every write was answered
+  ([53233596249](https://github.com/pchrysostomou/ananke/actions/runs/53233596249)). The largest write that a node takes
+  reaches all three and is read back. One byte more is refused, and so are a split at a longer key and a change to 256
+  servers.
+- *Eleven planted faults,* each red at the assertion that is meant for it, beside a green control of its run
+  ([53230288934](https://github.com/pchrysostomou/ananke/actions/runs/53230288934),
+  [53231731571](https://github.com/pchrysostomou/ananke/actions/runs/53231731571),
+  [53235679532](https://github.com/pchrysostomou/ananke/actions/runs/53235679532)). The library and the sweeps `own`,
+  `node`, `raft` and `returning` are green at 100 seeds, in the run of the three nodes.
+
+**No seed moves:** the simulator's 185 older families have the digests of before (run 53236970640).
+
+---
+
+## D-330 — Range 0 has on record which disk a number has, and gives a number to one disk alone
+
+**Decided 2027-01-02** as the first part of the second piece of `add`, in the program that runs real nodes (D-292,
+D-327, #43, #459). The command and its steps come behind it.
+
+**Question.** Two machines can say that they are node 4. Who says which one is? Range 0 compared an address and whether
+the node is to go, and no store, so it told both "done".
+
+**Decided** (`registry.rs`; SHARD.md §2).
+- *The record names the store, and how many the number has had:* `NAME CHANGES store STORE count COUNT`, behind
+  `draining` as before. `AddNode` carries both under a new tag, 27. This is for the nodes beyond the three: range 0 has
+  a record of each of the three from its first state on, without a store, and refuses each change of it. Their stores
+  are on the list in `NODE`.
+- *One compared write.* A store goes on record where the number has no record at all, with the count 1 and by the node's
+  name. The same store hears the record as its answer, so the order can come twice. Another one is refused, also where
+  the record names no store. An old copy of an order is refused by the count of the changes, as before (D-277).
+- *Three rules for what a record holds from now on.* None is deleted, and no number given twice. The store
+  `ffffffffffffffff` means gone for good: no node draws it, and no order takes such a record back. An `AddNode` that
+  takes `draining` back names the store on record: it brings back a node, never a disk.
+- *Without a store nothing changes.* The command and the record have the bytes of before. A cluster whose nodes have no
+  identity names none, and neither does one that never adds a node.
+- *An older program reads no record that names a store.* It skips the entry that brings it, so its data differs, and an
+  apply that meets such a record fails. So whoever writes the first one has to ask the three whether they are of this
+  version. `Here` says it: no program from before D-327 sends the lines beyond the three, and so no release up to 0.4.0.
+  One that was built from main between D-327 and D-330 sends them too and is not told apart, but no release lies there.
+  RELEASES.md says what has to come first.
+
+**Turned down.**
+- *A command of its own for the store.* Each place that tells an `AddNode` from other commands would need it beside
+  that.
+- *Range 0 refuses an `AddNode` without a store.* It cannot know whether the nodes have an identity, and all of its
+  replicas have to come to the same answer.
+
+**What was found on the way.** In the first form an order that named `ffffffffffffffff` itself took back the record of a
+node that is gone for good. The test that was written before it was red there.
+
+**Tested.**
+- *The rules,* on an engine with the first state of a cluster (`registry.rs`): ten orders one after the other, with a
+  second machine, a removal and late copies among them, and what may be a first record. `StoreNotCompared` is range 0 as
+  it was: it gives the second machine the record of the first as its answer. `ReplacesIgnored` gives the number to
+  whoever comes last. Both are caught there.
+- *An older program:* the test holds its reader as it was. That one reads each record without a store as this version
+  does, and none with one. The bytes of the command are written out.
+- *In place of the right code,* each red at the words written down before, beside a green control of the same run: both
+  broken nodes, `draining` taken back without a store, and the count and the store swapped (run 53229041408); a record
+  taken back that is gone for good, and a record without a store that says its count (run 53233606440).
+- *The whole way of such an order* (`sim/ranges/registration.rs`): through the leader of range 0, its log, the apply of
+  each replica and two starts of all nodes. At the end each replica leads, and each says the same record. Where `apply`
+  drops the store it is red at the first answer, beside a green control (run 53293682228). Nothing caught that before:
+  1,891 tests of ananke-shard, ananke-sim and `ranges` stayed green with the same fault (run 53288870370).
+- *Beside it:* all tests of `ranges`, `names` on 100 seeds, and the libraries of ananke-raft, ananke-shard and
+  ananke-server (run 53230232623). The 14 older tests of `sim/ranges/registration.rs` are in the library of ananke-sim.
+  That one and the library of ananke-shard are green in run 53293682228, on the main that this comes to. The other runs
+  named here had the same code of this change on another base.
+
+**Left open.**
+- Nothing writes such a record yet. The command does, and the node that comes has to ask the three first.
+- `replace` of a node beyond the three writes the next count with a new store. Range 0 refuses that until then.
+
+---
+
+## D-331 — The engine has a bound on its full memtables, and new work asks for room before it gets a number (`crates/ananke-storage/src/engine.rs`, `room.rs`; the engine's half of ananke#456; beside D-021, D-294 and D-301)
+
+**Decided 2027-01-02.**
+
+**What was missing.** A full memtable goes into a queue, and one flusher makes tables of the queue, oldest first. The
+queue had no bound, and nobody waited for the flusher. Where writes come faster than the disk takes tables the queue
+grows for as long as that lasts, and the log with it: to 76 to 78 full memtables in the test below.
+
+**Decision.** `EngineConfig::full_memtables` says how many full memtables may wait, four by default.
+- *Who brings new work awaits `Engine::room`* and then calls `write`, with nothing awaited between. Meanwhile he goes on
+  polling the writes that he has under way, or has dropped them: a write counts until it has its answer.
+- *There is room* while the full memtables, and those that will be full once everything that has a number has come to
+  its memtable, are fewer than that. Without the second part all who are let in at one moment go past the bound
+  together. So on one thread the queue holds `full_memtables` at most, whatever the size of a write, as long as
+  everybody asks and awaits his write.
+- *It does not hold where writes are given up behind their number.* Such a write counts no more, or its room would never
+  come back, and still comes to a memtable with the next one that is awaited. 200 of them, each of which had asked, made
+  22 full ones where three may wait (run 53297935773).
+- *`write` itself never waits.* It gives a record its number at once, and a record with a number must not wait for one
+  that has none: the log writes them in the order of their numbers.
+- *Those who wait stand in a line.* Only the first looks for room. As he goes on he calls the next, who finds the first
+  one's write counted. One who has just come does not overtake them. The first is called whenever there is less that
+  counts: behind a flush, a write that is done, failed or given up, and the end of the engine.
+- *Nobody waits for an engine that makes no table any more.* One that has failed or is replaced lets everybody on, and
+  once it has ended each write gets the error that it ended with (D-294, D-303). A quiesced one (D-044) takes them as
+  before. A retirement calls at its beginning: its flusher begins nothing from then on, and whoever asked can give it up
+  before its end. Until that end a write is still done, in the store that goes.
+- *What does not ask.* The flusher needs nothing that waits for room (D-023). A checkpoint, an install and a range
+  delete do not ask either, so none of them can wait for a flush that waits for them; an install adds the memtable that
+  is being filled to the queue. Any other write that does not ask goes in on top of the bound, so it has to be small.
+- *Why four.* Level 0 is compacted at four tables, and the flusher makes no table meanwhile, so as many memtables may
+  fill during a round as the next one takes in. That is 16 MiB with the program's memtable of 4, beside the one that is
+  being filled, and 256 with the engine's own of 64. A compaction that is too slow holds up the queue as well.
+- *It can be seen.* `EngineFull` says in the trace that the first one begins to wait, and each has one end, with the
+  time: `EngineHasRoom`, or `EngineWaitGivenUp` where the last one gives it up. That is an event of its own because the
+  engine can be full still, and the other one would say that it is not. The program's log has the first as a warning.
+
+**What is open.** No server asks for room yet, so nothing that a node does is different, and a node's memory still has
+no bound. #456 stays open for that. Three texts come with it: SHARD.md gives a node 64 MiB for its memtables, and with
+the engine's defaults it will be up to five times that; SPEC.md 2.3 reads as if everybody asked; RUNNING.md is silent.
+
+**Turned down.** *A wait inside `write`:* the number is given by then. *A bound in bytes:* a memtable has its size, so
+the number says it. *To call everybody after a flush:* all but a few would lie down again, and one who has just come
+could take the place of one who waits. *To slow the writers down by and by:* that needs a measure of the disk.
+
+**How it is tested.** `Sim::slow_writes` makes the writes to the files that a test means take a given time or longer. In
+`crates/ananke-storage/tests/room.rs` eight writers never pause and each write of a table takes 2 ms, 20 seeds a test.
+- At most three full memtables waited, where three may, and all 320 writes had their answer and were there after a loss
+  of power. 308 to 312 had waited, in one stretch, and it is the same over 500 seeds. `Variant::QueueHasNoBound`, the
+  engine as it was, is the pair on the same seeds.
+- While they wait the power goes, the disk refuses a table or a write of the log, another store takes the place of this
+  one, or a copy, an install and a range delete are made. Nobody waits for ever, and nobody is told what is not so.
+- *Mended since the first form, each with its test:* at a bound of one a memtable that is full to the byte, and writes
+  that counted twice; a wait or a retirement that is given up; a write that has failed and that its caller still has.
+- Planted faults, each red at words written before, beside green controls: twelve in runs 53229720304, 53231610709 and
+  53232101428, and seven in runs 53307222773, 53307244321 and 53308591788. One of the seven passed the first form of the
+  log's test, which is another one for that reason.
+
+**No seed moves.** No run of today asks for room, and what a write counts is drawn from nothing and traced nowhere. The
+digests of the 185 older families are the same, 1,850 runs (run 53308592028).
+
+## D-334 — A client's write, an append and an apply wait until the node's engine has room, and the node goes on (`crates/ananke-shard/src/room.rs`, `node.rs`, `round.rs`, `server.rs`; the servers' half of ananke#456; beside D-331)
+
+**Decided 2027-01-02.**
+
+**What was missing.** Since D-331 the engine has a bound on its full memtables and a way to wait for room, and no
+server asked. So where the clients are faster than the disk a node went on to take memory as long as that lasted.
+
+**Decision.** Three things in a node with ranges ask for room before they write.
+- *A client's write*, where its range is led here, before it is proposed. All of them stand in one line of the node, in
+  the order in which they came. One whose range loses its leader meanwhile is answered at once, as any write that comes
+  to a server that does not lead, and the client goes elsewhere.
+- *An append that brings entries*, before the step of its core, and each one behind it for that range. One that the core
+  refuses, or whose entries it has, writes nothing and waits for nothing.
+- *An entry*, before it is applied, and before the hold that an install waits for, never inside it. Without this there
+  is no bound: each value goes to the engine twice, in the log and applied. A `Merge` does not ask, since a core stands
+  still for as long as its job takes.
+
+*The `raft` task never waits.* It goes on with ticks, votes, answers, reads and heartbeats. A task of its own waits for
+the engine, one at a time, and puts a word into the queue of the node's own inputs (`Local::Room`). An arm more in the
+loop would draw from the schedule at each turn and move every seed. At the end of each event the first one in the line
+whose core can take a step goes on, as long as there is room.
+
+*What a leader hears of a follower that keeps appends.* A heartbeat names the last entry that was sent, which this
+follower does not have yet. It would say no, and be sent all of it again at each heartbeat. So the core gets the
+heartbeat with the previous entry of the first append that is kept. Its leader could have sent that. The yes moves
+nothing at the leader, and what is kept stays in flight, eight appends at most. The core also hears of each append that
+is kept, in the same form, so its election timer, the leader's reads and the lease do not wait for a disk.
+
+*Neither line grows without a bound.* The waiting writes take as many bytes as the node's inbox may (`inbox_bytes`), and
+the appends half as many. A write past that is refused as a read past its bound is (D-295): it was not proposed. A copy
+of a write that waits is dropped and not refused, since the client would take that for the write's answer and have it
+done elsewhere too. An append past the bound is dropped as a lost packet is. Where it is the first of its range its mark
+stays, so the heartbeats still get a yes, and when there is room the leader hears no and sends it again.
+
+*What was let on counts at once* (`Engine::let_on`). A round sends its messages before the engine has its writes, and an
+apply reads before it writes. Without this two of them could find the same room.
+
+*What does not ask:* a term and a vote, the cut of a log, a take, an install, and what a leader proposes for itself: the
+entry of its term, a change of the voters, a split, the entries of a merge. They are small, or make room themselves.
+
+**No write is given up behind its number**, by the code: a persist lives in `Persists` until it has resolved, and that
+lives as long as the `raft` task's loop; the loop's `race` borrows it and drops only the borrow. An apply lives in its
+job, which the `apply` task awaits to its end. Both end with the node alone. And no store of a node with ranges is
+retired while it serves: `Engine::retire` has one caller there, before the node starts (`identity/disk.rs`).
+
+**The server of one group** in `ananke-raft` does not ask. No program runs it, and the sweep `raft` writes little.
+
+**How it is tested.** `sim/full.rs`: three servers, each write of a table takes 20 ms, and 32 clients never pause.
+- No server ever has more than four full memtables, and one more that an install flushes. Every write has its answer, no
+  range has an election, and the clients' history and the checks of the cores and ranges hold. Two known-broken pairs on
+  the same seeds: an engine without a bound goes past four, and `WaitsInTheLoop` has elections.
+- The server that leads most ranges is cut off, or crashes, while writes wait there: the same, but for the elections.
+- Units of `round.rs` and `room.rs` say what a leader hears, that a round counts what it brings, and how both lines end.
+
+**What is open.** No run has a range that is moved, split, merged or removed while its writes wait. A read at a server that
+does not lead still gets no answer (D-076), which this sweep met: its clients ask the next server.
+
+**Turned down.** *To wait in the persist or in the loop:* the node answers no heartbeat meanwhile. That is
+`NodeVariant::WaitsInTheLoop`. *To take the entries out of an append and answer it:* the leader sends the next ones as
+fast as the network goes. *To refuse a write at once where there is no room:* the client would ask again and again.
+
+---
+
+_Next entry: D-335. Add one before implementing anything not covered above._

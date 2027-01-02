@@ -21,6 +21,7 @@ pub mod ikey;
 pub mod manifest;
 pub mod memtable;
 pub mod merge;
+mod room;
 pub mod sst;
 pub mod turnstile;
 pub mod wal;
@@ -28,8 +29,8 @@ pub mod wal;
 pub use compaction::Compaction;
 pub use damage::is_damage;
 pub use engine::{
-    CheckpointInfo, Engine, EngineConfig, EngineRecovery, InstallInfo, InstallRefused, OpenRefused,
-    Rejected, Remains, Snapshot, SpanInstall, SpanSource, Write, WriteBatch,
+    CheckpointInfo, Engine, EngineConfig, EngineRecovery, InstallInfo, InstallRefused, LetOn,
+    OpenRefused, Rejected, Remains, Room, Snapshot, SpanInstall, SpanSource, Write, WriteBatch,
 };
 pub use memtable::{Memtable, Value};
 pub use wal::{

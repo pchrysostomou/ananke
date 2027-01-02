@@ -57,7 +57,7 @@ use ananke_env::{
 };
 use ananke_raft::apply::{Command, Outcome, SplitRefusal, apply_command, user_key, user_key_of};
 use ananke_raft::client::{Reply, Request, Response};
-use ananke_raft::core::{RaftConfig, Role, SnapshotAction, Variant, Variants};
+use ananke_raft::core::{FRAME_ROOM, RaftConfig, Role, SnapshotAction, Variant, Variants};
 use ananke_raft::format::{Verdict, check_format, record_numbered_format};
 use ananke_raft::message::{Incarnation, NO_STORE};
 use ananke_raft::node::{Start, StartOrder, start_store};
@@ -88,6 +88,7 @@ use crate::identity::{Named, named};
 use crate::ids::{self, IdBlocks};
 use crate::inbox::{Inbox, Received};
 use crate::install::{self, SnapAnswer, SnapJob};
+use crate::made_after;
 use crate::merge::{AbortRecord, Entry as MergeEntry, Question};
 use crate::meta;
 use crate::node::{
@@ -102,6 +103,7 @@ use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
 use crate::registry::{self, Joining, NodeRecord, PeerLookup, RootAnswers};
 use crate::reseed::{Candidate, StartDir, UNFINISHED_RESEED, generation_of, reseed_dir, start_dir};
+use crate::room::{NewWork, Space, bytes_of};
 use crate::round::{Cores, HeldFor, Unheld};
 use crate::snapshot::{self, Identity, Snapshots};
 use crate::summary::{Described, NodeSummary};
@@ -1242,6 +1244,9 @@ pub enum Local {
     /// The node is to count in how many ranges it is not settled.
     // D-320
     Settles(settled::Placed),
+    /// The engine has room for somebody who waits at the node ([`Host::tell_of_room`]).
+    // D-334
+    Room,
 }
 
 /// The node's host: its socket, its engine, and a store and a replica per range.
@@ -1253,9 +1258,13 @@ pub struct ServerHost<E: Environment> {
     peer_lookup: Option<PeerLookup>,
     quiet: Option<Arc<Mutex<QuietRanges>>>,
     /// The `raft` task's own queue. The host puts something in it for
-    /// [`RangeVariant::GcBeforeRemovalCommitted`] alone ([`Local::RemovalAppended`]).
+    /// [`RangeVariant::GcBeforeRemovalCommitted`] alone ([`Local::RemovalAppended`]), and the word that the engine has
+    /// room ([`Local::Room`]).
     // D-229
     local: Queue<Local>,
+    /// The node's engine, for those who wait for room in it.
+    // D-334
+    space: Arc<dyn Space>,
     stores: Arc<Mutex<BTreeMap<RangeId, Arc<RaftStore<E>>>>>,
     replicas: Arc<Mutex<BTreeMap<RangeId, Arc<Mutex<Replica>>>>>,
     /// The records of the replicas that this node gave up, by range: what each had proposed
@@ -1509,6 +1518,24 @@ impl<E: Environment> ServerHost<E> {
         if let Some(descriptor) = lock(&self.descriptors).get(&range).cloned() {
             self.meta.push(MetaJob::Send { range, descriptor });
         }
+    }
+
+    /// Whether the node tells the meta range of a range that it does not lead: its replica `core` there asks for votes, and
+    /// has heard no leader for so long that the node asks whether it is still of use ([`QuietRanges::due`]). The same clock
+    /// puts the pause between two times, so the meta range gets no more of it than of those questions.
+    ///
+    /// A right half is told of by whoever led its parent as the split was applied, and by each leader of its own. The one
+    /// can have lost its engine before it told. Then the other never comes where the vote that is missing is that of a node
+    /// which was rebuilt after a loss: it votes there once its replica of the meta range shows where the range begins
+    /// ([`crate::made_after`]).
+    ///
+    /// The replica need not lead. What it says of its range was so at the generation that it says, and the meta range
+    /// keeps what it has of that generation or a later one ([`meta::merge`]).
+    // D-326
+    fn tells_without_a_leader(&self, core: Option<&Raft>) -> bool {
+        let untold = RangeVariant::LeaderlessRangeUntold;
+        let asks = |core: &Raft| matches!(core.role(), Role::PreCandidate | Role::Candidate);
+        self.raft.votes_again() && !self.range_variants.contains(untold) && core.is_some_and(asks)
     }
 
     /// Asks the `meta` task for a refill of the node's block of range ids when the
@@ -2241,7 +2268,8 @@ impl<E: Environment> ServerHost<E> {
             at.last_term,
             Some(config.clone()),
             Vec::new(),
-            self.on_a_reseed,
+            // As the install wrote it: a range that was made after the loss has no mark (D-326).
+            self.on_a_reseed && !self.switching.made_after.is_young(range),
         );
         // The quarantine the install wrote on a node a re-seed rebuilt (D-035): this
         // replica may be one whose votes were in the engine the node lost.
@@ -2294,6 +2322,13 @@ impl<E: Environment> Host for ServerHost<E> {
             let Some(descriptor) = lock(&self.descriptors).get(&range).cloned() else {
                 continue;
             };
+            // D-326
+            if self.tells_without_a_leader(cores.core(range)) {
+                self.meta.push(MetaJob::Send {
+                    range,
+                    descriptor: descriptor.clone(),
+                });
+            }
             let incarnation = lock(&self.stores)
                 .get(&range)
                 .map(|store| store.incarnation());
@@ -2325,7 +2360,7 @@ impl<E: Environment> Host for ServerHost<E> {
             Local::MergeAsks { right, .. } | Local::InstallAsks { right, .. } => *right,
             // It is the node's, and the loop ends before it asks for a range (`ends`), or has counted by then
             // (`inspect_local`).
-            Local::Failed(_) | Local::Settles(_) => ROOT_RANGE,
+            Local::Failed(_) | Local::Settles(_) | Local::Room => ROOT_RANGE,
         }
     }
 
@@ -2335,6 +2370,43 @@ impl<E: Environment> Host for ServerHost<E> {
             Local::Failed(error) => Some(copy_of(error)),
             _ => None,
         }
+    }
+
+    // D-334: new work waits before it gets a number.
+    fn new_work(&self, local: &Self::Local) -> Option<NewWork> {
+        let Local::Write { request, .. } = local else {
+            return None;
+        };
+        Some(NewWork {
+            number: (request.client, request.seq),
+            bytes: request.command.encode().len(),
+        })
+    }
+
+    // D-334: the answer that a read gets which is one too many (D-295).
+    fn refuse_work(&self, local: Self::Local) {
+        if let Local::Write {
+            range,
+            from,
+            request,
+            ..
+        } = local
+        {
+            let reply = Reply::NotLeader { leader: None };
+            self.answer_later(range, from, request.client, request.seq, reply);
+        }
+    }
+
+    fn tell_of_room(&self) {
+        let (room, local) = (self.space.room(), self.local.clone());
+        self.env.spawn("room", async move {
+            room.await;
+            local.push(Local::Room);
+        });
+    }
+
+    fn says_room(&self, local: &Self::Local) -> bool {
+        matches!(local, Local::Room)
     }
 
     fn inspect_local(&self, local: &Self::Local, cores: &Cores) -> bool {
@@ -2673,6 +2745,7 @@ impl<E: Environment> Host for ServerHost<E> {
             | Local::InstallAsks { .. }
             | Local::MergeFinished { .. }
             | Local::Settles(_)
+            | Local::Room
             | Local::Failed(_) => return None,
             // The four answers that are a step of the range's core, as the `apply`
             // task's `Applied` is. The other three are not inputs at all and were
@@ -3951,6 +4024,20 @@ impl<E: Environment> Host for ServerHost<E> {
         })
     }
 
+    // D-329: what can never travel in an append is refused, and the client hears that it is for good.
+    fn too_large(&self, range: RangeId) -> Boxed<'_, io::Result<()>> {
+        Box::pin(async move {
+            let taken = self
+                .replica(range)
+                .and_then(|replica| lock(&replica).refuse(false));
+            if let Some((from, client, seq)) = taken {
+                let reply = Reply::Outcome(Outcome::Refused(SplitRefusal::TooLarge));
+                self.answer_later(range, from, client, seq, reply);
+            }
+            Ok(())
+        })
+    }
+
     fn apply(&self, job: ApplyJob) {
         self.hand_over(job);
     }
@@ -5025,6 +5112,16 @@ impl<E: Environment> Applier for ServerApplier<E> {
                 (Some(store), ApplyWork::Record) => return self.take(range, &store, false).await,
             };
             for entry in entries {
+                // D-334: an entry waits for room as the append that brought it did, or the engine would take each value
+                // a second time without a bound. Not inside the hold below: an install of the range waits for that
+                // one, and makes the room itself. A merge does not ask, since a core stands still for it.
+                let _let_on = match merges {
+                    true => None,
+                    false => {
+                        store.engine().room().await;
+                        Some(store.engine().let_on(bytes_of(&entry)))
+                    }
+                };
                 // Held to the end of this pass, so an install of the range switches before
                 // the entry or after it, and the question below has one answer until the
                 // entry is applied (D-220). An entry that passed it and reached the store after
@@ -5156,19 +5253,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                 // An entry of a merge (SHARD.md §6), for `change_state`.
                 // D-259
                 let state_entry = applied_command.and_then(merge::state_entry);
-                let registration = match applied_command {
-                    Some(Command::AddNode {
-                        node,
-                        address,
-                        replaces,
-                    }) => Some((ServerId(*node), address, false, *replaces)),
-                    Some(Command::RemoveNode {
-                        node,
-                        address,
-                        replaces,
-                    }) => Some((ServerId(*node), address, true, *replaces)),
-                    _ => None,
-                };
+                let registration = applied_command.and_then(registry::Registration::of);
                 let config = match &entry.payload {
                     Payload::Config(config) if !range.is_system() => Some(config),
                     _ => None,
@@ -5201,7 +5286,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                             return self.fails(error);
                         }
                     }
-                } else if let Some((node, address, draining, replaces)) = registration {
+                } else if let Some(asked) = registration {
                     // The record is read from the state before this entry. A root
                     // snapshot switch and this read/write must see one another in order.
                     let _hold = if late {
@@ -5213,15 +5298,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                         continue;
                     }
                     let result = if range == ROOT_RANGE {
-                        crate::registry::apply(
-                            &store,
-                            entry.index,
-                            node,
-                            address,
-                            draining,
-                            replaces,
-                        )
-                        .await
+                        registry::apply(&store, entry.index, &asked, self.sock.rules()).await
                     } else {
                         store
                             .apply(entry.index, WriteBatch::new())
@@ -5232,10 +5309,11 @@ impl<E: Environment> Applier for ServerApplier<E> {
                         Ok((effect, value)) => {
                             meta_effect = Some(effect);
                             if effect == ApplyEffect::Took {
-                                let event = if draining {
-                                    TraceEvent::NodeRemoved { node: node.0 }
+                                let node = asked.node.0;
+                                let event = if asked.draining {
+                                    TraceEvent::NodeRemoved { node }
                                 } else {
-                                    TraceEvent::NodeAdded { node: node.0 }
+                                    TraceEvent::NodeAdded { node }
                                 };
                                 self.env.trace(event);
                             }
@@ -6228,6 +6306,8 @@ pub(crate) async fn run_at<E: Environment>(
     let ids: Arc<Mutex<IdBlocks>> = Arc::new(Mutex::new(IdBlocks::new(env.rng().next_u64())));
     let addrs: BTreeMap<ServerId, SocketAddr> = servers.iter().copied().collect();
     let inbox = Arc::new(Inbox::new(inbox_bytes));
+    // D-329: what the core lets into a log fits into a frame, whatever the setting is.
+    let longest_frame = (raft.max_command.saturating_add(FRAME_ROOM)).min(sock.largest());
     let local: Queue<Local> = Queue::new();
 
     // The `net` task: one socket for the whole node. A frame carries messages of
@@ -6730,6 +6810,7 @@ pub(crate) async fn run_at<E: Environment>(
     // The splits that the ranges here have on record as open (SHARD.md §5).
     // D-262
     let mut open: Vec<(RangeId, Vec<OpenSplit>)> = Vec::new();
+    let mut gone: Vec<(RangeId, Vec<made_after::Gone>)> = Vec::new();
     // The initialised replicas this start restated, for `RangesRestated` (§8).
     let mut restated: Vec<u64> = Vec::new();
     for (range, store, recovered) in opened {
@@ -6748,6 +6829,11 @@ pub(crate) async fn run_at<E: Environment>(
         if !range_variants.contains(RangeVariant::OpenSplitsUnnamed) {
             let recorded = open_splits::recorded(&store).await;
             open.push((id_of, recorded.map_err(failed)?));
+        }
+        // D-326
+        if rebuilt_before && raft.votes_again() {
+            let recorded = made_after::recorded(&store).await;
+            gone.push((id_of, recorded.map_err(failed)?));
         }
         // Q13, D-057: each core seeded from `n{id}/r{range}/protocol`, so two ranges
         // on one node draw different election timeouts — and so that range r's
@@ -6899,6 +6985,10 @@ pub(crate) async fn run_at<E: Environment>(
     }
     // D-262
     open_splits::start(&switching.open, open, &stores, &marks);
+    // D-326
+    for (range, gone) in gone {
+        switching.made_after.set(range, gone);
+    }
     let votes = (!range_variants.contains(RangeVariant::PlaceholderNeverVotes))
         .then(|| votes::Votes::new(&env, anchor.clone(), marks.clone(), unread, &raft));
     let resend = Duration::from_nanos(raft.tick_nanos.saturating_mul(raft.election_ticks.0));
@@ -6923,7 +7013,10 @@ pub(crate) async fn run_at<E: Environment>(
         descriptors.clone(),
         range_variants,
     ));
+    // D-334: a disk that is slower than the clients makes them wait.
+    cores.share_space(engine_of_node.clone(), inbox_bytes);
     let host = ServerHost {
+        space: engine_of_node.clone(),
         marks: marks.clone(),
         env: env.clone(),
         id,
@@ -7178,7 +7271,7 @@ pub(crate) async fn run_at<E: Environment>(
             ranges: range_variants,
         },
         cores,
-        Outbox::with_frame_cap(sock.largest()),
+        Outbox::with_frame_cap(longest_frame),
         host,
     )
     .tracing_rounds(trace_rounds);
@@ -7961,6 +8054,9 @@ mod failed_open_tests;
 mod fence_tests;
 
 #[cfg(test)]
+mod made_after_tests;
+
+#[cfg(test)]
 mod promise_tests;
 
 #[cfg(test)]
@@ -8682,6 +8778,78 @@ mod tests {
         assert!(!kept_past_the_switch(380, 383, buggy));
     }
 
+    /// A replica that has heard no leader for so long that its node asks whether it is still of use tells the meta range of
+    /// its range too, where it asks for votes. One that waits for a word asks for none.
+    // D-326
+    #[test]
+    fn a_replica_that_asks_for_votes_in_vain_tells_the_meta_range_of_its_range() {
+        use crate::collection::QuietRanges;
+        use ananke_env::sim::{Sim, SimConfig};
+        const R2: RangeId = RangeId(2);
+
+        let mut sim = Sim::new(SimConfig::new(7));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let told: Arc<Mutex<Vec<[usize; 2]>>> = Arc::default();
+        env.clone().spawn("test", {
+            let (env, told) = (env.clone(), told.clone());
+            async move {
+                let mut host = install_host(&env, 0, NodeVariants::correct()).await;
+                let config = Configuration::of(&host.initial);
+                let pause = Duration::from_secs(1);
+                let untold = RangeVariants::of(&[RangeVariant::LeaderlessRangeUntold]);
+                let right = RangeVariants::correct();
+                for (rule, marked, variants) in [
+                    (true, false, right),
+                    (true, true, right),
+                    (false, false, right),
+                    (true, false, untold),
+                ] {
+                    host.raft.names_stores = rule;
+                    host.raft.rebuilt_stores_vote = rule;
+                    host.range_variants = variants;
+                    host.meta = Queue::new();
+                    host.quiet = Some(Arc::new(Mutex::new(QuietRanges::new(pause))));
+                    let mut core = Raft::restore_compacted(
+                        ServerId(1),
+                        config.clone(),
+                        RaftConfig {
+                            range: R2.get(),
+                            ..host.raft.clone()
+                        },
+                        7,
+                        2,
+                        None,
+                        0,
+                        0,
+                        None,
+                        Vec::new(),
+                        marked,
+                    );
+                    for _ in 0..1_000 {
+                        core.step(Input::Tick);
+                    }
+                    let mut cores = Cores::new(NodeVariants::correct());
+                    cores.insert(R2, core);
+                    // The first look starts the clock. The third and the fifth come as a question is due.
+                    for _ in 0..5 {
+                        host.ticked(&cores);
+                        env.clock().sleep(pause / 2).await;
+                    }
+                    let own = lock(&host.descriptors)[&R2].clone();
+                    let says = |job: &MetaJob| match job {
+                        MetaJob::Send { range, descriptor } => *range == R2 && *descriptor == own,
+                        _ => false,
+                    };
+                    let asks = |job: &MetaJob| matches!(job, MetaJob::CheckRemoval(_));
+                    lock(&told).push([host.meta.count(says), host.meta.count(asks)]);
+                }
+            }
+        });
+        sim.run_for(Duration::from_secs(20));
+        assert_eq!(*lock(&told), [[2, 2], [0, 2], [0, 2], [0, 2]]);
+    }
+
     #[test]
     fn collection_waits_for_a_committed_entry_that_has_not_applied() {
         use crate::collection::QuietRanges;
@@ -8909,6 +9077,7 @@ mod tests {
             .await
             .expect("a bind");
         ServerHost {
+            space: Arc::new(crate::room::AlwaysRoom),
             marks: Marks::default(),
             env: env.clone(),
             id: ServerId(1),
@@ -10407,6 +10576,13 @@ mod tests {
                     .expect("the switch left a replica");
                 lock(&seen).push((false, created.settled(), created.quarantined()));
                 lock(&words).push((None, created.told_at()));
+                // D-326: one that the install showed to be made after the loss has no mark, and waits for no word.
+                host.switching.made_after.makes(R2, true);
+                let young = host
+                    .created_by_install(R2, &at, &config, Some(&descriptor))
+                    .expect("the switch left a replica");
+                lock(&seen).push((false, young.settled(), young.quarantined()));
+                lock(&words).push((None, young.told_at()));
             }
         });
         sim.run_for(Duration::from_secs(1));
@@ -10416,7 +10592,8 @@ mod tests {
                 (false, false, true),
                 (true, true, true),
                 (true, true, true),
-                (false, false, true)
+                (false, false, true),
+                (false, false, false)
             ]
         );
         // D-316: the core that the install puts in place says the word that it takes over.
@@ -10434,7 +10611,7 @@ mod tests {
         let none = (None, None);
         assert_eq!(
             *lock(&words),
-            [none, none, kept, none],
+            [none, none, kept, none, none],
             "the word and its index"
         );
     }
@@ -11232,6 +11409,7 @@ mod tests {
             since: 0,
         };
         let host = ServerHost {
+            space: Arc::new(crate::room::AlwaysRoom),
             marks: Marks::default(),
             env: env.clone(),
             id: ServerId(4),
@@ -11463,6 +11641,7 @@ mod tests {
             since: 0,
         };
         let host = ServerHost {
+            space: Arc::new(crate::room::AlwaysRoom),
             marks: Marks::default(),
             env: env.clone(),
             id: ServerId(1),
@@ -13444,6 +13623,7 @@ mod tests {
                     node: 4,
                     address: Bytes::from_static(b"10.0.0.4:7000"),
                     replaces: Some(1),
+                    store: None,
                 },
             ),
             (

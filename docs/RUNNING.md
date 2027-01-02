@@ -40,6 +40,10 @@ that range is written faster than a copy arrives: raise `snapshot_threshold` and
 lead next, or slow the writes. It goes on until they slow down. A node that ends by itself says why in its last line, and its
 exit code says it too.
 
+Where the writes come faster than the disk takes them, they take longer, and the memory that a node keeps for its tables stays
+within `memtable_mib` times five. The log has the warning `EngineFull` when the first one has to wait, and `EngineHasRoom` says
+for how long somebody waited.
+
 ```sh
 ../target/release/ananke-server node --config node-$leader.toml 2>> node-$leader.log & echo $! > node-$leader.pid
 client get greeting

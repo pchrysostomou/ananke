@@ -33,11 +33,12 @@
 //! steps each tick it missed while `execute` awaited a persist
 //! (ananke-raft node.rs:1032-1041).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use ananke_env::{Clock, Decision, Environment};
-use ananke_raft::core::SnapshotAction;
+use ananke_raft::core::{Role, SnapshotAction};
 use ananke_raft::ticker::Ticker;
 use ananke_raft::types::Configuration;
 use ananke_raft::{Index, Input, Message, Output, Persist, Raft, ServerId, Term};
@@ -46,6 +47,7 @@ use crate::RangeId;
 use crate::offices::Offices;
 use crate::registry::{PeerLookup, Question};
 use crate::returned::Asked;
+use crate::room::{Kept, Space, brings, bytes_of};
 use crate::server::JoinLookup;
 use crate::variant::{NodeVariant, NodeVariants};
 
@@ -238,6 +240,9 @@ struct Slot {
     /// They go with the change, so the next one asks for itself.
     // D-223: a configuration carries its voters' addresses.
     questions: BTreeMap<ServerId, Question>,
+    /// The appends that wait until the engine has room, in the order in which they came.
+    // D-334
+    kept: VecDeque<Kept<Held>>,
 }
 
 impl Slot {
@@ -249,6 +254,7 @@ impl Slot {
             deferred: Vec::new(),
             held: VecDeque::new(),
             questions: BTreeMap::new(),
+            kept: VecDeque::new(),
         }
     }
 }
@@ -333,6 +339,17 @@ pub struct Cores {
     /// What the servers that join a range say of its last merge.
     // D-276
     joins: Option<JoinLookup>,
+    /// The node's engine, which has room for new work or not, and how many bytes may wait for it here
+    /// ([`crate::room`]).
+    // D-334
+    space: Option<(Arc<dyn Space>, usize)>,
+    /// What the steps of this round bring, until the engine counts it itself.
+    let_on: Vec<Box<dyn Send + Sync>>,
+    /// The ranges with appends that wait, and the bytes of those.
+    keeps: BTreeSet<RangeId>,
+    kept_bytes: usize,
+    /// How many have got a place among those who wait.
+    places: u64,
 }
 
 impl Cores {
@@ -348,6 +365,11 @@ impl Cores {
             addresses: None,
             offices: Offices::default(),
             joins: None,
+            space: None,
+            let_on: Vec::new(),
+            keeps: BTreeSet::new(),
+            kept_bytes: 0,
+            places: 0,
         }
     }
 
@@ -434,6 +456,161 @@ impl Cores {
         self.joins = Some(joins);
     }
 
+    /// Has the cores ask `space` for room, and lets `bytes` of the clients' writes wait for it, and half as many of
+    /// appends. Without this there is always room.
+    // D-334
+    pub(crate) fn share_space(&mut self, space: Arc<dyn Space>, bytes: usize) {
+        self.space = Some((space, bytes));
+    }
+
+    /// Whether the engine has room for new work.
+    // D-334
+    pub(crate) fn has_room(&self) -> bool {
+        self.space
+            .as_ref()
+            .is_none_or(|(space, _)| space.has_room())
+    }
+
+    /// The engine, and how many bytes may wait for its room.
+    // D-334
+    pub(crate) fn space(&self) -> Option<&(Arc<dyn Space>, usize)> {
+        self.space.as_ref()
+    }
+
+    /// A place behind everybody who waits for room.
+    // D-334
+    pub(crate) fn place(&mut self) -> u64 {
+        self.places += 1;
+        self.places
+    }
+
+    /// The engine has the writes of every step so far, and counts them itself.
+    // D-334
+    pub(crate) fn armed(&mut self) {
+        self.let_on.clear();
+    }
+
+    /// Whether `range`'s core leads.
+    pub(crate) fn leads(&self, range: RangeId) -> bool {
+        self.core(range)
+            .is_some_and(|core| core.role() == Role::Leader)
+    }
+
+    /// The first append that waits of each range whose core takes a step now: whether it needs room still, its place
+    /// and its range. One needs none that its core would refuse by now.
+    // D-334
+    pub(crate) fn kept(&self) -> impl Iterator<Item = (bool, u64, RangeId)> + '_ {
+        let ready = self.keeps.iter().filter(|range| !self.holds_back(**range));
+        ready.filter_map(|range| {
+            let slot = self.slots.get(range)?;
+            let first = slot.kept.front()?;
+            let needs = match &first.held {
+                Some(Held {
+                    input:
+                        Input::Message {
+                            message: Message::AppendEntries { entries, .. },
+                            ..
+                        },
+                    ..
+                }) => brings(&slot.core, first.term, first.prev, entries),
+                _ => first.term >= slot.core.term(),
+            };
+            Some((needs, first.place, *range))
+        })
+    }
+
+    /// The round of the first append of `range` that waited, which goes on.
+    // D-334
+    pub(crate) fn go_on<E: Environment>(&mut self, env: &E, range: RangeId) -> Round {
+        let mut round = Round::default();
+        let Some(slot) = self.slots.get_mut(&range) else {
+            return round;
+        };
+        let first = slot.kept.pop_front();
+        if slot.kept.is_empty() {
+            self.keeps.remove(&range);
+        }
+        if let Some(held) = first.and_then(|first| first.held) {
+            self.kept_bytes -= held.bytes;
+            self.step(env, range, held.input, held.receipt, &mut round);
+        }
+        round
+    }
+
+    /// Steps an input into a core that takes one now, or what the core hears of it ([`Cores::hears`]).
+    // D-334: new work waits before it gets a number.
+    fn take<E: Environment>(&mut self, env: &E, range: RangeId, held: Held, round: &mut Round) {
+        let receipt = held.receipt;
+        let input = self.hears(range, held);
+        self.step(env, range, input, receipt, round);
+    }
+
+    /// What `range`'s core hears of an input now, which is the input, but for what comes of its leader while the engine
+    /// has no room. An append that brings entries is kept then, and so is each one behind it, whatever it brings. The
+    /// core hears of it that its leader is there, and of a heartbeat no more than that ([`crate::room`]).
+    // D-334
+    fn hears(&mut self, range: RangeId, mut held: Held) -> Input {
+        let room = self.has_room();
+        let (Some(slot), Some((_, most))) = (self.slots.get_mut(&range), &self.space) else {
+            return held.input;
+        };
+        let Input::Message {
+            from,
+            message:
+                Message::AppendEntries {
+                    term,
+                    prev_index,
+                    prev_term,
+                    entries,
+                    commit,
+                    sent,
+                    settled,
+                },
+            now,
+        } = &mut held.input
+        else {
+            return held.input;
+        };
+        let own = (*prev_index, *prev_term);
+        let first = slot.kept.front().filter(|first| first.term == *term);
+        // The core has what its leader's log holds up to here, and the rest is kept.
+        let has = first.map_or(own, |first| first.prev.min(own));
+        if entries.is_empty() {
+            (*prev_index, *prev_term) = has;
+            return held.input;
+        }
+        if slot.kept.is_empty() && (room || !brings(&slot.core, *term, own, entries)) {
+            return held.input;
+        }
+        let hears = Input::Message {
+            from: *from,
+            message: Message::AppendEntries {
+                term: *term,
+                prev_index: has.0,
+                prev_term: has.1,
+                entries: Vec::new(),
+                commit: *commit,
+                sent: *sent,
+                settled: *settled,
+            },
+            now: *now,
+        };
+        let (term, bytes) = (*term, held.bytes);
+        let fits = self.kept_bytes + bytes <= *most / 2;
+        if fits || slot.kept.is_empty() {
+            self.places += 1;
+            self.keeps.insert(range);
+            self.kept_bytes += if fits { bytes } else { 0 };
+            slot.kept.push_back(Kept {
+                place: self.places,
+                term,
+                prev: own,
+                held: fits.then_some(held),
+            });
+        }
+        hears
+    }
+
     /// Has the cores put what they learn of their voters' addresses into `addresses`, and
     /// take from there what a change's entries carry. The configurations of the cores that
     /// are on the node are read at once, so a node that starts has them before it asks for
@@ -478,6 +655,9 @@ impl Cores {
             self.held_bytes = self
                 .held_bytes
                 .saturating_sub(slot.held.iter().map(|message| message.bytes).sum());
+            self.keeps.remove(&range);
+            let kept = slot.kept.iter().filter_map(|kept| kept.held.as_ref());
+            self.kept_bytes -= kept.map(|held| held.bytes).sum::<usize>();
         }
         self.applied.remove(&range);
     }
@@ -598,7 +778,7 @@ impl Cores {
                 break;
             };
             self.held_bytes = self.held_bytes.saturating_sub(held.bytes);
-            self.step(env, range, held.input, held.receipt, &mut round);
+            self.take(env, range, held, &mut round);
         }
         self.remember();
         round
@@ -654,7 +834,7 @@ impl Cores {
                 break;
             };
             self.held_bytes = self.held_bytes.saturating_sub(held.bytes);
-            self.step(env, range, held.input, held.receipt, &mut round);
+            self.take(env, range, held, &mut round);
         }
         self.remember();
         round
@@ -666,10 +846,11 @@ impl Cores {
         self.slots.values().filter(|slot| slot.persisting).count()
     }
 
-    /// The bytes of held messages, still counted against the node's byte bound (Q14).
+    /// The bytes of held messages and of the appends that wait for room, still counted against the node's byte bound
+    /// (Q14).
     #[must_use]
     pub fn held_bytes(&self) -> usize {
-        self.held_bytes
+        self.held_bytes + self.kept_bytes
     }
 
     /// Counts a node-local input — a client's request, an applied index — for a
@@ -788,7 +969,12 @@ impl Cores {
     ) {
         let variants = self.variants;
         if !self.holds_back(range) {
-            self.step(env, range, input, receipt, round);
+            let held = Held {
+                input,
+                receipt,
+                bytes,
+            };
+            self.take(env, range, held, round);
             return;
         }
         let collapse =
@@ -947,6 +1133,13 @@ impl Cores {
                 Output::Persist(persist) => {
                     debug_assert!(!persisted, "a step asks for one persist");
                     persisted = true;
+                    // D-334: the round sends its messages before the engine has this.
+                    if let Some((space, _)) = &self.space
+                        && !persist.append.is_empty()
+                    {
+                        let bytes = persist.append.iter().map(bytes_of).sum();
+                        self.let_on.push(space.let_on(bytes));
+                    }
                     round.persists.push(Submission {
                         range,
                         stamps,
@@ -1044,7 +1237,7 @@ impl Cores {
             if matches!(held.input, Input::Tick) {
                 ticks += 1;
             }
-            self.step(env, range, held.input, held.receipt, &mut round);
+            self.take(env, range, held, &mut round);
         }
         self.meters.ticks_replayed += ticks;
         self.meters.ticks_replayed_most = self.meters.ticks_replayed_most.max(ticks);
@@ -1069,6 +1262,7 @@ pub fn describe(output: &Output) -> &'static str {
         Output::Send { .. } => "send",
         Output::Apply { .. } => "apply",
         Output::Rejected { .. } => "rejected",
+        Output::TooLarge => "too-large",
         Output::ReadReady { .. } => "read-ready",
         Output::ReadDropped { .. } => "read-dropped",
         Output::Trace(_) => "trace",
@@ -1109,7 +1303,8 @@ pub fn send_to(output: &Output) -> Option<ServerId> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::Ordering;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
     use ananke_env::sim::{Sim, SimConfig, SimEnv};
@@ -2032,5 +2227,182 @@ mod tests {
         let core = cores.core(R1).expect("r1");
         assert!(core.change_in_flight().is_none(), "it ends with the lead");
         assert!(!asks(&mut cores).load(Ordering::Relaxed));
+    }
+
+    /// An engine with room for so many bytes of new work, of which so many were let on.
+    struct Disk(AtomicU64, Arc<AtomicU64>);
+
+    struct Counts(Arc<AtomicU64>, u64);
+
+    impl Drop for Counts {
+        fn drop(&mut self) {
+            self.0.fetch_sub(self.1, Ordering::Relaxed);
+        }
+    }
+
+    impl Space for Disk {
+        fn has_room(&self) -> bool {
+            self.1.load(Ordering::Relaxed) < self.0.load(Ordering::Relaxed)
+        }
+
+        fn room(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            unreachable!("the cores wait for nothing")
+        }
+
+        fn let_on(&self, bytes: u64) -> Box<dyn Send + Sync> {
+            self.1.fetch_add(bytes, Ordering::Relaxed);
+            Box::new(Counts(self.1.clone(), bytes))
+        }
+    }
+
+    /// Two ranges whose logs hold one entry of term 1 each, on a disk with no room, where 256 bytes may wait.
+    fn on_a_full_disk(env: &SimEnv) -> (Cores, Arc<Disk>) {
+        let disk = Arc::new(Disk(AtomicU64::new(u64::MAX), Arc::default()));
+        let mut cores = cores(NodeVariants::correct());
+        cores.share_space(disk.clone(), 256);
+        cores.messages(env, [R1, R2].map(|range| (range, append(1, 1), None, 64)));
+        cores.armed();
+        for range in [R1, R2] {
+            cores.resolved(env, range);
+        }
+        disk.0.store(0, Ordering::Relaxed);
+        (cores, disk)
+    }
+
+    /// A heartbeat of `term` that names the entry at `prev` as the last one sent.
+    fn heartbeat(prev: Index, term: u64) -> Input {
+        let Input::Message {
+            from,
+            mut message,
+            now,
+        } = append(prev + 1, term)
+        else {
+            unreachable!("an append is a message")
+        };
+        if let Message::AppendEntries { entries, .. } = &mut message {
+            entries.clear();
+        }
+        Input::Message { from, message, now }
+    }
+
+    /// What `range` said to its leader in `round`: yes or no, and up to which entry.
+    fn said(round: &Round, range: RangeId) -> Vec<(bool, Index)> {
+        let of = |act: &Act| match &act.output {
+            Output::Send {
+                message:
+                    Message::AppendEntriesResponse {
+                        success,
+                        match_index,
+                        ..
+                    },
+                ..
+            } if act.range == range => Some((*success, *match_index)),
+            _ => None,
+        };
+        round.early.iter().filter_map(of).collect()
+    }
+
+    /// Without room an append waits before its step, and so does the one behind it. The leader hears yes to each and to
+    /// its heartbeat, for what the log has. With room the first one goes on, and the next once that is on the disk.
+    // D-334
+    #[test]
+    fn an_append_waits_for_room_and_its_leader_hears_yes() {
+        let env = env();
+        let (mut cores, disk) = on_a_full_disk(&env);
+        let came = [append(2, 1), append(3, 1), heartbeat(3, 1)];
+        let round = cores.messages(&env, came.map(|input| (R1, input, None, 40)));
+        assert!(round.persists.is_empty(), "written without room: {round:?}");
+        assert_eq!(said(&round, R1), [(true, 1); 3]);
+        assert_eq!(cores.held_bytes(), 80, "the two appends count");
+        disk.0.store(u64::MAX, Ordering::Relaxed);
+        assert_eq!(cores.kept().collect::<Vec<_>>(), [(true, 1, R1)]);
+        for (at, left) in [(2, 40), (3, 0)] {
+            let round = cores.go_on(&env, R1);
+            assert_eq!(round.persists[0].persist.append[0].index, at);
+            assert_eq!(cores.held_bytes(), left);
+            assert_eq!(cores.kept().count(), 0, "the core waits for its disk");
+            cores.armed();
+            assert_eq!(said(&cores.resolved(&env, R1), R1), [(true, at)]);
+        }
+        let round = cores.messages(&env, [(R1, heartbeat(3, 1), None, 40)]);
+        assert_eq!(said(&round, R1), [(true, 3)]);
+    }
+
+    /// An append that waits says that its leader is there. So a follower that hears of it by appends alone calls no
+    /// election, however long the first one waits.
+    // D-334
+    #[test]
+    fn an_append_that_waits_keeps_the_follower_from_an_election() {
+        let env = env();
+        let (mut cores, _) = on_a_full_disk(&env);
+        let longest = cores.core(R1).expect("a core").config().election_ticks.1;
+        for tick in 0..3 * longest {
+            cores.messages(&env, [(R1, append(2, 1), None, 0)]);
+            let round = cores.tick(&env);
+            let of_r1 = round.early.iter().any(|act| act.range == R1);
+            assert!(!of_r1, "an election at tick {tick}: {round:?}");
+        }
+        assert_eq!(cores.core(R1).expect("a core").leader(), Some(LEADER));
+    }
+
+    /// What one range brings in a round counts for the next range of the same round, before the engine has it.
+    // D-334
+    #[test]
+    fn what_a_round_brings_counts_before_it_is_written() {
+        let env = env();
+        let (mut cores, disk) = on_a_full_disk(&env);
+        disk.0.store(1, Ordering::Relaxed);
+        let round = cores.messages(&env, [R1, R2].map(|range| (range, append(2, 1), None, 40)));
+        let wrote: Vec<_> = round.persists.iter().map(|one| one.range).collect();
+        assert_eq!(wrote, [R1], "there was room for one");
+        cores.armed();
+        assert!(cores.has_room(), "the engine counts it from here on");
+        assert_eq!(cores.kept().collect::<Vec<_>>(), [(true, 1, R2)]);
+    }
+
+    /// What is kept stays within half of what may wait. For a range with nothing kept a mark stays all the same, so its
+    /// leader hears yes and sends nothing again. When the mark goes, the leader hears no, and sends it then.
+    // D-334
+    #[test]
+    fn appends_past_the_bound_are_not_kept_and_the_leader_hears_yes_all_the_same() {
+        let env = env();
+        let (mut cores, disk) = on_a_full_disk(&env);
+        let came = [(R1, 2), (R1, 3), (R2, 2)];
+        let round = cores.messages(
+            &env,
+            came.map(|(range, at)| (range, append(at, 1), None, 100)),
+        );
+        assert_eq!(cores.held_bytes(), 100, "two are more than 128 bytes");
+        assert_eq!(
+            (said(&round, R1), said(&round, R2)),
+            (vec![(true, 1); 2], vec![(true, 1)])
+        );
+        let round = cores.messages(&env, [(R2, heartbeat(2, 1), None, 0)]);
+        assert_eq!(said(&round, R2), [(true, 1)]);
+        disk.0.store(u64::MAX, Ordering::Relaxed);
+        assert!(
+            cores.go_on(&env, R2).is_empty(),
+            "there is nothing to write"
+        );
+        let round = cores.messages(&env, [(R2, heartbeat(2, 1), None, 0)]);
+        assert_eq!(said(&round, R2), [(false, 0)]);
+    }
+
+    /// An append of a leader that is none any more waits for nothing: it is refused, and frees what it took.
+    // D-334
+    #[test]
+    fn an_append_of_an_earlier_term_needs_no_room() {
+        let env = env();
+        let (mut cores, _) = on_a_full_disk(&env);
+        cores.messages(&env, [(R1, append(2, 1), None, 40)]);
+        let round = cores.messages(&env, [(R1, heartbeat(1, 2), None, 0)]);
+        assert_eq!(round.persists.len(), 1, "the new term goes to the disk");
+        cores.resolved(&env, R1);
+        assert_eq!(cores.kept().collect::<Vec<_>>(), [(false, 1, R1)]);
+        let round = cores.go_on(&env, R1);
+        assert_eq!(
+            (said(&round, R1), cores.held_bytes()),
+            (vec![(false, 0)], 0)
+        );
     }
 }

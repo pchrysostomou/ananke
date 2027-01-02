@@ -32,7 +32,7 @@
 //! compaction are each a later slice of Stage B; nothing here assumes one range, and
 //! [`Cores`] is keyed by range throughout.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -48,10 +48,11 @@ use ananke_raft::{Entry, Index, Input, Message, Output, Persist, Raft, ServerId}
 use bytes::Bytes;
 
 use crate::inbox::{Inbox, Received};
-use crate::outbox::Outbox;
+use crate::outbox::{Outbox, Oversized};
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
 use crate::returned::{Asked, Returns, is_a_placeholders_rejection};
+use crate::room::{NewWork, Writes};
 use crate::round::{Act, Cores, HeldFor, Meters, Receipt, Round, Unheld};
 use crate::variant::{NodeVariant, NodeVariants};
 
@@ -185,6 +186,14 @@ pub trait Host {
         leads: bool,
     ) -> Boxed<'_, io::Result<()>>;
 
+    /// A proposal or a change that `range`'s core refused for good, since it can never travel in an append. A host that
+    /// does not override this passes it on as [`rejected`](Self::rejected) by a server that leads. Whoever asks again at
+    /// such an answer then does so for ever.
+    // D-329
+    fn too_large(&self, range: RangeId) -> Boxed<'_, io::Result<()>> {
+        self.rejected(range, None, true)
+    }
+
     /// Hands the node's `apply` task a job. The host owns the queue, so that what the
     /// node does with an `Apply` is one call in the order the round fixes: an `Apply`
     /// handed out before its core's persist resolved would let the `apply` task make
@@ -299,6 +308,33 @@ pub trait Host {
     /// `range` was added beside its parent, whose replica here leads if `led`.
     fn range_added(&self, range: RangeId, parent: RangeId, led: bool) {
         let _ = (range, parent, led);
+    }
+
+    /// What `local` brings for the log of a range that is led here, if it is a client's write. Such a one waits while the
+    /// engine has no room. The default host has none.
+    // D-334: new work waits before it gets a number.
+    fn new_work(&self, local: &Self::Local) -> Option<NewWork> {
+        let _ = local;
+        None
+    }
+
+    /// Answers a client's write for which there was no space among those that wait: it was not proposed, and the client
+    /// can ask again under its number.
+    // D-334
+    fn refuse_work(&self, local: Self::Local) {
+        let _ = local;
+    }
+
+    /// Somebody waits at the node for room in the engine. The host sends the word once there is some
+    /// ([`says_room`](Self::says_room)).
+    // D-334
+    fn tell_of_room(&self) {}
+
+    /// Whether `local` is that word.
+    // D-334
+    fn says_room(&self, local: &Self::Local) -> bool {
+        let _ = local;
+        false
     }
 
     /// The node cannot go on: the disk failed under it. The host traces it; the task
@@ -553,6 +589,13 @@ pub struct Node<E: Environment, H: Host> {
     /// The node's own inputs held for a core whose persist is outstanding, in the
     /// order they arrived (SHARD.md §4).
     deferred: BTreeMap<RangeId, VecDeque<H::Local>>,
+    /// The clients' writes that wait until the engine has room.
+    // D-334
+    writes: Writes<H::Local>,
+    /// Whether a word is to come that it has ([`Host::tell_of_room`]), and whether the write that is stepped now has
+    /// waited for its turn.
+    asked_for_room: bool,
+    has_its_turn: bool,
     /// What leaves once a placeholder's vote is on the disk, by its range and the round that
     /// submitted it. A core that the range gets in between persists in a later round, so its
     /// resolution is told from this one.
@@ -574,6 +617,9 @@ pub struct Node<E: Environment, H: Host> {
     /// the sender of its request and leaves nothing here.
     // D-230: an answer without a route goes back to its request's sender.
     returns: Returns,
+    /// The ranges and receivers of messages that fit no frame.
+    // D-329
+    never_sent: BTreeSet<(RangeId, ServerId)>,
     /// The reads that the cores have confirmed and that wait for their turn in the loop, in the
     /// order in which they were confirmed. It is empty whenever the loop takes an event.
     // D-279: a tick that is due goes before the next read.
@@ -598,6 +644,7 @@ impl<E: Environment, H: Host> Node<E, H> {
             config,
             cores,
             returns: Returns::new(outbox.frame_cap()),
+            never_sent: BTreeSet::new(),
             outbox,
             host,
             next_round: 0,
@@ -605,6 +652,9 @@ impl<E: Environment, H: Host> Node<E, H> {
             frames: Frames::default(),
             traces_rounds: false,
             deferred: BTreeMap::new(),
+            writes: Writes::default(),
+            asked_for_room: false,
+            has_its_turn: false,
             votes: BTreeMap::new(),
             resolved_inside: VecDeque::new(),
             unrouted: BTreeMap::new(),
@@ -808,19 +858,19 @@ impl<E: Environment, H: Host> Node<E, H> {
                     // The node's own inputs for that core were held beside its
                     // messages, and are stepped in the order they arrived.
                     self.replay_held(range, &mut persists).await?;
-                    self.drain_resolved_inside(&mut persists).await?;
+                    self.settle(&mut persists).await?;
                     inbox.hold_at(self.cores.held_bytes());
                     continue;
                 }
                 Event::Local(mine) => {
                     self.local(mine, &mut persists).await?;
-                    self.drain_resolved_inside(&mut persists).await?;
+                    self.settle(&mut persists).await?;
                     inbox.hold_at(self.cores.held_bytes());
                     continue;
                 }
             };
             self.drive(round, None, &mut persists).await?;
-            self.drain_resolved_inside(&mut persists).await?;
+            self.settle(&mut persists).await?;
             // A message held for a core whose persist is outstanding was taken from
             // the inbox and is still counted against the node's byte bound (Q14).
             inbox.hold_at(self.cores.held_bytes());
@@ -875,6 +925,60 @@ impl<E: Environment, H: Host> Node<E, H> {
         Ok(())
     }
 
+    /// The end of an event: what its resolved persists held, and then whoever waited for room and can go on.
+    async fn settle(&mut self, persists: &mut Persists) -> io::Result<()> {
+        self.drain_resolved_inside(persists).await?;
+        self.let_on(persists).await
+    }
+
+    /// Lets those go on who wait for room, in the order of their places, as long as the engine has some: of each range
+    /// the first one, if its core takes a step now. Who needs none any more goes before them. That is a write whose
+    /// range is not led here any more, which hears so, and an append that the core refuses by now. The engine counts
+    /// each of them before the next one looks. Whoever is left has the word to come.
+    // D-334: new work waits before it gets a number.
+    async fn let_on(&mut self, persists: &mut Persists) -> io::Result<()> {
+        while let Some((needs, _, range, write)) = self.who_goes_on() {
+            if needs && !self.cores.has_room() {
+                if self.config.variants.contains(NodeVariant::WaitsInTheLoop)
+                    && let Some((space, _)) = self.cores.space()
+                {
+                    let room = space.room();
+                    room.await;
+                    continue;
+                }
+                if !self.asked_for_room {
+                    self.asked_for_room = true;
+                    self.host.tell_of_room();
+                }
+                return Ok(());
+            }
+            if !write {
+                let round = self.cores.go_on(&self.env, range);
+                self.drive(round, None, persists).await?;
+            } else if let Some(mine) = self.writes.take(range) {
+                self.has_its_turn = true;
+                let stepped = self.local(mine, persists).await;
+                self.has_its_turn = false;
+                stepped?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Who goes on next of those who wait for room: whether he needs it, his place, his range, and whether it is a write.
+    // D-334
+    fn who_goes_on(&self) -> Option<(bool, u64, RangeId, bool)> {
+        let writes = self.writes.ranges().filter_map(|range| {
+            let leads = self.cores.leads(range);
+            let place = self.writes.first(range)?;
+            (!leads || !self.cores.held(range)).then_some((leads, place, range, true))
+        });
+        let appends = self.cores.kept();
+        writes
+            .chain(appends.map(|(needs, place, range)| (needs, place, range, false)))
+            .min()
+    }
+
     /// One node-local input: a client's request, or an index the `apply` task made
     /// durable.
     ///
@@ -890,6 +994,11 @@ impl<E: Environment, H: Host> Node<E, H> {
         if let Some(error) = self.host.ends(&mine) {
             self.host.failed(error.to_string());
             return Err(error);
+        }
+        // D-334: whoever waits for room has his turn at the end of this event.
+        if self.host.says_room(&mine) {
+            self.asked_for_room = false;
+            return Ok(());
         }
         let range = self.host.local_range(&mine);
         if self.host.inspect_local(&mine, &self.cores) {
@@ -938,6 +1047,20 @@ impl<E: Environment, H: Host> Node<E, H> {
                 return Ok(());
             }
             self.deferred.entry(range).or_default().push_back(mine);
+            return Ok(());
+        }
+        // D-334: a write waits before it is proposed, behind those of its range that wait already. It is asked here, so
+        // one that waited behind a persist is asked too, and a server that does not lead answers at once.
+        if !self.has_its_turn
+            && (self.writes.waits(range) || !self.cores.has_room())
+            && self.cores.leads(range)
+            && let Some(work) = self.host.new_work(&mine)
+        {
+            let place = self.cores.place();
+            let bound = self.cores.space().map_or(0, |(_, bytes)| *bytes);
+            if let Err(mine) = self.writes.wait(range, place, work, mine, bound) {
+                self.host.refuse_work(mine);
+            }
             return Ok(());
         }
         let work = match self.cores.core(range) {
@@ -1244,6 +1367,7 @@ impl<E: Environment, H: Host> Node<E, H> {
                     }
                     queue.push_back((self.voted(range, early), Some(id)));
                 }
+                self.cores.armed();
                 continue;
             }
             // Submitted together, then armed in one pass with no await between them,
@@ -1261,6 +1385,7 @@ impl<E: Environment, H: Host> Node<E, H> {
             if !self.config.variants.contains(NodeVariant::PersistsNotArmed) {
                 persists.arm().await;
             }
+            self.cores.armed();
         }
         Ok(())
     }
@@ -1340,7 +1465,21 @@ impl<E: Environment, H: Host> Node<E, H> {
             Ok(dropped) => self.frames.outbox_dropped += dropped.len() as u64,
             // A message that cannot fit a frame of its own is the wire's own
             // refusal (D-072): it is dropped, never cut.
-            Err(_) => self.frames.outbox_oversized += 1,
+            Err(Oversized { len, .. }) => self.not_sent(to, range, len),
+        }
+    }
+
+    /// Counts a message that fits no frame, and traces the first of its range and receiver.
+    // D-329: no append is that long, and nothing else should be.
+    fn not_sent(&mut self, to: ServerId, range: RangeId, len: usize) {
+        self.frames.outbox_oversized += 1;
+        if self.never_sent.insert((range, to)) {
+            self.env.trace(TraceEvent::RaftMessageTooLarge {
+                server: self.config.id.0,
+                range: range.get(),
+                to: to.0,
+                len,
+            });
         }
     }
 
@@ -1371,7 +1510,7 @@ impl<E: Environment, H: Host> Node<E, H> {
                     let event = crate::returned::event(to, range, &frame);
                     self.env.trace_decided(stamps.decided, event);
                 } else {
-                    self.frames.outbox_oversized += 1;
+                    self.not_sent(to, range, frame.encode().len());
                 }
             }
             Output::Apply { through } => {
@@ -1409,6 +1548,13 @@ impl<E: Environment, H: Host> Node<E, H> {
                 let core = self.cores.core(range);
                 let leads = core.is_some_and(|core| core.role() == ananke_raft::core::Role::Leader);
                 if let Err(error) = self.host.rejected(range, leader, leads).await {
+                    self.host.failed(error.to_string());
+                    return Err(error);
+                }
+            }
+            // D-329: what can never travel in an append is refused.
+            Output::TooLarge => {
+                if let Err(error) = self.host.too_large(range).await {
                     self.host.failed(error.to_string());
                     return Err(error);
                 }

@@ -658,6 +658,10 @@ pub enum NodeVariant {
     /// applied, and that engine may have voted in the right half. The word speaks of the parent's votes alone.
     // D-316
     SplitTrustsTheParentsWord,
+    /// The `raft` task itself waits until the engine has room, as soon as somebody has to. It answers no heartbeat
+    /// meanwhile and sends none, so a disk that is slower than the clients costs leaders their offices.
+    // D-334
+    WaitsInTheLoop,
 }
 
 impl NodeVariant {
@@ -733,6 +737,7 @@ impl NodeVariant {
         NodeVariant::ReadsWaitWithoutABound,
         NodeVariant::ReadsOutliveTheirCore,
         NodeVariant::SplitTrustsTheParentsWord,
+        NodeVariant::WaitsInTheLoop,
     ];
 
     /// Q15's whole-node refusal and re-seed, in order: the seven ways to get a node's
@@ -997,6 +1002,8 @@ impl NodeVariant {
             NodeVariant::ReadsOutliveTheirCore => 1 << 68,
             // D-316
             NodeVariant::SplitTrustsTheParentsWord => 1 << 69,
+            // D-334
+            NodeVariant::WaitsInTheLoop => 1 << 70,
         }
     }
 
@@ -1074,6 +1081,7 @@ impl NodeVariant {
             NodeVariant::ReadsWaitWithoutABound => "ReadsWaitWithoutABound",
             NodeVariant::ReadsOutliveTheirCore => "ReadsOutliveTheirCore",
             NodeVariant::SplitTrustsTheParentsWord => "SplitTrustsTheParentsWord",
+            NodeVariant::WaitsInTheLoop => "WaitsInTheLoop",
         }
     }
 }
@@ -1207,7 +1215,8 @@ mod tests {
         // is not said.
         // D-295: one lets reads wait without a bound, and one leaves them registered when an install
         // replaces their core.
-        assert_eq!(NodeVariant::BUGS.len(), 70);
+        // D-334: one waits for its engine in the loop.
+        assert_eq!(NodeVariant::BUGS.len(), 71);
         for variant in NodeVariant::SNAPSHOT
             .iter()
             .chain(NodeVariant::WIRING)
