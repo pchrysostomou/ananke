@@ -251,8 +251,17 @@ it alike, and its own answers bring nobody a store of theirs.
 Who sends to a name whose line or place it does not have asks the three for it, once a second.
 Two stores under one count are not to be, and the node keeps the first one that it had.
 
-No command adds a node yet. A new node's record has to hold its name: range 0 takes a real address
-too, and no node is reached by one.
+**Which disk a number has** is range 0's to say (D-330). The record of a node can name its store:
+`NAME CHANGES store STORE count COUNT`, behind `draining` where the node is to go. An `AddNode` that
+names a store is one compared write. It goes in where the number has no record at all, with the count
+1 and by the node's name. The same store hears the record as its answer, and any other one is
+refused. Three rules hold for what a record has from then on. None is ever deleted, and no number is
+given twice. The store `ffffffffffffffff` stands for a node that is gone for good: no node draws it,
+and nothing takes its record back. And an `AddNode` that takes `draining` back names the store on
+record: it brings back a node, never a disk.
+
+No command adds a node yet. Where no store is named, the record and the command are those of before.
+Range 0 takes a real address there too, and no node is reached by one.
 
 **A founding.** Where nodes know who they are, a cluster begins with an operator's word and at no other
 time (D-309). `init` goes to the smallest of the three founding nodes, *first*. It asks the two others,

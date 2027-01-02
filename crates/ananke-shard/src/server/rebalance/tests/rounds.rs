@@ -14,6 +14,7 @@ fn register(nodes: u64, to_go: &[u64]) -> Register {
             address: answers_at(id),
             draining,
             changes: 1 + u64::from(draining),
+            store: None,
         };
         (ServerId(id), record)
     };

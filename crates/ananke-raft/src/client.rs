@@ -328,6 +328,7 @@ pub fn studio(payload: &[u8]) -> Option<Json> {
                 node,
                 address,
                 replaces,
+                ..
             }
             | Command::RemoveNode {
                 node,
@@ -338,6 +339,15 @@ pub fn studio(payload: &[u8]) -> Option<Json> {
                 fields.push(("address", text(address)));
                 if let Some(count) = replaces {
                     fields.push(("replaces", int(*count)));
+                }
+                // D-330
+                if let Command::AddNode {
+                    store: Some((count, store)),
+                    ..
+                } = &request.command
+                {
+                    fields.push(("count", int(*count)));
+                    fields.push(("store", Json::str(&format!("{store:016x}"))));
                 }
             }
             Command::MoveReplica {

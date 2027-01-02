@@ -8,12 +8,15 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use ananke_env::{ApplyEffect, Environment, Instant};
+use ananke_raft::apply::Command;
 use ananke_raft::queue::Queue;
 use ananke_raft::store::RaftStore;
 use ananke_raft::types::{Configuration, Index, ServerId};
 use ananke_storage::{Engine, Snapshot, WriteBatch};
 use bytes::Bytes;
 
+use crate::identity::lists::{GONE, Place};
+use crate::identity::{Variant, named};
 use crate::server::MetaJob;
 use crate::{meta, system};
 
@@ -262,19 +265,29 @@ pub struct NodeRecord {
     /// the count that it was made for, so an old copy of one changes nothing any more.
     // D-277
     pub changes: u64,
+    /// The store that has the number, as its count and its number. Only this one counts as the node. None is a
+    /// record from before the stores, or of a cluster whose nodes have none. [`GONE`] has the number of a node
+    /// that will never come back.
+    // D-330
+    pub store: Option<Place>,
 }
 
 impl NodeRecord {
     /// Active records have the bootstrap format used since D-096. The count stands behind the address
-    /// where it is not 1. A record from before the count has none ([`Self::decode`]).
+    /// where it is not 1. A record from before the count has none ([`Self::decode`]). One that names a store
+    /// says the count always, and the store behind it: `NAME CHANGES store STORE count COUNT`.
+    // D-330: the store.
     #[must_use]
     pub fn encode(self) -> Bytes {
         let mark = if self.draining { "draining " } else { "" };
-        let count = match self.changes {
-            1 => String::new(),
-            count => format!(" {count}"),
+        let rest = match (self.changes, self.store) {
+            (1, None) => String::new(),
+            (changes, None) => format!(" {changes}"),
+            (changes, Some((count, store))) => {
+                format!(" {changes} store {store:016x} count {count}")
+            }
         };
-        Bytes::from(format!("{mark}{}{count}", self.address))
+        Bytes::from(format!("{mark}{}{rest}", self.address))
     }
 
     /// Read a record stored in range 0 or returned by a root lookup. One from before the count was
@@ -285,16 +298,33 @@ impl NodeRecord {
     /// An invalid stored address or record.
     pub fn decode(bytes: &[u8]) -> io::Result<Self> {
         let marked = bytes.strip_prefix(b"draining ");
-        let mut parts = marked.unwrap_or(bytes).splitn(2, |byte| *byte == b' ');
-        let address = parts.next().and_then(parse_address);
+        let parts: Vec<&[u8]> = marked
+            .unwrap_or(bytes)
+            .split(|byte| *byte == b' ')
+            .collect();
+        let number =
+            |digits: &[u8]| -> Option<u64> { std::str::from_utf8(digits).ok()?.parse().ok() };
         // D-277
-        let changes = parts
-            .next()
-            .map_or(Some(1 + u64::from(marked.is_some())), |count| {
-                let count: u64 = std::str::from_utf8(count).ok()?.parse().ok()?;
-                (count > 1).then_some(count)
-            });
-        let (Some(address), Some(changes)) = (address, changes) else {
+        let least = 1 + u64::from(marked.is_some());
+        let counts = match parts[..] {
+            [_] => Some((least, None)),
+            [_, changes] => number(changes)
+                .filter(|changes| *changes > 1)
+                .map(|changes| (changes, None)),
+            // D-330
+            [_, changes, b"store", store, b"count", count] => {
+                let changes = number(changes).filter(|changes| *changes >= least);
+                let hex = std::str::from_utf8(store)
+                    .ok()
+                    .filter(|hex| hex.len() == 16);
+                let store = hex.and_then(|hex| u64::from_str_radix(hex, 16).ok());
+                let place = number(count).zip(store);
+                let place = place.filter(|(count, store)| *count > 0 && *store > 0);
+                changes.zip(place.map(Some))
+            }
+            _ => None,
+        };
+        let (Some(address), Some((changes, store))) = (parse_address(parts[0]), counts) else {
             let invalid = io::Error::new(io::ErrorKind::InvalidData, "invalid node record");
             return Err(invalid);
         };
@@ -302,6 +332,7 @@ impl NodeRecord {
             address,
             draining: marked.is_some(),
             changes,
+            store,
         })
     }
 
@@ -336,7 +367,104 @@ async fn address_in_use<E: Environment>(
     Ok(false)
 }
 
-/// What a registration does to the record of `node`, and the record after it: none where the command
+/// What an `AddNode` or a `RemoveNode` asks of the record of a node.
+// D-330
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Registration<'a> {
+    pub(crate) node: ServerId,
+    address: &'a [u8],
+    /// Whether the node is to go.
+    pub(crate) draining: bool,
+    replaces: Option<u64>,
+    store: Option<Place>,
+}
+
+impl<'a> Registration<'a> {
+    /// What `command` asks, or `None` where it is another one.
+    pub(crate) fn of(command: &'a Command) -> Option<Self> {
+        let (node, address, draining, replaces, store) = match command {
+            Command::AddNode {
+                node,
+                address,
+                replaces,
+                store,
+            } => (node, address, false, replaces, *store),
+            Command::RemoveNode {
+                node,
+                address,
+                replaces,
+            } => (node, address, true, replaces, None),
+            _ => return None,
+        };
+        Some(Self {
+            node: ServerId(*node),
+            address,
+            draining,
+            replaces: *replaces,
+            store,
+        })
+    }
+
+    /// Whether a record that is `held` has another store than the one that this asks for. Nobody gets a place by
+    /// that: of two machines that say they are one node, one is on record. And an order that takes `draining` back
+    /// names the store of the record: it brings back a node, never a disk. Who is gone for good comes back under
+    /// a new number.
+    // D-330
+    fn is_of_another(&self, held: &NodeRecord, rules: Variant) -> bool {
+        if self.draining || rules == Variant::StoreNotCompared {
+            return false;
+        }
+        match (self.store, held.store) {
+            // One that names no store asks nothing of a node that is there already.
+            (_, Some((_, GONE))) => true,
+            (None, Some(_)) => held.draining,
+            (mine, on_record) => mine != on_record,
+        }
+    }
+
+    /// What this makes of `held`, as far as the record itself says it: none where it is refused.
+    // D-277: the count. D-330: the store.
+    pub(crate) fn on(
+        &self,
+        held: Option<NodeRecord>,
+        address: SocketAddr,
+        rules: Variant,
+    ) -> (ApplyEffect, Option<NodeRecord>) {
+        const REFUSED: (ApplyEffect, Option<NodeRecord>) = (ApplyEffect::Refused, None);
+        let other = held.is_none_or(|held| held.store != self.store || held.draining);
+        let over = rules == Variant::ReplacesIgnored && self.store.is_some() && other;
+        match held {
+            _ if over => {}
+            Some(held) if held.address != address => return REFUSED,
+            Some(held) if self.is_of_another(&held, rules) => return REFUSED,
+            Some(record) if record.draining == self.draining => return (ApplyEffect::None, held),
+            None if self.draining || !self.begins(address) => return REFUSED,
+            _ => {}
+        }
+        let changes = held.map_or(0, |held| held.changes);
+        if !over && self.replaces.map_or(changes > 1, |count| count != changes) {
+            return REFUSED;
+        }
+        let record = NodeRecord {
+            address,
+            draining: self.draining,
+            changes: changes + 1,
+            store: self.store.or(held.and_then(|held| held.store)),
+        };
+        (ApplyEffect::Took, Some(record))
+    }
+
+    /// Whether this can be the first record of its node. A store comes with the count 1 and with the node's name,
+    /// never with a real address: that one may change, and a record keeps what it has.
+    // D-330
+    fn begins(&self, address: SocketAddr) -> bool {
+        self.store.is_none_or(|(count, store)| {
+            count == 1 && store != 0 && store != GONE && address == named::name(self.node)
+        })
+    }
+}
+
+/// What a registration does to the record of its node, and the record after it: none where the command
 /// is refused.
 ///
 /// A record that is what the command asks for is the answer, since an operator repeats a command until
@@ -344,15 +472,17 @@ async fn address_in_use<E: Environment>(
 /// (`replaces`, [`NodeRecord::changes`]). The network can hold a copy of an `AddNode` until after a
 /// later `RemoveNode`, and one of that until after the next `AddNode`. The leader that proposed the
 /// command drops its copy (`Replica::proposed`, server.rs), and the next leader proposes it anew.
-// D-277: the count.
+///
+/// No record is ever deleted, and no number given twice. So a store that comes where there is no record is the
+/// first that the number ever had, and a record with a store keeps it ([`Registration::is_of_another`]).
+// D-277: the count. D-330: the store.
 async fn registration_effect<E: Environment>(
     engine: &Engine<E>,
-    node: ServerId,
+    asked: &Registration<'_>,
     address: SocketAddr,
-    draining: bool,
-    replaces: Option<u64>,
+    rules: Variant,
 ) -> io::Result<(ApplyEffect, Option<NodeRecord>)> {
-    const REFUSED: (ApplyEffect, Option<NodeRecord>) = (ApplyEffect::Refused, None);
+    let node = asked.node;
     let version = engine.snapshot();
     let key = system::node_key(node);
     let prior = engine
@@ -361,15 +491,9 @@ async fn registration_effect<E: Environment>(
         .as_deref()
         .map(NodeRecord::decode)
         .transpose()?;
-    match prior {
-        Some(held) if held.address != address => return Ok(REFUSED),
-        Some(held) if held.draining == draining => return Ok((ApplyEffect::None, prior)),
-        None if draining => return Ok(REFUSED),
-        _ => {}
-    }
-    let changes = prior.map_or(0, |held| held.changes);
-    if replaces.map_or(changes > 1, |count| count != changes) {
-        return Ok(REFUSED);
+    let (effect, record) = asked.on(prior, address, rules);
+    if effect != ApplyEffect::Took {
+        return Ok((effect, record));
     }
     // Ranges 0 and 1 have the same fixed voters, stored at bootstrap.
     let bootstrap = meta::meta_descriptor(engine, &version)
@@ -380,14 +504,9 @@ async fn registration_effect<E: Environment>(
     if bootstrap.voters.contains(&node)
         || (prior.is_none() && address_in_use(engine, &version, address).await?)
     {
-        return Ok(REFUSED);
+        return Ok((ApplyEffect::Refused, None));
     }
-    let record = NodeRecord {
-        address,
-        draining,
-        changes: changes + 1,
-    };
-    Ok((ApplyEffect::Took, Some(record)))
+    Ok((effect, record))
 }
 
 /// Apply a registration with its log index. A successful retry returns the
@@ -395,21 +514,17 @@ async fn registration_effect<E: Environment>(
 pub(crate) async fn apply<E: Environment>(
     store: &RaftStore<E>,
     index: Index,
-    node: ServerId,
-    address: &[u8],
-    draining: bool,
-    replaces: Option<u64>,
+    asked: &Registration<'_>,
+    rules: Variant,
 ) -> io::Result<(ApplyEffect, Option<Bytes>)> {
     let mut batch = WriteBatch::new();
-    let (effect, record) = match parse_address(address) {
-        Some(address) => {
-            registration_effect(store.engine(), node, address, draining, replaces).await?
-        }
+    let (effect, record) = match parse_address(asked.address) {
+        Some(address) => registration_effect(store.engine(), asked, address, rules).await?,
         None => (ApplyEffect::Refused, None),
     };
     let reply = record.map(NodeRecord::encode);
     if let (ApplyEffect::Took, Some(bytes)) = (effect, &reply) {
-        batch.put(system::node_key(node), bytes.clone());
+        batch.put(system::node_key(asked.node), bytes.clone());
     }
     store.apply(index, batch).await?;
     Ok((effect, reply))
@@ -417,10 +532,14 @@ pub(crate) async fn apply<E: Environment>(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use ananke_env::Clock;
     use ananke_env::sim::{Sim, SimConfig};
+    use ananke_storage::EngineConfig;
 
     use super::*;
+    use crate::server::{Range, initial_state};
 
     const LEADER: ServerId = ServerId(4);
     const RETRY: Duration = Duration::from_millis(50);
@@ -487,6 +606,7 @@ mod tests {
                 address: address(4),
                 draining,
                 changes,
+                store: None,
             };
             assert_eq!(NodeRecord::decode(bytes.as_bytes()).unwrap(), record);
             assert_eq!(record.encode(), bytes);
@@ -498,6 +618,272 @@ mod tests {
         assert_eq!((before.draining, before.changes), (true, 2));
         for bytes in ["", "10.0.0.4:7000 ", "10.0.0.4:7000 1", "10.0.0.4:7000 x"] {
             assert!(NodeRecord::decode(bytes.as_bytes()).is_err(), "{bytes:?}");
+        }
+    }
+
+    /// A record that names the store of its node says its count always. One that names a store in another form is
+    /// no record, and an older program reads none of these at all.
+    // D-330
+    #[test]
+    fn a_record_that_names_a_store_says_everything_about_it() {
+        let name = named::name(ServerId(4));
+        for (bytes, draining, changes, store) in [
+            (
+                "0.0.0.4:0 1 store 00000000000000aa count 1",
+                false,
+                1,
+                (1, 0xaa),
+            ),
+            (
+                "draining 0.0.0.4:0 2 store 91ab03c2d4e5f607 count 3",
+                true,
+                2,
+                (3, 0x91ab_03c2_d4e5_f607),
+            ),
+            (
+                "draining 0.0.0.4:0 4 store ffffffffffffffff count 2",
+                true,
+                4,
+                (2, GONE),
+            ),
+        ] {
+            let record = NodeRecord {
+                address: name,
+                draining,
+                changes,
+                store: Some(store),
+            };
+            assert_eq!(NodeRecord::decode(bytes.as_bytes()).unwrap(), record);
+            assert_eq!(record.encode(), bytes);
+            // An answer that says the address alone names no store, so nobody takes it for a record of one.
+            assert_eq!(
+                NodeRecord::decode(&record.address_alone()).unwrap().store,
+                None
+            );
+        }
+        for bytes in [
+            "0.0.0.4:0 store 00000000000000aa count 1",
+            "0.0.0.4:0 1 store aa count 1",
+            "0.0.0.4:0 1 store 00000000000000aa",
+            "0.0.0.4:0 1 store 00000000000000aa count 0",
+            "0.0.0.4:0 1 store 0000000000000000 count 1",
+            "0.0.0.4:0 1 store 00000000000000aa count 1 ",
+            "0.0.0.4:0 0 store 00000000000000aa count 1",
+            "draining 0.0.0.4:0 1 store 00000000000000aa count 1",
+        ] {
+            assert!(NodeRecord::decode(bytes.as_bytes()).is_err(), "{bytes:?}");
+        }
+    }
+
+    /// What a program from before the stores made of a record: [`NodeRecord::decode`] as it was.
+    // D-330
+    fn read_before(bytes: &[u8]) -> Option<(SocketAddr, u64)> {
+        let marked = bytes.strip_prefix(b"draining ");
+        let mut parts = marked.unwrap_or(bytes).splitn(2, |byte| *byte == b' ');
+        let address = parts.next().and_then(parse_address);
+        let changes = parts
+            .next()
+            .map_or(Some(1 + u64::from(marked.is_some())), |count| {
+                let count: u64 = std::str::from_utf8(count).ok()?.parse().ok()?;
+                (count > 1).then_some(count)
+            });
+        address.zip(changes)
+    }
+
+    /// An older program reads no record that names a store, whatever else it says, so an apply that meets one fails
+    /// there. One without a store has the bytes of before, and that program reads it as this one does.
+    // D-330
+    #[test]
+    fn an_older_program_reads_each_record_but_one_that_names_a_store() {
+        let address = named::name(ServerId(4));
+        for (draining, changes) in [(false, 1), (true, 2), (false, 3)] {
+            let of = |store| NodeRecord {
+                address,
+                draining,
+                changes,
+                store,
+            };
+            let without = of(None);
+            assert_eq!(read_before(&without.encode()), Some((address, changes)));
+            assert_eq!(NodeRecord::decode(&without.encode()).unwrap(), without);
+            let with = of(Some((1, 0xaa)));
+            assert_eq!(read_before(&with.encode()), None, "{with:?}");
+            assert_eq!(NodeRecord::decode(&with.encode()).unwrap(), with);
+        }
+    }
+
+    const Y: Place = (1, 0x91ab_03c2_d4e5_f607);
+    const Z: Place = (1, 0x77e0_a1b2_c3d4_e5f6);
+
+    /// An order for node `id`, by its name: `draining` or not, for a record with so many changes.
+    fn order(id: u64, draining: bool, replaces: u64, store: Option<Place>) -> Command {
+        let address = Bytes::from(named::name(ServerId(id)).to_string());
+        let replaces = Some(replaces);
+        if draining {
+            return Command::RemoveNode {
+                node: id,
+                address,
+                replaces,
+            };
+        }
+        Command::AddNode {
+            node: id,
+            address,
+            replaces,
+            store,
+        }
+    }
+
+    /// What range 0 answers to each of `orders`, given one after the other to an engine with its first state and
+    /// with `held` on record for node 4.
+    fn answers(
+        rules: Variant,
+        held: Option<NodeRecord>,
+        orders: Vec<Command>,
+    ) -> Vec<(ApplyEffect, Option<NodeRecord>)> {
+        let mut sim = Sim::new(SimConfig::new(3));
+        let node = sim.add_node();
+        let env = sim.env(node);
+        let ended = Arc::new(Mutex::new(Vec::new()));
+        let result = ended.clone();
+        env.clone().spawn("registry", async move {
+            let config = EngineConfig::new(PathBuf::from("/engine"));
+            let (engine, _) = Engine::open(env, config).await.unwrap();
+            let three = [1, 2, 3].map(ServerId);
+            let places = three.map(|id| (id, named::name(id)));
+            let ranges = [Range::root(), Range::meta()];
+            let (mut batch, _) = initial_state(&three, &places, &ranges, &ranges);
+            if let Some(held) = held {
+                batch.put(system::node_key(ServerId(4)), held.encode());
+            }
+            engine.write(batch, true).await.unwrap();
+            for order in orders {
+                let asked = Registration::of(&order).unwrap();
+                let address = parse_address(asked.address).unwrap();
+                let answer = registration_effect(&engine, &asked, address, rules).await;
+                let (effect, record) = answer.unwrap();
+                if let (ApplyEffect::Took, Some(record)) = (effect, record) {
+                    let mut batch = WriteBatch::new();
+                    batch.put(system::node_key(asked.node), record.encode());
+                    engine.write(batch, true).await.unwrap();
+                }
+                result.lock().unwrap().push((effect, record));
+            }
+        });
+        sim.run_for(Duration::from_secs(5));
+        ended.lock().unwrap().clone()
+    }
+
+    /// Two machines say that they are node 4. Range 0 takes the store of the first, says so again to whoever asks with
+    /// it, and refuses the other one, whenever that comes. An order of before a removal does not take it back, and
+    /// neither does one that names another store or none: it brings back a node, never a disk.
+    // D-330
+    #[test]
+    fn a_number_has_one_store_and_no_order_gives_it_another() {
+        let record = |draining, changes, store| NodeRecord {
+            address: named::name(ServerId(4)),
+            draining,
+            changes,
+            store: Some(store),
+        };
+        let refused = (ApplyEffect::Refused, None);
+        let took = |record| (ApplyEffect::Took, Some(record));
+        let course = [
+            (order(4, false, 0, Some(Y)), took(record(false, 1, Y))),
+            (
+                order(4, false, 0, Some(Y)),
+                (ApplyEffect::None, Some(record(false, 1, Y))),
+            ),
+            (order(4, false, 0, Some(Z)), refused),
+            (order(4, false, 1, Some(Z)), refused),
+            (
+                order(4, false, 1, None),
+                (ApplyEffect::None, Some(record(false, 1, Y))),
+            ),
+            (order(4, true, 1, None), took(record(true, 2, Y))),
+            (order(4, false, 0, Some(Y)), refused),
+            (order(4, false, 2, Some(Z)), refused),
+            (order(4, false, 2, None), refused),
+            (order(4, false, 2, Some(Y)), took(record(false, 3, Y))),
+        ];
+        let (orders, means): (Vec<_>, Vec<_>) = course.into_iter().unzip();
+        let right = answers(Variant::Correct, None, orders.clone());
+        for (at, (answer, means)) in right.iter().zip(&means).enumerate() {
+            assert_eq!(answer, means, "order {at}: {:?}", orders[at]);
+        }
+        assert_eq!(right.len(), means.len());
+
+        // Whom the answers tell that the number is theirs.
+        let told = |rules, orders: Vec<Command>| -> Vec<Option<Place>> {
+            let answers = answers(rules, None, orders);
+            let told = answers
+                .iter()
+                .map(|(_, record)| record.and_then(|record| record.store));
+            told.collect()
+        };
+        let both = || orders[..3].to_vec();
+        assert_eq!(told(Variant::Correct, both()), [Some(Y), Some(Y), None]);
+        // Today's range 0 hears no store, and its "done" to the second machine has the store of the first.
+        assert_eq!(
+            told(Variant::StoreNotCompared, both()),
+            [Some(Y), Some(Y), Some(Y)]
+        );
+        // And this one gives the number to whoever comes last.
+        assert_eq!(
+            told(Variant::ReplacesIgnored, both()),
+            [Some(Y), Some(Y), Some(Z)]
+        );
+    }
+
+    /// A store goes on record with the count 1, by the name of its node, where the number has no record. One with a
+    /// record that names no store has a place already, and who is gone for good comes back under a new number.
+    // D-330
+    #[test]
+    fn a_store_goes_on_record_where_its_number_has_never_had_one() {
+        let refused = [(ApplyEffect::Refused, None)];
+        let by_a_place = Command::AddNode {
+            node: 4,
+            address: Bytes::from_static(b"10.0.0.4:7000"),
+            replaces: Some(0),
+            store: Some(Y),
+        };
+        for order in [
+            by_a_place,
+            order(4, false, 0, Some((2, Y.1))),
+            order(4, false, 0, Some((1, GONE))),
+            order(4, false, 0, Some((1, 0))),
+            order(3, false, 0, Some(Y)),
+        ] {
+            let text = format!("{order:?}");
+            assert_eq!(
+                answers(Variant::Correct, None, vec![order]),
+                refused,
+                "{text}"
+            );
+        }
+        let held = |changes, draining, store| NodeRecord {
+            address: named::name(ServerId(4)),
+            draining,
+            changes,
+            store,
+        };
+        let without = Some(held(1, false, None));
+        for replaces in [0, 1] {
+            let orders = vec![order(4, false, replaces, Some(Y))];
+            assert_eq!(
+                answers(Variant::Correct, without, orders),
+                refused,
+                "{replaces}"
+            );
+        }
+        let gone = Some(held(4, true, Some((2, GONE))));
+        for store in [None, Some(Y), Some((2, GONE))] {
+            let orders = vec![order(4, false, 4, store)];
+            assert_eq!(
+                answers(Variant::Correct, gone, orders),
+                refused,
+                "{store:?}"
+            );
         }
     }
 

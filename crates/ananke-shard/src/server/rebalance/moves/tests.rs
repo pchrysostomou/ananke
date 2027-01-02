@@ -125,6 +125,7 @@ impl Round {
             address,
             draining: self.draining && node == 4,
             changes: 1,
+            store: None,
         };
         let nodes = (1..=5).map(|node| (ServerId(node), record(node)));
         let nodes = nodes.collect();
@@ -366,6 +367,7 @@ fn a_range_whose_leadership_comes_back_each_time_holds_up_no_other() {
         address,
         draining: node == 1,
         changes: 1,
+        store: None,
     };
     let nodes = (1..=5).map(|node| (ServerId(node), record(node)));
     let nodes = nodes.collect();
@@ -837,6 +839,7 @@ fn a_range_whose_leader_is_further_and_silent_is_passed_over_alone() {
             address: "10.0.0.1:1".parse().expect("an address"),
             draining: false,
             changes: 1,
+            store: None,
         };
         let nodes = (1..=5).map(|node| (ServerId(node), record)).collect();
         let first = described(5, [1, 2, 3]);

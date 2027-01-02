@@ -218,6 +218,7 @@ pub(crate) fn add(node: u64, address: impl ToString) -> Command {
         node,
         address: Bytes::from(address.to_string()),
         replaces: Some(0),
+        store: None,
     }
 }
 

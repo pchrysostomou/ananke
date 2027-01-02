@@ -117,7 +117,8 @@ does not bring it back.
 its data then differs from the others' ([#409](https://github.com/pchrysostomou/ananke/issues/409); D-240, D-259, D-277).
 No 0.3.0 server can join a cluster of this release, so this matters to whoever ran a build from between the two. There,
 every node has to have this release before the first merge is asked for, before the first command that takes a node out
-or takes it back in, and before the first client that names a range's generation in its writes.
+or takes it back in, and before the first client that names a range's generation in its writes. The same holds before
+the first command that names the disk of a node. An older program cannot read the record that comes of it (D-330).
 
 ### What is new
 
