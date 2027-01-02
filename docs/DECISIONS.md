@@ -55562,17 +55562,23 @@ freeze: that is right, but not enough by itself, as the first point under "What 
 and comes back. Then R has to go on.
 - *Behind* (node 2 loses its store behind the split) goes on on 1,000 of 1,000 seeds. On 514 of them node 3 goes down
   once more behind X's install, so it has the note from its disk. *Untold*, where nobody had told the meta range, goes
-  on on 1,000 as well (run 53202393185). *Before* (node 2 had no word yet at the split) does on all 558 that come to it.
-  In *Early* nothing can show R's age, and R waits for its word as before, on 1,000 seeds (run 53204092057).
+  on on 1,000 as well. *Before* (node 2 had no word yet at the split) does on all 589 that come to it. In *Early* nothing
+  can show R's age, and R waits for its word as before, on 1,000 seeds (run 53289525670).
+- The first night over 10,000 seeds was red on eleven runs of *Behind* and *Untold* (run 53234065773), by two steps of
+  the scenario. On eight it went on before node 3 had its vote in every range: one that had had no leader yet did not
+  count. On three the two leaders that *Untold* needs did not come in 300 rounds, where a round trip takes longer than
+  an election timeout. Now the ranges of the founding count from the start, and the network is fast while leaders are
+  placed. All eleven go on. With the first step as before five are red again, with the second three (run 53289525670).
 - The last step has 200 election timeouts, and 1,000 where a round trip can take as long as one: 899 and 101 of the
-  1,000 seeds. A node that hears 300 timeouts late where R begins is red on 94 of 100, and with 1,000 for all on none.
+  1,000 seeds. A node that hears 300 timeouts late where R begins is red on 94 of 100, and with 1,000 for all on none
+  (runs 53202393185 and 53204092057).
 - R stands still on each seed that comes to it with `YoungRangeMarked`, the node before, and on 79 of 150 with
   `LeaderlessRangeUntold`, where only a leader tells. `MarkedReplicaProves` (X has a mark) votes too early on 93 of 150,
   `WordProvesAtOnce` (X has not applied enough) on 2. A broken node runs 150 seeds in every tier. The courses merge
   nothing, so none comes to `ProofAtAnyGeneration` (R was merged away before the loss) or `FrozenReplicaProves` (this
   node until a review). The library asks the node for its vote and the mark of an install: these four and the node
   before are wrong in both, the right one in neither.
-- Fifteen planted faults are red at words written down before, beside green controls (these runs, 53187612138 and
+- Fifteen planted faults are red at words written down before, beside green controls (these two runs, 53187612138 and
   53188878835). Without a written note, or a start that reads it, R stands still on 52 of 100 seeds of *Behind*.
 - A search goes through all orders of splits, freezes, merges, installs, words and losses of node 3 on up to four keys.
   The rule holds in ten worlds (up to 21,276,740 states), and each part left out is wrong in an order of 4 to 16 events.
