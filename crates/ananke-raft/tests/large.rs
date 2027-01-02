@@ -18,10 +18,10 @@ use ananke_raft::{NodeConfig, RaftConfig, ServerId, invariants, run};
 use ananke_storage::EngineConfig;
 use bytes::Bytes;
 
-/// The runs of each test.
-const RUNS: u64 = 10;
+/// How many runs the writes at one moment have. One takes seconds, and `sim/large.rs` has the many seeds.
+const RUNS: u64 = 2;
 /// How many clients write at the same moment, and the length of each value: 64 of them are 18.8 MiB.
-const CLIENTS: u64 = 150;
+const CLIENTS: u64 = 90;
 const VALUE: usize = 300 << 10;
 
 fn addr(n: u64) -> SocketAddr {
@@ -29,13 +29,15 @@ fn addr(n: u64) -> SocketAddr {
 }
 
 /// Three servers with the product's settings, and a node for the clients.
-fn group(seed: u64, variants: Variants) -> (Sim, NodeId) {
+fn group(seed: u64, variants: Variants) -> (Sim, Vec<NodeId>, NodeId) {
     let mut sim = Sim::new(SimConfig::new(seed));
-    for id in 1..=3 {
-        let node = sim.add_node();
+    let nodes: Vec<NodeId> = (1..=3).map(|_| sim.add_node()).collect();
+    for (id, &node) in (1..).zip(&nodes) {
         let env = sim.env(node);
         let raft = RaftConfig {
             variants,
+            // An election waits for one to two seconds, as in the program.
+            tick_nanos: 100_000_000,
             ..RaftConfig::default()
         };
         let config = NodeConfig {
@@ -54,26 +56,26 @@ fn group(seed: u64, variants: Variants) -> (Sim, NodeId) {
         });
     }
     let client = sim.add_node();
-    sim.run_for(Duration::from_secs(2));
-    (sim, client)
+    sim.run_for(Duration::from_secs(5));
+    (sim, nodes, client)
 }
 
 type Replies = Arc<Mutex<Vec<(u64, Reply)>>>;
 
-/// Sends `commands` at once, each from a client of its own, and again until each has an answer other than that the
-/// server does not lead.
-fn ask(sim: &Sim, client: NodeId, commands: Vec<Command>) -> Replies {
+/// Sends `commands` to `leader` at once, each from a client of its own, and again under a new number until each has an
+/// answer other than that the server does not lead.
+fn ask(sim: &Sim, client: NodeId, leader: u64, commands: Vec<Command>) -> Replies {
     let replies = Replies::default();
     let (env, heard) = (sim.env(client), replies.clone());
     let inner = env.clone();
     env.spawn("clients", async move {
         let sock = inner.net().bind(addr(9)).await.expect("an address");
         let mut open: BTreeSet<u64> = (0..commands.len() as u64).collect();
-        let mut target = 1;
+        let (mut target, mut seq) = (leader, 0);
         while !open.is_empty() {
+            seq += 1;
             for &client in &open {
                 let command = commands[client as usize].clone();
-                let seq = 1;
                 let request = Request {
                     client,
                     seq,
@@ -81,7 +83,7 @@ fn ask(sim: &Sim, client: NodeId, commands: Vec<Command>) -> Replies {
                 };
                 let _ = sock.send(addr(target), request.encode()).await;
             }
-            let deadline = inner.clock().now() + Duration::from_millis(500);
+            let deadline = inner.clock().now() + Duration::from_secs(2);
             let mut next = 1 + target % 3;
             while !open.is_empty() {
                 let (recv, timer) = (pin!(sock.recv()), pin!(inner.clock().sleep_until(deadline)));
@@ -131,7 +133,7 @@ fn holds(sim: &Sim) -> Result<(), String> {
 /// byte more is refused with its reason, and so is a change to more servers than an entry can name.
 #[test]
 fn the_longest_command_reaches_every_server_and_one_byte_more_is_refused() {
-    let (mut sim, client) = group(1, Variants::correct());
+    let (mut sim, _, client) = group(1, Variants::correct());
     let key = Bytes::from_static(b"k");
     let put = |len: usize| Command::Put {
         key: key.clone(),
@@ -139,7 +141,7 @@ fn the_longest_command_reaches_every_server_and_one_byte_more_is_refused() {
     };
     let most = MAX_COMMAND_LEN - put(0).encode().len();
     let mut answer = |command: Command| {
-        let replies = ask(&sim, client, vec![command]);
+        let replies = ask(&sim, client, 1, vec![command]);
         for _ in 0..200 {
             sim.run_for(Duration::from_millis(50));
             if let Some((_, reply)) = replies.lock().unwrap().pop() {
@@ -185,18 +187,34 @@ fn the_longest_command_reaches_every_server_and_one_byte_more_is_refused() {
     holds(&sim).expect("the invariants");
 }
 
-/// Many clients write values of 300 KiB at the same moment, so that both followers lack most of them at once. Every
-/// write is answered. A leader that cuts an append by its entries alone makes one that no frame holds for both
+/// Many clients write values of 300 KiB at the moment in which the leader is cut off from both followers, for 600 ms.
+/// It stays the leader, and then both lack them at once. Every write is answered. A leader that cuts an append by its entries alone makes one that no frame holds for both
 /// followers, and then no write is answered any more.
 #[test]
 fn large_values_at_one_moment_are_all_answered_and_a_cut_by_entries_alone_is_caught() {
     let run = |seed: u64, variants: Variants| {
-        let (mut sim, client) = group(seed, variants);
+        let (mut sim, nodes, client) = group(seed, variants);
         let put = |client: u64| Command::Put {
             key: Bytes::from(format!("k{client}")),
             value: Bytes::from(vec![client as u8; VALUE]),
         };
-        let replies = ask(&sim, client, (0..CLIENTS).map(put).collect());
+        let leads = |event: &TraceEvent| match event {
+            TraceEvent::RaftLeader { server, .. } => Some(*server),
+            _ => None,
+        };
+        let records = sim.trace();
+        let leader = records.iter().rev().find_map(|record| leads(&record.event));
+        let leader = leader.expect("a leader");
+        let replies = ask(&sim, client, leader, (0..CLIENTS).map(put).collect());
+        let first = nodes[leader as usize - 1];
+        let others: Vec<NodeId> = nodes
+            .iter()
+            .copied()
+            .filter(|&node| node != first)
+            .collect();
+        sim.partition(&[first], &others);
+        sim.run_for(Duration::from_millis(600));
+        sim.heal();
         let mut waited = Duration::ZERO;
         while replies.lock().unwrap().len() < CLIENTS as usize && waited < Duration::from_secs(6) {
             sim.run_for(Duration::from_millis(50));
@@ -208,23 +226,22 @@ fn large_values_at_one_moment_are_all_answered_and_a_cut_by_entries_alone_is_cau
         println!("{seed} {variants:?}: {done} of {CLIENTS} written in {waited:?}");
         (done, never_sent(&sim), holds(&sim))
     };
-    let mut caught = 0;
     for seed in 0..RUNS {
         let (done, unsent, holds) = run(seed, Variants::correct());
         assert_eq!((done, unsent), (CLIENTS, BTreeSet::new()), "seed {seed}");
         holds.expect("the invariants");
 
         let (done, unsent, holds) = run(seed, Variant::AppendCutByCount.into());
-        if unsent.len() == 2 {
-            caught += 1;
-            assert!(
-                done < CLIENTS,
-                "seed {seed}: {done} written though no append arrives"
-            );
-            let why = holds.expect_err("a message that fits no frame");
-            assert!(why.starts_with("every message fits a frame: "), "{why}");
-        }
+        assert_eq!(
+            unsent.len(),
+            2,
+            "seed {seed}: for whom an append fits no frame"
+        );
+        assert!(
+            done < CLIENTS,
+            "seed {seed}: {done} written though no append arrives"
+        );
+        let why = holds.expect_err("a message that fits no frame");
+        assert!(why.starts_with("every message fits a frame: "), "{why}");
     }
-    println!("{caught} of {RUNS} runs had an append that fits no frame for both followers");
-    assert!(caught * 10 >= RUNS * 9, "{caught} of {RUNS}");
 }

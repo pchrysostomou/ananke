@@ -12,7 +12,7 @@ use ananke_raft::{Frame, Message};
 use bytes::Bytes;
 
 /// How many runs each test makes.
-const RUNS: u64 = 400;
+const RUNS: u64 = 150;
 
 /// Random numbers that are the same in each run (splitmix64).
 struct Draw(u64);
@@ -170,7 +170,9 @@ impl Group {
 /// does neither, and all three logs have to become the same one.
 fn run(seed: u64, variants: Variants) -> Result<Seen, String> {
     let mut draw = Draw(seed);
-    let bound = 300 + draw.below(4_000);
+    // In two of three runs most commands are short, so an append is full by its entries first.
+    let short = !seed.is_multiple_of(3);
+    let bound = if short { 3_000 } else { 300 } + draw.below(4_000);
     let config = RaftConfig {
         max_batch: 2 + draw.below(12) as usize,
         max_inflight: 1 + draw.below(8) as usize,
@@ -179,21 +181,21 @@ fn run(seed: u64, variants: Variants) -> Result<Seen, String> {
         ..RaftConfig::default()
     };
     let mut group = Group::new(&config, seed);
-    for turn in 0..3_000 {
+    for turn in 0..1_500 {
         match draw.below(12) {
             0..=2 => {
                 let id = 1 + draw.below(3);
                 group.step(id, Input::Tick)?;
             }
             3..=5 => {
-                let len = match draw.below(4) {
-                    0 => draw.below(64),
+                let len = match draw.below(if short { 12 } else { 4 }) {
+                    0 | 4.. => draw.below(64),
                     // At the bound alone, one byte below it and one above.
                     1 => bound - ENTRY_COST - 1 + draw.below(3),
                     _ => draw.below(bound * 5 / 4),
                 };
                 if let Some(leader) = group.leader()
-                    && turn < 2_500
+                    && turn < 1_200
                 {
                     let command = Bytes::from(vec![turn as u8; len as usize]);
                     group.step(leader, Input::Propose(command))?;

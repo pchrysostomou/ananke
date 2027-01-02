@@ -53,8 +53,8 @@ fn a_server_that_was_away_gets_large_values_that_it_lacks() {
     holds(Lack::One);
 }
 
-/// Two hundred clients write large values at the same moment, and both followers lack most of them at
-/// once. Every write is answered.
+/// Two hundred clients write large values at the same moment, and both followers lack them at once. Every
+/// write is answered.
 #[test]
 fn large_values_that_both_followers_lack_are_committed() {
     holds(Lack::Both);
@@ -62,7 +62,7 @@ fn large_values_that_both_followers_lack_are_committed() {
 
 /// A leader that counts entries and not bytes makes an append that fits no frame. Where one server was
 /// away, that server gets nothing more. Where both followers lack the values, no write is answered any
-/// more. It is caught on each seed where it made such an append, which is nearly every one.
+/// more. It is caught on each seed where it made such an append, and those are nine of ten at least.
 #[test]
 fn an_append_cut_by_its_entries_alone_is_caught() {
     for (lack, lacking, words) in [

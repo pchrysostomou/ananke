@@ -5,8 +5,8 @@
 //! 320 KiB. The number of entries in an append is the product's, 64, so 64 of these values are more than a frame.
 //!
 //! [`Lack::One`]: server [`AWAY`] is away while the values are written, eight at a time, and comes back.
-//! [`Lack::Both`]: nobody is away, and all clients write at once. The first eight appends are on their way then, and
-//! the next one has what came meanwhile. Nothing commits until a follower has it.
+//! [`Lack::Both`]: all clients write at the moment in which the leader is cut off from both followers, for
+//! [`CUT`]. It stays the leader, and nothing commits until a follower has what came meanwhile.
 //!
 //! [`Large`] says which writes had no answer within [`BACK`], which server lacked what was committed, and for whom a
 //! message was made that fits no frame.
@@ -46,10 +46,14 @@ pub const VALUE: usize = 5 << 10;
 /// How many clients write one value each, where one server is away and where nobody is.
 pub const WRITES: (u64, u64) = (80, 200);
 
+/// How long the leader and both followers do not hear each other. That is shorter than an election timeout, which is
+/// one to two seconds as in the program.
+pub const CUT: Duration = Duration::from_millis(600);
 /// How long the three servers run before anything happens, and how long the other two have for an election.
-const BEFORE: Duration = Duration::from_secs(2);
-/// After how long a write without an answer is sent again.
-const AGAIN: Duration = Duration::from_millis(300);
+const BEFORE: Duration = Duration::from_secs(5);
+/// After how long a command without an outcome is sent again. It gets a new number then: a copy under the old one hears
+/// nothing more once its entry has applied.
+const AGAIN: Duration = Duration::from_secs(1);
 const SLICE: Duration = Duration::from_millis(50);
 
 /// Who lacks the values.
@@ -101,6 +105,7 @@ fn server(id: u64, variants: Variants) -> ServerConfig {
     let mut server = server_config(id, variants, NodeVariants::correct());
     server.raft.max_command = FRAME - FRAME_ROOM;
     server.raft.max_append_bytes = APPEND;
+    server.raft.tick_nanos = 100_000_000;
     // No log is cut in a run, so a server that lacks entries gets them from the log or not at all.
     server.raft.snapshot_threshold = 4_096;
     server.engine.memtable_bytes = crate::copies::MEMTABLE;
@@ -113,22 +118,28 @@ type Answers = Arc<Mutex<BTreeMap<u64, Outcome>>>;
 
 /// Sends the commands of `waves` to the range, one wave after the other. All of a wave are sent at once, each from a
 /// client of its own, and sent again until each has its outcome.
-async fn clients<E: Environment>(env: E, waves: Vec<Vec<(u64, Command)>>, answers: Answers) {
+async fn clients<E: Environment>(
+    env: E,
+    waves: Vec<Vec<(u64, Command)>>,
+    answers: Answers,
+    leader: u64,
+) {
     let Ok(sock) = env.net().bind(client_addr(1)).await else {
         return;
     };
     let sock = Named::plain(env.clone(), sock);
-    let mut target = 1;
+    let (mut target, mut seq) = (leader, 0);
     for wave in waves {
         let mut open: BTreeMap<u64, Command> = wave.into_iter().collect();
         while !open.is_empty() {
+            seq += 1;
             for (&client, command) in &open {
                 let request = RangedRequest {
                     generation: FIRST_GENERATION,
                     range: RangeId(FIRST_RANGE),
                     request: Request {
                         client,
-                        seq: 1,
+                        seq,
                         command: command.clone(),
                     },
                 };
@@ -166,6 +177,19 @@ async fn clients<E: Environment>(env: E, waves: Vec<Vec<(u64, Command)>>, answer
             };
         }
     }
+}
+
+/// Who led the range last, by `records`.
+fn leader(records: &[TraceRecord]) -> u64 {
+    let of = |record: &TraceRecord| match record.event {
+        TraceEvent::RaftLeader {
+            server,
+            range: FIRST_RANGE,
+            ..
+        } => Some(server),
+        _ => None,
+    };
+    records.iter().rev().find_map(of).unwrap_or(1)
 }
 
 /// Up to which index `server` has applied the range's log, by `records`.
@@ -210,7 +234,7 @@ pub fn asked(seed: u64, commands: Vec<Command>) -> (Vec<Outcome>, Vec<u64>) {
     let waves: Vec<_> = (1..).zip(commands).map(|asks| vec![asks]).collect();
     let (answers, asked) = (Answers::default(), waves.len());
     let env = sim.env(client);
-    env.spawn("client", clients(env.clone(), waves, answers.clone()));
+    env.spawn("client", clients(env.clone(), waves, answers.clone(), 1));
     let all = || answers.lock().unwrap_or_else(PoisonError::into_inner).len() == asked;
     let mut waited = Duration::ZERO;
     while !all() && waited < BACK {
@@ -259,7 +283,17 @@ pub fn run(seed: u64, lack: Lack, variants: Variants) -> Large {
     };
     let began = sim.now();
     let env = sim.env(client);
-    env.spawn("client", clients(env.clone(), waves, answers.clone()));
+    let leader = leader(&sim.trace());
+    env.spawn(
+        "client",
+        clients(env.clone(), waves, answers.clone(), leader),
+    );
+    if lack == Lack::Both {
+        let followers: Vec<NodeId> = (1..=SERVERS).filter(|&id| id != leader).map(at).collect();
+        sim.partition(&[at(leader)], &followers);
+        sim.run_for(CUT);
+        sim.heal();
+    }
     while left() > 0 && sim.now().duration_since(began) < BACK {
         sim.run_for(SLICE);
     }
