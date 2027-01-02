@@ -32,7 +32,7 @@
 //! compaction are each a later slice of Stage B; nothing here assumes one range, and
 //! [`Cores`] is keyed by range throughout.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -48,7 +48,7 @@ use ananke_raft::{Entry, Index, Input, Message, Output, Persist, Raft, ServerId}
 use bytes::Bytes;
 
 use crate::inbox::{Inbox, Received};
-use crate::outbox::Outbox;
+use crate::outbox::{Outbox, Oversized};
 use crate::range::RangeId;
 use crate::range_variant::{RangeVariant, RangeVariants};
 use crate::returned::{Asked, Returns, is_a_placeholders_rejection};
@@ -184,6 +184,14 @@ pub trait Host {
         leader: Option<ServerId>,
         leads: bool,
     ) -> Boxed<'_, io::Result<()>>;
+
+    /// A proposal or a change that `range`'s core refused for good, since it can never travel in an append. A host that
+    /// does not override this passes it on as [`rejected`](Self::rejected) by a server that leads. Whoever asks again at
+    /// such an answer then does so for ever.
+    // D-329
+    fn too_large(&self, range: RangeId) -> Boxed<'_, io::Result<()>> {
+        self.rejected(range, None, true)
+    }
 
     /// Hands the node's `apply` task a job. The host owns the queue, so that what the
     /// node does with an `Apply` is one call in the order the round fixes: an `Apply`
@@ -574,6 +582,9 @@ pub struct Node<E: Environment, H: Host> {
     /// the sender of its request and leaves nothing here.
     // D-230: an answer without a route goes back to its request's sender.
     returns: Returns,
+    /// The ranges and receivers of messages that fit no frame.
+    // D-329
+    never_sent: BTreeSet<(RangeId, ServerId)>,
     /// The reads that the cores have confirmed and that wait for their turn in the loop, in the
     /// order in which they were confirmed. It is empty whenever the loop takes an event.
     // D-279: a tick that is due goes before the next read.
@@ -598,6 +609,7 @@ impl<E: Environment, H: Host> Node<E, H> {
             config,
             cores,
             returns: Returns::new(outbox.frame_cap()),
+            never_sent: BTreeSet::new(),
             outbox,
             host,
             next_round: 0,
@@ -1340,7 +1352,21 @@ impl<E: Environment, H: Host> Node<E, H> {
             Ok(dropped) => self.frames.outbox_dropped += dropped.len() as u64,
             // A message that cannot fit a frame of its own is the wire's own
             // refusal (D-072): it is dropped, never cut.
-            Err(_) => self.frames.outbox_oversized += 1,
+            Err(Oversized { len, .. }) => self.not_sent(to, range, len),
+        }
+    }
+
+    /// Counts a message that fits no frame, and traces the first of its range and receiver.
+    // D-329: no append is that long, and nothing else should be.
+    fn not_sent(&mut self, to: ServerId, range: RangeId, len: usize) {
+        self.frames.outbox_oversized += 1;
+        if self.never_sent.insert((range, to)) {
+            self.env.trace(TraceEvent::RaftMessageTooLarge {
+                server: self.config.id.0,
+                range: range.get(),
+                to: to.0,
+                len,
+            });
         }
     }
 
@@ -1371,7 +1397,7 @@ impl<E: Environment, H: Host> Node<E, H> {
                     let event = crate::returned::event(to, range, &frame);
                     self.env.trace_decided(stamps.decided, event);
                 } else {
-                    self.frames.outbox_oversized += 1;
+                    self.not_sent(to, range, frame.encode().len());
                 }
             }
             Output::Apply { through } => {
@@ -1409,6 +1435,13 @@ impl<E: Environment, H: Host> Node<E, H> {
                 let core = self.cores.core(range);
                 let leads = core.is_some_and(|core| core.role() == ananke_raft::core::Role::Leader);
                 if let Err(error) = self.host.rejected(range, leader, leads).await {
+                    self.host.failed(error.to_string());
+                    return Err(error);
+                }
+            }
+            // D-329: what can never travel in an append is refused.
+            Output::TooLarge => {
+                if let Err(error) = self.host.too_large(range).await {
                     self.host.failed(error.to_string());
                     return Err(error);
                 }
