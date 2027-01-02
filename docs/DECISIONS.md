@@ -55561,10 +55561,6 @@ values cost in a log of 8 MiB and in the memtable no run has shown.
 **Turned down.** *An entry cut over several messages:* nothing on the other side puts a message together (D-072). *A
 check in each server alone:* a road into the log that somebody forgets would stay open.
 
-**Looked at, by reading, and left as it is:** a follower's answer, a read's answer, the chunks of a snapshot, the
-records of range 1, a node's summary. Of these a read's answer alone grows with what a client writes, and its value came
-in through an append.
-
 **How it is tested**
 - *Cores alone* (`crates/ananke-raft/tests/append_bytes.rs`), 150 runs on a wire that loses, repeats and mixes up. Each
   append is a piece of its sender's log, keeps the bound or has one entry, and has as many as fit; in the end all three
