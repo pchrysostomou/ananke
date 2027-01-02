@@ -41,11 +41,14 @@ pub(super) fn level(event: &TraceEvent) -> Level {
         | TraceEvent::RaftReseeded { .. }
         | TraceEvent::OpenRefused { .. }
         | TraceEvent::EngineQuiesced { .. }
+        // The disk is slower than the writers, and the writers wait (D-331).
+        | TraceEvent::EngineFull { .. }
         | TraceEvent::SstDropped { .. } => Level::WARN,
         // A copy of a whole range came from its leader, since this node was away for long.
         TraceEvent::RaftSnapshot { taken: false, .. }
         // The server answers nobody until its old engine has ended what it was at (D-303).
         | TraceEvent::EngineRetired { .. }
+        | TraceEvent::EngineHasRoom { .. }
         // Who the node is, or what it waits for (D-306).
         | TraceEvent::NodeIs { .. }
         | TraceEvent::NodeWaits { .. }

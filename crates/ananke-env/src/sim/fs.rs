@@ -265,6 +265,9 @@ pub(super) struct NodeFs {
     /// node ([`super::Sim::set_disk_delay`]); the run's configuration says until then.
     // D-215
     pub(super) delay: Option<(Duration, Duration)>,
+    /// To which files a write is slow, and the least time it takes ([`super::Sim::slow_writes`]).
+    // D-331
+    pub(super) slow_writes: Option<(Means, Duration)>,
     /// The operation that the disk refuses next, and which paths it means.
     // D-275
     refuses: Option<(Refused, Means)>,
@@ -294,6 +297,7 @@ impl NodeFs {
             handles: Arc::new(()),
             durable_version: 0,
             delay: None,
+            slow_writes: None,
             refuses: None,
             refuses_after: None,
             refused: None,
@@ -984,6 +988,17 @@ impl SimFile {
         }
     }
 
+    /// The timer that a write to this file waits on beside its operation's own, where a scenario has
+    /// made such writes slow.
+    // D-331
+    fn slower_write(&self) -> Option<SimSleep> {
+        let st = self.shared.lock();
+        let fs = st.fs.get(&self.node)?;
+        let (means, least) = fs.slow_writes?;
+        let slow = fs.inode(self.inode).is_ok_and(|inode| means(&inode.path));
+        slow.then(|| SimSleep::new(self.shared.clone(), st.now + least))
+    }
+
     /// Runs `f` on the inode after the operation's delay, if any.
     fn with<T: Send + 'static>(
         &self,
@@ -1021,10 +1036,15 @@ impl File for SimFile {
 
     fn write_at(&self, offset: u64, data: Bytes) -> impl Future<Output = io::Result<()>> + Send {
         let (writable, inode) = (self.writable, self.inode);
+        // D-331: a disk that is slow for the writes to some of its files.
+        let slower = self.slower_write();
         let write = self.with_disk("write", move |fs| fs.write(inode, offset, data));
         async move {
             if !writable {
                 return Err(denied("writing"));
+            }
+            if let Some(sleep) = slower {
+                sleep.await;
             }
             write.await
         }

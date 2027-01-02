@@ -51,6 +51,11 @@ impl Value {
 /// Per-entry accounting overhead, on top of the key and value bytes.
 const ENTRY_OVERHEAD: u64 = 32;
 
+/// What a write of `value` under `key` accounts for in a memtable ([`Memtable::bytes`]).
+pub(crate) fn accounted(key: &[u8], value: &Value) -> u64 {
+    ikey::encoded_len(key) as u64 + value.bytes() + ENTRY_OVERHEAD
+}
+
 /// Every write since the last flush, by internal key.
 #[derive(Debug)]
 pub struct Memtable {
@@ -84,8 +89,8 @@ impl Memtable {
     /// Records the write numbered `seq`. A number is written once, so this never
     /// replaces anything.
     pub fn apply(&self, seq: Seq, key: Bytes, value: Value) {
+        let size = accounted(&key, &value);
         let ikey = ikey::encode(&key, seq);
-        let size = ikey.len() as u64 + value.bytes() + ENTRY_OVERHEAD;
         self.map.insert(ikey, value);
         self.min_seq.fetch_min(seq, Ordering::Relaxed);
         self.max_seq.fetch_max(seq, Ordering::Relaxed);

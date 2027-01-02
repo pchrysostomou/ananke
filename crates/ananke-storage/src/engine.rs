@@ -98,7 +98,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 
-use ananke_env::{Environment, File, FileSystem, OpenOptions, TraceEvent, WalStopReason};
+use ananke_env::{Clock, Environment, File, FileSystem, OpenOptions, TraceEvent, WalStopReason};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 pub use crate::compaction::Compaction;
@@ -107,8 +107,9 @@ use crate::ikey;
 use crate::manifest::{
     self, LEVELS, Manifest, SstMeta, current_path, current_tmp_path, manifest_path, sst_path,
 };
-use crate::memtable::{Memtable, Value};
+use crate::memtable::{Memtable, Value, accounted};
 use crate::merge::{MergeIter, Source};
+use crate::room::{Line, Look};
 use crate::sst::{SstReader, SstWriter};
 use crate::turnstile::Turnstile;
 use crate::wal::{self, Append, Failure, HeadGapPolicy, Recovery, Seq, Wal, WalConfig};
@@ -210,6 +211,11 @@ pub enum Variant {
     /// of the whole one that lists it.
     // D-304: an error of the disk is no damage.
     UnreadTableIsDropped,
+    /// The engine always has room: the one before D-331. Where writes come faster than the flusher
+    /// makes tables, the full memtables that wait for it grow in number for as long as that lasts,
+    /// and the log with them (#456).
+    // D-331: the full memtables have a bound.
+    QueueHasNoBound,
 }
 
 /// Which tables a read enters: a walk over a range of keys, which is [`Engine::scan`],
@@ -244,6 +250,14 @@ pub struct EngineConfig {
     pub dir: PathBuf,
     /// The active memtable becomes immutable once it accounts for more than this.
     pub memtable_bytes: u64,
+    /// How many full memtables may wait for the flusher. While as many do, or will once what is
+    /// under way has come to its memtable, [`Engine::room`] lets nobody go on. None is taken for one.
+    ///
+    /// The flusher compacts too, one thing after the other, so this holds back work also where the
+    /// compactions are what the disk is too slow for. Each memtable that waits costs its bytes in
+    /// memory, and the log keeps its records for as long.
+    // D-331
+    pub full_memtables: usize,
     /// The log's segment size.
     pub segment_bytes: u64,
     /// Which engine to run.
@@ -312,8 +326,8 @@ pub struct EngineConfig {
 }
 
 impl EngineConfig {
-    /// The defaults for a store in `dir`: a 64 MiB memtable (SPEC §2.3), 16 MiB log
-    /// segments, the correct engine and log, a missing log head refused, level 0
+    /// The defaults for a store in `dir`: a 64 MiB memtable (SPEC §2.3), four full ones that may
+    /// wait for the flusher, 16 MiB log segments, the correct engine and log, a missing log head refused, level 0
     /// compacted at four tables, level 1 at 256 MiB, outputs of 64 MiB, compaction
     /// in the background.
     #[must_use]
@@ -321,6 +335,7 @@ impl EngineConfig {
         Self {
             dir,
             memtable_bytes: 64 << 20,
+            full_memtables: 4,
             segment_bytes: 16 << 20,
             variant: Variant::Correct,
             wal_variant: wal::Variant::Correct,
@@ -757,6 +772,12 @@ pub(crate) struct Shared<E: Environment> {
     pub(crate) visible: AtomicU64,
     /// Live snapshots by sequence number, with how many pin each.
     pub(crate) snapshots: Mutex<BTreeMap<Seq, usize>>,
+    /// What the writes account for that have a number and are not in a memtable yet.
+    // D-331
+    under_way: AtomicU64,
+    /// Those who wait until there is room ([`Engine::room`]).
+    // D-331
+    line: Line,
     /// The sequence number of the install in progress, if one is: the active
     /// memtable is rotated as that record is applied, so every memtable holds
     /// writes from one side of it only, and the flusher leaves the memtables past
@@ -1352,6 +1373,8 @@ impl<E: Environment> Engine<E> {
             apply_order: Mutex::new(()),
             visible: AtomicU64::new(flushed_seq),
             snapshots: Mutex::new(BTreeMap::new()),
+            under_way: AtomicU64::new(0),
+            line: Line::default(),
             install: Mutex::new(None),
         });
         let mut replayed = 0;
@@ -1423,12 +1446,16 @@ impl<E: Environment> Engine<E> {
     pub fn write(&self, batch: WriteBatch, sync: bool) -> Write<E> {
         let ops = batch.ops;
         let payload = encode_batch(&ops);
+        let mut under_way = 0;
         let append = if self.shared.config.variant == Variant::NoWalBeforeMemtable {
             // The bug: visible and acknowledged before the log has it.
             let append = self.shared.wal.append_with(payload, sync);
             self.shared.apply(append.seq(), ops);
             append
         } else {
+            // D-331: it counts for the next one who asks for room.
+            under_way = ops.iter().map(|(key, value)| accounted(key, value)).sum();
+            self.shared.under_way.fetch_add(under_way, Ordering::AcqRel);
             // PROPOSED(D-054): numbered and pending in one step. Numbered first
             // and put in `pending` after, a record could be synced and still
             // missing from the map when another thread applied through a later
@@ -1442,7 +1469,40 @@ impl<E: Environment> Engine<E> {
         Write {
             shared: self.shared.clone(),
             append,
+            under_way,
         }
+    }
+
+    /// Resolves once the engine has room for more work: once fewer full memtables wait for the
+    /// flusher than may ([`EngineConfig::full_memtables`]), those counted that will be full when all
+    /// that has a number has come to its memtable. Whoever brings new work awaits this before the
+    /// work gets a number, and then calls [`write`](Self::write) with nothing awaited between. So a
+    /// disk that is slower than the writers makes the writers wait, and the memory that the
+    /// memtables take stays within its bound.
+    ///
+    /// Who asks is let on in the order of asking, one at a time. An engine that makes no table any
+    /// more lets everybody on: its writes get the error that it ended with.
+    ///
+    /// It is for new work alone. What has to be written so that the flusher gets on, or so that a
+    /// node keeps its word to others, does not ask, and is small. Two kinds of it are not small and
+    /// make room for what they bring themselves: an install and a range delete flush every memtable
+    /// below them.
+    ///
+    /// The first that waits traces `EngineFull`, and the one behind whom nobody waits any more
+    /// `EngineHasRoom`.
+    // D-331: the full memtables have a bound.
+    pub fn room(&self) -> Room<E> {
+        Room {
+            shared: self.shared.clone(),
+            place: None,
+        }
+    }
+
+    /// Whether [`room`](Self::room) would resolve at once: there is room, and nobody waits for it.
+    // D-331
+    #[must_use]
+    pub fn has_room(&self) -> bool {
+        self.shared.line.is_empty() && self.shared.has_room()
     }
 
     /// A snapshot at the newest write applied. An install or a range delete that
@@ -2211,6 +2271,7 @@ impl<E: Environment> Engine<E> {
                 Write {
                     shared: self.shared.clone(),
                     append,
+                    under_way: 0,
                 }
             })
             .collect()
@@ -2311,6 +2372,7 @@ impl<E: Environment> Shared<E> {
         if let Some(waker) = waker {
             waker.wake();
         }
+        self.line.wake();
     }
 
     /// See [`Engine::retire`].
@@ -2326,6 +2388,29 @@ impl<E: Environment> Shared<E> {
         // Not before: a flush asks the log for a sync on its way.
         let replaced = io::Error::other("another store takes the place of this one");
         self.wal.end(&Failure::of(&replaced));
+        self.line.wake();
+    }
+
+    /// Whether the engine has room for more work ([`Engine::room`]).
+    ///
+    /// A memtable is rotated once it holds more than `memtable_bytes`, so what is under way fills no
+    /// more of them than it has room for in whole ones, whatever the size of each write. The write
+    /// of the one who goes on now can fill one more. So the queue never holds more than
+    /// `full_memtables` of those who ask.
+    // D-331
+    fn has_room(&self) -> bool {
+        let unbounded = matches!(
+            self.config.variant,
+            // The engine that ends without a word takes writes for good, as it did.
+            Variant::QueueHasNoBound | Variant::FlusherEndsAlone
+        );
+        if unbounded || self.stopped() {
+            return true;
+        }
+        let tables = lock(&self.tables);
+        let to_come = tables.active.bytes() + self.under_way.load(Ordering::Acquire);
+        let to_come = to_come / self.config.memtable_bytes.max(1);
+        tables.immutable.len() as u64 + to_come < self.config.full_memtables.max(1) as u64
     }
 
     /// Whether the engine begins no work any more.
@@ -2504,6 +2589,7 @@ impl<E: Environment> Shared<E> {
             memtable: memtable.id(),
             up_to: memtable.max_seq(),
         });
+        self.line.wake();
     }
 
     /// Writes `bytes` as table `number`, syncs it, and opens it: the reader and the
@@ -3440,6 +3526,9 @@ impl<E: Environment> Drop for InstallHold<E> {
 pub struct Write<E: Environment> {
     shared: Arc<Shared<E>>,
     append: Append,
+    /// What it accounts for among the writes that are under way, until it is in a memtable.
+    // D-331
+    under_way: u64,
 }
 
 impl<E: Environment> Write<E> {
@@ -3463,7 +3552,71 @@ impl<E: Environment> Future for Write<E> {
             Poll::Ready(Ok(seq)) => seq,
         };
         self.shared.apply_through(seq);
+        // D-331: the memtable counts it from here on.
+        let under_way = std::mem::take(&mut self.under_way);
+        self.shared.under_way.fetch_sub(under_way, Ordering::AcqRel);
         Poll::Ready(Ok(seq))
+    }
+}
+
+impl<E: Environment> Drop for Write<E> {
+    /// A write that failed, or that nobody waits for any more, holds nobody back.
+    // D-331
+    fn drop(&mut self) {
+        if self.under_way > 0 {
+            self.shared
+                .under_way
+                .fetch_sub(self.under_way, Ordering::AcqRel);
+            self.shared.line.wake();
+        }
+    }
+}
+
+/// The wait for room in the engine ([`Engine::room`]).
+// D-331: the full memtables have a bound.
+#[must_use = "nobody waits for room before this is awaited"]
+pub struct Room<E: Environment> {
+    shared: Arc<Shared<E>>,
+    /// Its place among those who wait, once it has found no room.
+    place: Option<u64>,
+}
+
+impl<E: Environment> Future for Room<E> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let Self { shared, place } = &mut *self;
+        let now = || shared.env.clock().now();
+        match shared
+            .line
+            .look(place, cx.waker(), || shared.has_room(), now)
+        {
+            Look::Goes(None) => Poll::Ready(()),
+            Look::Goes(Some(since)) => {
+                shared.env.trace(TraceEvent::EngineHasRoom {
+                    dir: shared.config.dir.clone(),
+                    waited: now() - since,
+                });
+                Poll::Ready(())
+            }
+            Look::Waits(begins) => {
+                if begins {
+                    shared.env.trace(TraceEvent::EngineFull {
+                        dir: shared.config.dir.clone(),
+                        memtables: lock(&shared.tables).immutable.len() as u64,
+                    });
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl<E: Environment> Drop for Room<E> {
+    fn drop(&mut self) {
+        if let Some(place) = self.place.take() {
+            self.shared.line.leave(place);
+        }
     }
 }
 

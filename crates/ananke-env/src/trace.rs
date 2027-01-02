@@ -377,6 +377,24 @@ pub enum TraceEvent {
         /// The store directory.
         dir: PathBuf,
     },
+    /// New work waits for the engine from here on: as many full memtables wait for its flusher as
+    /// may, or will once what is under way has come to its memtable. The disk is slower than the
+    /// writers. The first that waits says it, for all that come while somebody waits.
+    // D-331: the full memtables have a bound.
+    EngineFull {
+        /// The store directory.
+        dir: PathBuf,
+        /// How many full memtables wait for the flusher.
+        memtables: u64,
+    },
+    /// The last of those who waited for the engine goes on.
+    // D-331: the full memtables have a bound.
+    EngineHasRoom {
+        /// The store directory.
+        dir: PathBuf,
+        /// For how long somebody has waited without a break.
+        waited: Duration,
+    },
     /// Recovery could not read the manifest `CURRENT` names, or `CURRENT` itself, and
     /// used an older manifest whose every table is intact; everything flushed after
     /// it is lost.
@@ -2197,6 +2215,15 @@ pub enum TraceEvent {
         min: Duration,
         /// The most time an operation takes.
         max: Duration,
+    },
+    /// Every write that a node issues from now on to one of the files that a scenario means takes
+    /// this long or longer.
+    // D-331
+    WritesSlowed {
+        /// The node.
+        node: NodeId,
+        /// The least time such a write takes. Zero ends it.
+        least: Duration,
     },
     /// The disk of a node without power was taken out. The node has an empty one now.
     // D-305
