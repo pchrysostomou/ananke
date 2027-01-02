@@ -110,8 +110,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ananke_env::{
-    ApplyEffect, Clock, Decision, Either, Environment, Instant, Network, RecoveredAs, Rng, Socket,
-    TraceEvent, error_while, race,
+    ApplyEffect, Clock, Decision, Either, Environment, Instant, MAX_FRAME_LEN, Network,
+    RecoveredAs, Rng, Socket, TraceEvent, error_while, race,
 };
 use ananke_storage::{Engine, EngineConfig, Remains};
 

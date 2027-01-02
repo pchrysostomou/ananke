@@ -754,11 +754,15 @@ pub const STREAM_ROOM: u64 = 4;
 // D-301: a bound on the bytes of the log.
 pub const ENTRY_COST: u64 = 128;
 
-/// The longest command that gets into a log by default, in bytes. An append that carries it alone has to
-/// fit into a frame, [`ananke_env::MAX_FRAME_LEN`]. The 1,024 bytes less are for what stands around it: 74 of
-/// the append itself, 8 more where it names a store, and what the host puts in front.
+/// The room in a frame for what stands around a command that travels alone, in bytes: 74 of the append, 8 more
+/// where it names a store, and what the host puts in front.
+// D-329
+pub const FRAME_ROOM: usize = 1024;
+
+/// The longest command that gets into a log by default, in bytes: an append that carries it alone fits into a
+/// frame, [`ananke_env::MAX_FRAME_LEN`].
 // D-329: what can never travel in an append is refused.
-pub const MAX_COMMAND_LEN: usize = ananke_env::MAX_FRAME_LEN - 1024;
+pub const MAX_COMMAND_LEN: usize = ananke_env::MAX_FRAME_LEN - FRAME_ROOM;
 
 /// How many bytes of a joint entry each of its servers is counted for, when a change is asked for: its number in
 /// two lists, and its address, which a node with ranges takes up to 512 bytes of. On the safe side.
@@ -781,7 +785,8 @@ pub struct RaftConfig {
     pub max_append_bytes: u64,
     /// The longest command that gets into the log, in bytes. A longer one could never be sent, not even in an
     /// append of its own, so whoever proposes it hears [`Output::TooLarge`]. An entry that is in a log already
-    /// is not looked at. A host whose frames are shorter than [`ananke_env::MAX_FRAME_LEN`] sets it lower.
+    /// is not looked at. A node with ranges makes its frames this long and [`FRAME_ROOM`], and never longer than its
+    /// socket sends.
     // D-329: what can never travel in an append is refused.
     pub max_command: usize,
     /// AppendEntries with entries in flight per follower.
