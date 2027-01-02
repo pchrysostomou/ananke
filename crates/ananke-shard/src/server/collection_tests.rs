@@ -2213,7 +2213,7 @@ pub(super) fn snapshot_task(
         host.snaps.clone(),
         host.placeholders.clone(),
         store,
-        false,
+        host.on_a_reseed,
         host.range_variants,
         host.switching.clone(),
         install::Installing::default(),

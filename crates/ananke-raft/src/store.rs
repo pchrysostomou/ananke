@@ -124,6 +124,11 @@ pub const PURPOSE_OPEN_SPLITS: u64 = 6;
 /// range later reads it from the snapshot.
 // D-267
 pub const PURPOSE_MERGED: u64 = 7;
+/// The purpose of the parts of its span that installs took from a range, on a node whose engine a re-seed built
+/// (SHARD.md §5): they tell a range that was made after the loss. The content is the range layer's
+/// (`ananke_shard`'s `made_after`).
+// D-326
+pub const PURPOSE_GONE: u64 = 8;
 const NO_VOTE: u64 = u64::MAX;
 
 /// What [`RaftStore`] holds in place of an index where no word has come that the store votes again.
