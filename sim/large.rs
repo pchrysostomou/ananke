@@ -18,11 +18,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ananke_env::sim::{Sim, TraceRecord};
-use ananke_env::{Clock, Either, Environment, Network, NodeId, TraceEvent, race};
+use ananke_env::{Clock, Either, Environment, Network, NodeId, Socket, TraceEvent, race};
 use ananke_raft::apply::{Command, Outcome};
 use ananke_raft::client::{Reply, Request};
 use ananke_raft::core::{FRAME_ROOM, Variants};
 use ananke_shard::client::{RangedRequest, RangedResponse};
+use ananke_shard::descriptor::FIRST_GENERATION;
 use ananke_shard::identity::Named;
 use ananke_shard::range::RangeId;
 use ananke_shard::server::ServerConfig;
@@ -31,7 +32,7 @@ use bytes::Bytes;
 
 pub use crate::copies::BACK;
 use crate::raft::{client_addr, server_addr};
-use crate::ranges::{FIRST_GENERATION, FIRST_RANGE};
+use crate::ranges::FIRST_RANGE;
 use crate::reseed::{SERVERS, config, server_config};
 
 /// The server that is away in [`Lack::One`].
