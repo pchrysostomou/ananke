@@ -177,11 +177,11 @@ fn settled_where_it_says_so(records: &[TraceRecord], nodes: &[NodeId]) -> Result
 }
 
 impl Stage {
-    fn goes_down(&mut self, id: u64) {
+    pub(super) fn goes_down(&mut self, id: u64) {
         self.sim.crash(self.nodes[pick(id - 1)]);
     }
 
-    fn comes_back(&mut self, id: u64) {
+    pub(super) fn comes_back(&mut self, id: u64) {
         let node = self.nodes[pick(id - 1)];
         self.sim.restart(node);
         let (env, config) = (self.sim.env(node), self.configs[pick(id - 1)].clone());
