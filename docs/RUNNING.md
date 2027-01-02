@@ -75,6 +75,7 @@ insecure_network = true
   the port on, in a container, or at many cloud providers. `listen = "0.0.0.0:7101"` listens on each address that the
   machine has. The node goes on telling the others the one from `[cluster.nodes]`. A node that listens elsewhere does
   not notice that its own line there is wrong: the logs of the two others say that it cannot be reached.
+- *No node needs a way back to itself* by its address in `[cluster.nodes]`, which not every router gives.
 - *A firewall* has to let through one port for each node, TCP, from the two other nodes and from each client. A client
   needs none: it dials the nodes, and they answer on its own connections. So it can stand behind a router, and know
   the nodes by other addresses than they know each other by.
@@ -85,6 +86,10 @@ Type `init` at the first machine, and give a client the three addresses:
 A node that hears nothing from another one for five seconds ends the connection and dials again. If nobody answers then,
 its log has one line with `PeerUnreachable`, and one with `PeerReached` when the other one is back. That comes for a cut
 wire, for a machine that is gone, and for a node that stands still for so long.
+
+`PeerConnectionBroken` says, once a minute at most for each node, that a connection to it has broken, and why. One line
+comes when another node ends. If it comes again and again and there is no `PeerUnreachable`, the wire loses something on
+its way, as one does that lets no large packets through.
 
 ## When the log has `RaftReadsFull`
 
