@@ -55700,8 +55700,14 @@ node that is gone for good. The test that was written before it was red there.
 - *In place of the right code,* each red at the words written down before, beside a green control of the same run: both
   broken nodes, `draining` taken back without a store, and the count and the store swapped (run 53229041408); a record
   taken back that is gone for good, and a record without a store that says its count (run 53233606440).
-- *Beside it* (run 53230232623): all tests of `ranges`, `names` on 100 seeds, and the libraries of ananke-raft,
-  ananke-shard and ananke-server.
+- *The whole way of such an order* (`sim/ranges/registration.rs`): through the leader of range 0, its log, the apply of
+  each replica and two starts of all nodes. At the end each replica leads, and each says the same record. Where `apply`
+  drops the store it is red at the first answer, beside a green control (run 53293682228). Nothing caught that before:
+  1,891 tests of ananke-shard, ananke-sim and `ranges` stayed green with the same fault (run 53288870370).
+- *Beside it:* all tests of `ranges`, `names` on 100 seeds, and the libraries of ananke-raft, ananke-shard and
+  ananke-server (run 53230232623). The 14 older tests of `sim/ranges/registration.rs` are in the library of ananke-sim.
+  That one and the library of ananke-shard are green in run 53293682228, on the main that this comes to. The other runs
+  named here had the same code of this change on another base.
 
 **Left open.**
 - Nothing writes such a record yet. The command does, and the node that comes has to ask the three first.
