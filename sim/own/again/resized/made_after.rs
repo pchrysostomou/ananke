@@ -85,14 +85,26 @@ impl Stage {
     }
 
     /// Has each range led by the node that `wanted` names for it, if it names one. Whoever leads one besides goes down for
-    /// a moment until it is so.
+    /// a moment until it is so. The network is fast as long as that takes: where a round trip can take longer than an
+    /// election timeout the leaders change by themselves, and on three of 10,000 seeds 300 rounds were too few for the two
+    /// that [`Course::Untold`] names (run 53234065773).
     fn has_them_lead(
         &mut self,
         what: Late,
         wanted: impl Fn(u64) -> Option<u64>,
     ) -> Result<(), Late> {
-        // Who leads next is drawn. 60 rounds were too few on one of 1,000 seeds for the two leaders that
-        // [`Course::Untold`] names (run 53184593511).
+        self.sim.set_net(NetFaults {
+            delay_max: Duration::from_millis(3),
+            ..self.net.clone()
+        });
+        let done = self.takes_turns(what, wanted);
+        self.sim.set_net(self.net.clone());
+        done
+    }
+
+    /// The rounds of [`Self::has_them_lead`].
+    fn takes_turns(&mut self, what: Late, wanted: impl Fn(u64) -> Option<u64>) -> Result<(), Late> {
+        // Who leads next is drawn.
         for _ in 0..300 {
             let other = |seen: &Seen| {
                 let mut leaders = seen.leaders.iter();
@@ -129,9 +141,7 @@ impl Stage {
     /// Every step of a run by `course` until node 3 hears the others again.
     fn is_made_without_node_3(&mut self, course: Course) -> Result<(), Late> {
         let user = FIRST_USER_RANGE;
-        self.until("the start", |seen| {
-            seen.leaders.contains_key(&FIRST_USER_RANGE) && seen.all_vote()
-        })?;
+        self.until("the start", Seen::has_begun)?;
         let thrown_away = |seen: &Seen| seen.thrown_away.contains(&(WELL, FIRST_USER_RANGE));
         if course == Course::Early {
             self.has_node_1_lead()?;

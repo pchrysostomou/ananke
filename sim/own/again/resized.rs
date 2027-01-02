@@ -34,7 +34,7 @@ use ananke_shard::identity::{Named, Variant};
 use ananke_shard::range::RangeId;
 use ananke_shard::range_variant::RangeVariants;
 use ananke_shard::server::ServerConfig;
-use ananke_shard::system::FIRST_USER_RANGE;
+use ananke_shard::system::{FIRST_USER_RANGE, META_RANGE, ROOT_RANGE};
 use ananke_shard::variant::{NodeVariant, NodeVariants};
 use bytes::Bytes;
 use moirae_sched::Pcg32;
@@ -319,10 +319,19 @@ impl Seen {
         }
     }
 
-    /// The ranges that there are.
+    /// Whether the run has begun: the user range has had a leader. No node has lost its store by then.
+    fn has_begun(&self) -> bool {
+        self.leaders.contains_key(&FIRST_USER_RANGE)
+    }
+
+    /// The ranges that there are. Those that the cluster is founded with count before they have had a leader. On eight of
+    /// 20,000 runs one of them got its first leader only after the first loss, and as long as only ranges that had had one
+    /// counted, a run went on there without the votes of the rebuilt node in it (run 53234065773).
     fn ranges(&self) -> BTreeSet<u64> {
-        let all = self.leaders.keys().chain(&self.splits);
-        let live = all.filter(|range| !self.merges.contains(range));
+        let founded = [ROOT_RANGE.get(), META_RANGE.get(), FIRST_USER_RANGE];
+        let all = founded.iter().chain(self.leaders.keys());
+        let live = all.chain(&self.splits);
+        let live = live.filter(|range| !self.merges.contains(range));
         live.copied().collect()
     }
 
@@ -467,9 +476,7 @@ impl Stage {
 
     /// Every step of a run by `course`.
     fn goes(&mut self, course: Course) -> Result<(), Late> {
-        self.until("the start", |seen| {
-            seen.leaders.contains_key(&FIRST_USER_RANGE) && seen.all_vote()
-        })?;
+        self.until("the start", Seen::has_begun)?;
         self.sim.run_for(self.timeout * 5);
         if course == Course::Merge {
             self.asks(split());
