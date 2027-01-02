@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use ananke_client::{Client, ClientConfig, Failed, PATIENCE};
-use ananke_env::RealEnv;
+use ananke_env::{NO_ADDRESS, RealEnv};
 use ananke_raft::types::ServerId;
 use bytes::Bytes;
 use clap::{Parser, Subcommand};
@@ -44,8 +44,9 @@ struct Cli {
     /// one does nothing then. Without it the client goes by the cluster of the node that answers first
     #[arg(long, value_name = "NUMBER")]
     cluster: Option<NonZeroU64>,
-    /// The address that the nodes answer to. They have to reach it.
-    #[arg(long, default_value = "127.0.0.1:0")]
+    /// An address of this machine to listen on for the answers. The nodes have to reach it. Without it nobody has to
+    /// reach this machine: the answers come on the connections that the client has made to the nodes
+    #[arg(long, default_value_t = NO_ADDRESS, hide_default_value = true)]
     bind: SocketAddr,
     /// How many seconds it may take
     #[arg(long, default_value_t = PATIENCE.as_secs(), value_parser = clap::value_parser!(u64).range(1..=3600))]

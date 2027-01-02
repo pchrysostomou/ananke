@@ -55658,4 +55658,67 @@ away, they do not find each other. That everyone has a new store of node 4 befor
 
 ---
 
-_Next entry: D-328. Add one before implementing anything not covered above._
+## D-328 — Several machines: a client is answered on its own connection, a node is known by its address in `[cluster]` wherever it listens, and silence ends a connection (`crates/ananke-env/src/real/net.rs`; amends D-015, D-299 and D-302)
+
+**Decided 2027-01-01** as the first part of step 15 of the program that runs real nodes (D-292).
+
+**What was wrong.** Three nodes and a client worked on one machine, and not on several. No simulator sees this code. The
+tests came first, and five are red on the code as it was (run 53186371520):
+- A node dialled a client at the address that the client's first words gave. One behind a router got no answer, and for
+  each that was gone the node kept a queue and a task.
+- A node told the others the address that it listens on, so its file refused `0.0.0.0`, and every address but the one in
+  `[cluster.nodes]`.
+- On a wire that took all for twenty seconds and then passed new connections on, nothing had arrived ten seconds later.
+- A queue was bounded by 1,024 frames alone. For one that did not read 999 MiB waited, and 305 where nobody read.
+
+**Decided.** What holds stands at the top of `net.rs`.
+- *Who only dials says so* in its first words, and is named by its connection: `recv` gives an IPv6 address with port 0,
+  which has where it came from and the number of the connection. `send` to that name never dials. Name and queue end
+  with the connection, and what still waited is traced as dropped (`Unreachable`).
+- *A client binds `NO_ADDRESS`* (`0.0.0.0:0`) and listens nowhere. So do `ananke-client`, `init` and `replace`, unless
+  `--bind` names an address, where they are dialled as before. The traits and the simulator stay as they are.
+- *A node is known by its address in `[cluster.nodes]`* and may listen on any other of the machine
+  (`RealNet::bind_known`). If it has none there, it is known by `listen`, and that has to be one that others can reach.
+  What D-299 and D-311 say of a wrong address holds, since the others see the known one. But with a `listen` of its own
+  a node does not notice that its line there is wrong. Only the logs of the others say so.
+- *What a node sends to itself goes on no wire,* but to what has come, and is dropped (`QueueFull`) if there is no room.
+  The leader of a range asks the first two ranges by address, itself too. On wires that gave no node back to itself a
+  split was refused for a minute, with `NoRangeId` (run 53211973633).
+- *Silence.* A side that has sent nothing for a second says in four bytes that it is there. One that has heard no byte
+  for five closes the connection, and the side that dialled makes another once it has something to send. A part of a
+  long frame counts. A side whose queue is full still says that it is there, so one that is busy loses nothing.
+- *A process that was stopped* (SIGSTOP) looks once more before it calls that time a silence, and before it hands a
+  frame on. Without that it lost some 430 frames in a row that had come, and some of its own (run 53213479966).
+- *A connection to a node that breaks* leaves a line, `PeerConnectionBroken`, with the reason, once a minute at most for
+  each node. Where each dial works and only large packets are lost, nothing else says so.
+- *Nothing is sent before the other side has answered* the first words. So a node that takes connections and stands
+  still is told as `PeerUnreachable`. That costs a round trip for each new connection. A program of before closes such a
+  connection (read in its code), and the log says that no node of this version of the program answers there.
+- *Queues have bytes too:* 32 MiB for each destination, and 32 at each socket for what has come, twice the longest
+  frame. To go out, the oldest make room, each traced as `QueueFull`. What has come waits at its connection, which can
+  hold one frame on top.
+
+**Turned down.**
+- *`TCP_USER_TIMEOUT`.* Linux alone has it, and it sees no process that hangs and no router that takes everything. With
+  it a process that is stopped for long would keep its connections. Here it makes new ones, and can lose the frame that
+  it was writing (D-015).
+- *To name a client by its IP address and port.* A late answer would be dialled, and a node may get that address.
+- *Names in the place of addresses (DNS).* Looked up at the start alone, a name takes a few lines and is wrong from the
+  first move on. At each dial, it has to stand beside the address in the files, in `NODE` and in every packet's `from`.
+
+**How it is tested.** Nineteen tests beside the code, and `tests/wires.rs`: three processes that listen elsewhere than
+they are known, one on `0.0.0.0`, and a client. Nodes 1 and 2 are cut from each other, say so after some ten seconds,
+and are together again at most seven after the end of the cut: five for a try and two of pause. No wire gives a node
+back to itself, and a range is split. Seventeen faults were planted in the first version (runs 53189282870, 53190166281,
+53198484009 and 53203366089), fifteen in what its review asked for (53216848613, 53217573039, 53217959186, 53218258226
+and 53221535834), one at a time. Each turns a test red at the words written before, beside green controls. All 278 tests
+of the environment, the nodes and the client are green (53218661730, 53218961469 and 53219414400), and ten rounds of
+those that go by real time (53220132214). No seed moves: the digests of the 185 families were the same before and after
+(53207235733 and 53207366077), and the review changed `real/`, tests and a trace event that no simulator has.
+
+**Open.** A node with two others and a hundred clients can need some 6.4 GiB at most, 64 MiB for each of them: a queue,
+a frame that goes and one that comes (reckoned, not run).
+
+---
+
+_Next entry: D-329. Add one before implementing anything not covered above._

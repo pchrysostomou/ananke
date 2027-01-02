@@ -251,14 +251,14 @@ pub fn read(text: &str) -> Result<NodeFile, Wrong> {
     let id = top.must("id")?;
     let own = ServerId(id.number()?);
     let listen = top.may("listen");
+    let named = addresses
+        .iter()
+        .find_map(|(node, addr, _)| (*node == own).then_some(*addr));
     let bound = match &listen {
         Some(entry) => entry.address()?,
-        None => addresses
-            .iter()
-            .find_map(|(node, addr, _)| (*node == own).then_some(*addr))
-            .ok_or_else(|| {
-                id.wrong("cluster.nodes has no address for it, and there is no listen")
-            })?,
+        None => named.ok_or_else(|| {
+            id.wrong("cluster.nodes has no address for it, and there is no listen")
+        })?,
     };
     let data = PathBuf::from(top.must("data")?.text()?);
     let insecure_network = match top.may("insecure_network") {
@@ -268,11 +268,13 @@ pub fn read(text: &str) -> Result<NodeFile, Wrong> {
             .as_bool()
             .ok_or_else(|| entry.is_not("true or false"))?,
     };
-    let listens = listen.iter().map(|entry| (bound, entry));
-    let others = addresses.iter().map(|(_, addr, entry)| (*addr, *entry));
-    for (addr, entry) in listens.chain(others) {
-        // Also the one that the node listens on: it tells the others that one, and they answer there.
-        if addr.port() == 0 || addr.ip().to_canonical().is_unspecified() {
+    // Where the cluster has no address for the node, the others know it by the one that it listens on.
+    let listens = listen.iter().map(|entry| (bound, entry, named.is_none()));
+    let others = addresses
+        .iter()
+        .map(|(_, addr, entry)| (*addr, *entry, true));
+    for (addr, entry, known) in listens.chain(others) {
+        if addr.port() == 0 || known && addr.ip().to_canonical().is_unspecified() {
             return Err(entry.wrong(format!(
                 "no other node can reach {addr}. It has to be the address of one machine, with its port"
             )));
@@ -477,7 +479,29 @@ mod tests {
         assert!(text.contains("no other node can reach"), "{text}");
         let listens = "#listen = \"127.0.0.1:7101\"";
         assert!(open.contains(listens));
-        let text = wrong(open.replace(listens, "listen = \"0.0.0.0:7101\""));
+        // No node can find a port that the system chooses, nor a node that is known by where it listens alone.
+        let text = wrong(open.replace(listens, "listen = \"0.0.0.0:0\""));
         assert!(text.contains("no other node can reach"), "{text}");
+        let fourth = open.replace("id = 1\n", "id = 4\n");
+        let text = wrong(fourth.replace(listens, "listen = \"0.0.0.0:7101\""));
+        assert!(text.contains("no other node can reach"), "{text}");
+    }
+
+    #[test]
+    fn a_node_listens_where_it_wants_and_is_known_by_its_address() {
+        let on = |listen: &str| SAMPLE.replace("#listen = \"127.0.0.1:7101\"", listen);
+        let text = on("listen = \"0.0.0.0:7101\"");
+        let wrong = read(&text).expect_err("a local address alone").to_string();
+        let local = "0.0.0.0:7101 is not a local address";
+        assert!(wrong.contains(local), "{wrong}");
+        let text = text.replace("#insecure_network = false", "insecure_network = true");
+        let settings = read(&text).expect("a file").settings;
+        let known = "127.0.0.1:7101".parse().expect("an address");
+        assert_eq!(settings.listen.to_string(), "0.0.0.0:7101");
+        assert_eq!(settings.address(), known);
+        assert_eq!(
+            settings.server_config().expect("a configuration").listen,
+            known
+        );
     }
 }
