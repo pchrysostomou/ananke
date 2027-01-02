@@ -5197,19 +5197,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                 // An entry of a merge (SHARD.md §6), for `change_state`.
                 // D-259
                 let state_entry = applied_command.and_then(merge::state_entry);
-                let registration = match applied_command {
-                    Some(Command::AddNode {
-                        node,
-                        address,
-                        replaces,
-                    }) => Some((ServerId(*node), address, false, *replaces)),
-                    Some(Command::RemoveNode {
-                        node,
-                        address,
-                        replaces,
-                    }) => Some((ServerId(*node), address, true, *replaces)),
-                    _ => None,
-                };
+                let registration = applied_command.and_then(registry::Registration::of);
                 let config = match &entry.payload {
                     Payload::Config(config) if !range.is_system() => Some(config),
                     _ => None,
@@ -5242,7 +5230,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                             return self.fails(error);
                         }
                     }
-                } else if let Some((node, address, draining, replaces)) = registration {
+                } else if let Some(asked) = registration {
                     // The record is read from the state before this entry. A root
                     // snapshot switch and this read/write must see one another in order.
                     let _hold = if late {
@@ -5254,15 +5242,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                         continue;
                     }
                     let result = if range == ROOT_RANGE {
-                        crate::registry::apply(
-                            &store,
-                            entry.index,
-                            node,
-                            address,
-                            draining,
-                            replaces,
-                        )
-                        .await
+                        registry::apply(&store, entry.index, &asked, self.sock.rules()).await
                     } else {
                         store
                             .apply(entry.index, WriteBatch::new())
@@ -5273,10 +5253,11 @@ impl<E: Environment> Applier for ServerApplier<E> {
                         Ok((effect, value)) => {
                             meta_effect = Some(effect);
                             if effect == ApplyEffect::Took {
-                                let event = if draining {
-                                    TraceEvent::NodeRemoved { node: node.0 }
+                                let node = asked.node.0;
+                                let event = if asked.draining {
+                                    TraceEvent::NodeRemoved { node }
                                 } else {
-                                    TraceEvent::NodeAdded { node: node.0 }
+                                    TraceEvent::NodeAdded { node }
                                 };
                                 self.env.trace(event);
                             }
@@ -13580,6 +13561,7 @@ mod tests {
                     node: 4,
                     address: Bytes::from_static(b"10.0.0.4:7000"),
                     replaces: Some(1),
+                    store: None,
                 },
             ),
             (

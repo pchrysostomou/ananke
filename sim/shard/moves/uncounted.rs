@@ -76,6 +76,7 @@ impl<E: Environment> Connection<E> {
                     node: to.0,
                     address: address.clone(),
                     replaces: None,
+                    store: None,
                 },
             },
         }

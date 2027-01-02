@@ -20,16 +20,21 @@ impl Cluster {
             TraceEvent::RaftSnapshot { server, range: FIRST_RANGE, taken: false, .. } if server == node))
     }
 
+    /// Has range 0 led by the next voter.
+    fn next_leads(&mut self) {
+        let to = raft::leader_of_range(&self.sim, ROOT_RANGE) % NODES + 1;
+        self.call(ROOT_RANGE, Command::Transfer { to });
+        self.sim.run_for(Duration::from_secs(1));
+        assert_eq!(raft::leader_of_range(&self.sim, ROOT_RANGE), to);
+    }
+
     /// Has range 0 led by the next voter, which then gets a copy of request `seq` that the network
     /// held: the same bytes from the same socket. That leader has not proposed the request, so it
     /// proposes the copy, and its answer is what the apply of that entry says. A copy that is not
     /// proposed has no answer, which fails the run.
     // D-277
     fn late_copy(&mut self, seq: u64, command: Command) -> Reply {
-        let to = raft::leader_of_range(&self.sim, ROOT_RANGE) % NODES + 1;
-        self.call(ROOT_RANGE, Command::Transfer { to });
-        self.sim.run_for(Duration::from_secs(1));
-        assert_eq!(raft::leader_of_range(&self.sim, ROOT_RANGE), to);
+        self.next_leads();
         let last = std::mem::replace(&mut self.seq, seq - 1);
         let answer = self.call(ROOT_RANGE, command);
         self.seq = last;
@@ -171,6 +176,60 @@ fn the_operator_adds_a_node_again_that_was_to_go() {
     assert_eq!(*added.lock().unwrap(), Some(true));
     let lookup = Command::LookupNode { node: 4 };
     assert_eq!(cluster.call(ROOT_RANGE, lookup), value(format!("{addr} 3")));
+}
+
+/// An order that names a store goes the whole way of an operator's command: to the leader of range 0,
+/// through its log to the apply of each replica, and onto their disks, from which all nodes start twice.
+/// Each replica leads at the end, and each has the store on record.
+// D-330
+#[test]
+fn an_order_that_names_a_store_goes_the_whole_way_to_each_replica() {
+    let mut cluster = Cluster::new((1..=NODES).map(config));
+    let name = "0.0.0.4:0";
+    // An `AddNode` of `store`, for a record with `count` changes.
+    let order = |store: Option<u64>, count: u64| Command::AddNode {
+        node: 4,
+        address: Bytes::from(name),
+        replaces: Some(count),
+        store: store.map(|store| (1, store)),
+    };
+    let (mine, another) = (Some(0xaa), Some(0xbb));
+    let lookup = Command::LookupNode { node: 4 };
+    let absent = Reply::Outcome(Outcome::Value(None));
+    let added = value("0.0.0.4:0 1 store 00000000000000aa count 1");
+    let draining = value("draining 0.0.0.4:0 2 store 00000000000000aa count 1");
+    let back = value("0.0.0.4:0 3 store 00000000000000aa count 1");
+    // The same store hears its record again. Another one is refused, also where it names the count of that record.
+    for (command, answer) in [
+        (order(mine, 0), &added),
+        (order(mine, 0), &added),
+        (order(another, 0), &absent),
+        (order(another, 1), &absent),
+        (lookup.clone(), &added),
+        (remove(4, name), &draining),
+    ] {
+        let said = cluster.call(ROOT_RANGE, command.clone());
+        assert_eq!(said, *answer, "before the first restart: {command:?}");
+    }
+    cluster.restart();
+    // Only the store on record brings the node back, and only by the count that the record has now.
+    for (command, answer) in [
+        (lookup.clone(), &draining),
+        (order(None, 2), &absent),
+        (order(another, 2), &absent),
+        (order(mine, 0), &absent),
+        (order(mine, 2), &back),
+    ] {
+        let said = cluster.call(ROOT_RANGE, command.clone());
+        assert_eq!(said, *answer, "after the first restart: {command:?}");
+    }
+    cluster.restart();
+    for _ in 0..NODES {
+        cluster.next_leads();
+        let leader = raft::leader_of_range(&cluster.sim, ROOT_RANGE);
+        let said = cluster.call(ROOT_RANGE, lookup.clone());
+        assert_eq!(said, back, "node {leader} leads");
+    }
 }
 
 #[test]

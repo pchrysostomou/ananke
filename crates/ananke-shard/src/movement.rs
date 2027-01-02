@@ -306,6 +306,7 @@ impl<E: Environment> MoveDriver<E> {
             node: id.0,
             address: Bytes::from(address.to_string()),
             replaces: Some(held.map_or(0, |record| record.changes)),
+            store: None,
         };
         let Some((_, Some(value))) = self
             .read(&roots, ROOT_RANGE, FIRST_GENERATION, command)
