@@ -197,3 +197,58 @@ fn a_replica_goes_on_from_the_promise_of_the_placeholder_before_it() {
     names(after_a_vote([made(), term(2, "follower", true)]), told);
     names(after_a_vote([made(), vote(2, 1, false)]), told);
 }
+
+/// A node that lost a store votes in a range that was made after the loss: its split lies behind the word of its parent
+/// there, or of the parent's own parent. Range 30 comes from 2, or from 20, which comes from 2.
+// D-326
+#[test]
+fn a_node_that_lost_a_store_votes_where_its_word_lies_before_the_split() {
+    let split = |range, right, index| {
+        let key = bytes::Bytes::from_static(b"k");
+        let event = TraceEvent::RangeSplit {
+            range,
+            right,
+            key,
+            index,
+        };
+        record(1, event)
+    };
+    let told = |range, last_index| {
+        let event = TraceEvent::RaftVotesAgain {
+            server: 3,
+            range,
+            term: 2,
+            last_index,
+            restored: false,
+        };
+        record(3, event)
+    };
+    let asked = |before: &[TraceRecord]| {
+        let mut run = vec![refused(3), restated(3, &[2])];
+        run.extend_from_slice(before);
+        run.extend([placeholder(3, 30), promised(0, None), vote(9, 1, true)]);
+        check_20(&run)
+    };
+    asked(&[told(2, 5), split(2, 30, 6)]).unwrap();
+    asked(&[told(2, 5), split(2, 20, 6), split(20, 30, 3)]).unwrap();
+    for (what, before) in [
+        ("no word", vec![split(2, 30, 6)]),
+        ("no split", vec![told(2, 5)]),
+        ("not behind the word", vec![told(2, 6), split(2, 30, 6)]),
+        (
+            "the parent was there before",
+            vec![told(2, 6), split(2, 20, 6), split(20, 30, 9)],
+        ),
+        (
+            "the word of an earlier store",
+            vec![told(2, 5), refused(3), restated(3, &[2]), split(2, 30, 6)],
+        ),
+        (
+            "a range that comes from itself",
+            vec![split(20, 30, 1), split(30, 20, 1)],
+        ),
+    ] {
+        println!("{what}");
+        names(asked(&before), "from its placeholder, having lost a store");
+    }
+}

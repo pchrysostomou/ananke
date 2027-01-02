@@ -15,7 +15,7 @@
 //! | `LinkLimited` / `LinkUnlimited`          | `log` `ananke.link.limited` / `.unlimited`    |
 //! | `NodePaused` / `NodeResumed`             | `log` `ananke.node.paused` / `.resumed`       |
 //! | `NodeKilled`                             | `log` `ananke.node.killed`                    |
-//! | `DiskDelaySet`                           | `log` `ananke.fs.delay-set`                   |
+//! | `DiskDelaySet` / `WritesSlowed`          | `log` `ananke.fs.delay-set` / `.writes-slowed` |
 //! | `DiskTaken` / `DiskPut`                  | `log` `ananke.fs.disk-taken` / `.disk-put`    |
 //! | `ClockStarted` / `ClockStopped`          | `log` `ananke.clock.started` / `.stopped`     |
 //! | `FramesHeld` / `FramesReleased`          | `log` `ananke.link.held` / `.released`        |
@@ -40,6 +40,7 @@
 //! | `InstallCleanupFailed`                   | `log` `ananke.engine.install-cleanup-failed`  |
 //! | `ManifestWritten` / `CurrentSwitched` / `ManifestFallback` | `log` `ananke.manifest.written` / `.switched` / `.fallback` |
 //! | `OpenRefused` / `EngineQuiesced` / `EngineRetired` | `log` `ananke.engine.open-refused` / `.quiesced` / `.retired` |
+//! | `EngineFull` / `EngineHasRoom` / `EngineWaitGivenUp` | `log` `ananke.engine.full` / `.has-room` / `.wait-given-up` |
 //! | `OrphanRemoved` / `WalSegmentDeleted`    | `log` `ananke.fs.orphan-removed` / `ananke.wal.segment-deleted` |
 //! | `RaftTerm` / `RaftVote` / `RaftLeader` / `RaftAppend` / `RaftTruncate` / `RaftCommit` / `RaftApply` | `log` `ananke.raft.term` / `.vote` / `.leader` / `.append` / `.truncate` / `.commit` / `.apply` |
 //! | `NodeIs` / `NodeWritten` | `log` `ananke.node.is` / `.written` |
@@ -53,6 +54,7 @@
 //! | `RaftRecovered` / `RaftProposed` / `RaftRefused` / `RaftServerFailed` / `RaftInboxDropped` | `log` `ananke.raft.recovered` / `.proposed` / `.refused` / `.failed` / `.inbox-dropped` |
 //! | `RaftReplicaRefused`                     | `log` `ananke.raft.replica-refused`           |
 //! | `RaftReadsOutstanding` / `RaftReadsFull` | `log` `ananke.raft.reads-outstanding` / `.reads-full` |
+//! | `RaftMessageTooLarge`                    | `log` `ananke.raft.message-too-large`         |
 //! | `RaftReadsConfirmable` / `RaftReadRefused` | `log` `ananke.raft.reads-confirmable` / `.read-refused` |
 //! | `RaftReadRound`                          | `log` `ananke.raft.read-round`                |
 //! | `RaftRead` / `RaftLeaseRevoked` / `RaftQuorumLost` / `RaftTransfer` | `log` `ananke.raft.read` / `.lease-revoked` / `.quorum-lost` / `.transfer` |
@@ -815,6 +817,34 @@ fn convert(
                 Json::str(&dir.display().to_string()),
             )])),
         ),
+        // D-331: the full memtables have a bound.
+        TraceEvent::EngineFull { dir, memtables } => log(
+            "ananke.engine.full",
+            Some(Json::obj(vec![
+                ("path", Json::str(&dir.display().to_string())),
+                ("memtables", int(*memtables)),
+            ])),
+        ),
+        TraceEvent::EngineHasRoom { dir, waited } => log(
+            "ananke.engine.has-room",
+            Some(Json::obj(vec![
+                ("path", Json::str(&dir.display().to_string())),
+                (
+                    "waitedNs",
+                    int(u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX)),
+                ),
+            ])),
+        ),
+        TraceEvent::EngineWaitGivenUp { dir, waited } => log(
+            "ananke.engine.wait-given-up",
+            Some(Json::obj(vec![
+                ("path", Json::str(&dir.display().to_string())),
+                (
+                    "waitedNs",
+                    int(u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX)),
+                ),
+            ])),
+        ),
         TraceEvent::ManifestFallback { from, to } => log(
             "ananke.manifest.fallback",
             Some(Json::obj(vec![("from", int(*from)), ("to", int(*to))])),
@@ -1410,6 +1440,21 @@ fn convert(
                 ("server", int(*server)),
                 ("range", int(*range)),
                 ("waiting", int(*waiting)),
+            ])),
+        ),
+        // D-329: a message that fits no frame.
+        TraceEvent::RaftMessageTooLarge {
+            server,
+            range,
+            to,
+            len,
+        } => log(
+            "ananke.raft.message-too-large",
+            Some(Json::obj(vec![
+                ("server", int(*server)),
+                ("range", int(*range)),
+                ("to", int(*to)),
+                ("len", int(*len as u64)),
             ])),
         ),
         // D-129: a leader refuses a read it can never confirm.
@@ -2506,6 +2551,16 @@ fn convert(
             node: node.get(),
             event: "ananke.node.resumed".to_owned(),
             data: None,
+        }),
+        // D-331
+        TraceEvent::WritesSlowed { node, least } => Some(Event::Log {
+            t,
+            node: node.get(),
+            event: "ananke.fs.writes-slowed".to_owned(),
+            data: Some(Json::obj(vec![(
+                "leastNs",
+                int(u64::try_from(least.as_nanos()).unwrap_or(u64::MAX)),
+            )])),
         }),
         TraceEvent::DiskDelaySet { node, min, max } => Some(Event::Log {
             t,

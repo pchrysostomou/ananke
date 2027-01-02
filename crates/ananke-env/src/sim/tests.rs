@@ -2772,6 +2772,54 @@ fn a_disk_delay_is_one_nodes_and_holds_until_it_is_set_again() {
     );
 }
 
+/// A scenario can make the writes of one node to some of its files slow. Its other writes, its syncs and
+/// the other node's writes keep the configuration's delay, and a least time of zero ends it.
+// D-331
+#[test]
+fn slow_writes_are_one_nodes_and_to_the_files_that_are_meant() {
+    let mut sim = Sim::new(SimConfig::new(7));
+    let (a, b) = (sim.add_node(), sim.add_node());
+    let took: Log<(NodeId, &str, &str, Duration)> = log();
+    for (node, at) in [(a, 0), (b, 0), (a, 50)] {
+        let (env, took) = (sim.env(node), took.clone());
+        env.clone().spawn("writer", async move {
+            env.clock().sleep_until(at_ms(at)).await;
+            let fs = env.fs();
+            for path in ["/f", "/f.sst"] {
+                let options = OpenOptions::new().write(true).create(true);
+                let file = fs.open(Path::new(path), options).await.unwrap();
+                let begin = env.clock().now();
+                let bytes = Bytes::from_static(b"bytes");
+                file.write_at(0, bytes).await.unwrap();
+                let written = env.clock().now();
+                file.sync().await.unwrap();
+                let mut took = took.lock().unwrap();
+                took.push((node, path, "write", written - begin));
+                took.push((node, path, "sync", env.clock().now() - written));
+            }
+        });
+    }
+    let tables = |path: &Path| path.extension().is_some_and(|extension| extension == "sst");
+    sim.slow_writes(a, tables, ms(7));
+    sim.run_until(at_ms(30));
+    let of_the_slow = vec![
+        (a, "/f", "write", ms(0)),
+        (a, "/f", "sync", ms(0)),
+        (a, "/f.sst", "write", ms(7)),
+        (a, "/f.sst", "sync", ms(0)),
+    ];
+    let taken = || std::mem::take(&mut *took.lock().unwrap());
+    let (slow, other): (Vec<_>, Vec<_>) = taken().into_iter().partition(|one| one.0 == a);
+    assert_eq!(slow, of_the_slow);
+    assert_eq!(other.len(), 4);
+    assert!(other.iter().all(|one| one.3.is_zero()), "{other:?}");
+    sim.slow_writes(a, tables, Duration::ZERO);
+    sim.run_until(at_ms(100));
+    let after = taken();
+    assert_eq!(after.len(), 4);
+    assert!(after.iter().all(|one| one.3.is_zero()), "{after:?}");
+}
+
 /// A step is one poll, or one advance of time when nothing is runnable; a crash after
 /// `run_steps` can therefore land between two tasks' polls at one instant.
 #[test]

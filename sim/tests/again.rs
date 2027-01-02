@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 
 use ananke_shard::identity::Variant;
+use ananke_shard::range_variant::RangeVariant;
 use ananke_shard::variant::NodeVariant;
+use ananke_sim::own::again::resized::made_after::{self, Course as Made};
 use ananke_sim::own::again::resized::settled::{self, Report as Settled, Stood};
 use ananke_sim::own::again::resized::{self, Course};
 use ananke_sim::own::again::{Report, run};
@@ -328,4 +330,185 @@ fn an_idle_node_is_settled_by_itself_with_many_ranges() {
         let (least, most) = (took.iter().min(), took.iter().max());
         println!("idle, {ranges} user ranges: settled after {least:?} to {most:?}");
     }
+}
+
+/// The runs of a range that is made after the loss of node 3, by `course` and on nodes with `bug`, each with what its
+/// check says.
+fn made_after(
+    name: &str,
+    seeds: u64,
+    course: Made,
+    bug: Option<RangeVariant>,
+) -> Vec<(made_after::Report, Result<(), String>)> {
+    let runs = sweep(seeds, |seed| {
+        let mut report = made_after::run(seed, course, bug);
+        let checked = report.check();
+        if checked.is_err() && bug.is_none() {
+            write_trace(&format!("{name}-{seed}"), &report.jsonl());
+        }
+        report.records = Vec::new();
+        (report, checked)
+    });
+    for (report, checked) in &runs {
+        println!("{name}: {}", report.figures());
+        if let Err(why) = checked {
+            println!("{name}, wrong: {why}");
+        }
+    }
+    runs
+}
+
+/// How many election timeouts the last step of a course may take: where the longest round trip of the run is shorter than
+/// one, and where it is not.
+const QUICK: u32 = 200;
+const SLOW: u32 = 1_000;
+
+/// No run of `course` is wrong. A third of them at least comes to what it is for: [`Made::Before`] did on 561 of 1,000
+/// seeds (run 53171290078), and by that share a hundred seeds that are drawn miss it in fewer than one of 10,000 cases.
+fn goes_on(name: &str, course: Made) {
+    let runs = made_after(name, seeds().max(LEAST), course, None);
+    let wrong: Vec<&String> = runs
+        .iter()
+        .filter_map(|(_, is)| is.as_ref().err())
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "{} of {} seeds, the first: {}",
+        wrong.len(),
+        runs.len(),
+        wrong[0]
+    );
+    let came = runs.iter().filter(|(run, _)| run.came).count();
+    let marked = runs.iter().filter(|(run, _)| run.marked).count();
+    let quick = |run: &made_after::Report| run.came && run.most == QUICK;
+    let quick = runs.iter().filter(|(run, _)| quick(run)).count();
+    let anew = runs.iter().filter(|(run, _)| run.anew).count();
+    println!(
+        "{name}: {came} of {} seeds came to it, with a mark on {marked}; each range went on within {QUICK} election \
+         timeouts on the {quick} whose round trip is shorter than one, and within {SLOW} on the other {}; node 3 went \
+         down in between on {anew}",
+        runs.len(),
+        came - quick
+    );
+    let slow = runs
+        .iter()
+        .all(|(run, _)| [QUICK, SLOW].contains(&run.most));
+    assert!(slow && 2 * quick > came, "quick on {quick} seeds");
+    assert!(
+        course != Made::Behind || 4 * anew >= runs.len(),
+        "node 3 went down on {anew} seeds"
+    );
+    assert!(
+        course != Made::Early || 3 * marked >= runs.len(),
+        "a mark on {marked}"
+    );
+    assert!(3 * came >= runs.len(), "{came} seeds came to it");
+}
+
+/// The user range is split while node 3, which lost its engine once, is cut off. Then node 2 loses its own, and node 3
+/// comes back.
+// D-326
+#[test]
+fn a_range_that_was_made_after_the_first_loss_goes_on_after_the_second() {
+    goes_on("made-behind", Made::Behind);
+}
+
+/// The same where node 2 is the only one that owed the meta range a word of the right half, and loses it with its engine.
+/// Node 1 leads neither half, and tells of the right one because it asks for votes there in vain.
+// D-326
+#[test]
+fn a_range_that_nobody_had_told_of_goes_on() {
+    goes_on("made-untold", Made::Untold);
+}
+
+/// The nodes before that: nobody but a leader tells of a range. The right half stands still wherever the meta range was
+/// told nothing in time, and that is so on most of the seeds.
+// D-326
+#[test]
+fn a_range_without_a_leader_that_nobody_tells_of_stands_still() {
+    let untold = Some(RangeVariant::LeaderlessRangeUntold);
+    let runs = made_after("made-silent", BELIEVES, Made::Untold, untold);
+    let wrong: Vec<&String> = runs
+        .iter()
+        .filter_map(|(_, is)| is.as_ref().err())
+        .collect();
+    println!(
+        "made-silent: wrong on {} of {} seeds",
+        wrong.len(),
+        runs.len()
+    );
+    assert!(
+        3 * wrong.len() >= runs.len(),
+        "wrong on {} seeds",
+        wrong.len()
+    );
+    for why in wrong {
+        let still = "stands still with nodes 1, 2 and 3 alive, and 1 of them votes there";
+        assert!(why.starts_with("range ") && why.contains(still), "{why}");
+        assert!(why.contains("in meta: [false, false]"), "{why}");
+    }
+}
+
+/// Node 2 has lost its engine too, counts again and waits for its word as the user range is split without node 3.
+// D-326
+#[test]
+fn a_range_that_was_made_before_the_word_of_the_second_store_goes_on() {
+    goes_on("made-before", Made::Before);
+}
+
+/// Node 3 hears of a right half of which it cannot tell that it was made after its loss: the left range had no word there
+/// when it was cut off, or had not applied what lies before the word. It waits for a word there as before.
+// D-326
+#[test]
+fn a_range_whose_age_nothing_shows_waits_for_its_word() {
+    goes_on("made-early", Made::Early);
+}
+
+/// The nodes before D-326. The right half stands still on each seed, though node 1 has all of it. So each run goes on to
+/// the end of its last step, and there are as many of them in every tier.
+// D-326
+#[test]
+fn a_rebuilt_node_that_marks_every_new_range_leaves_a_young_one_standing_still() {
+    let old = Some(RangeVariant::YoungRangeMarked);
+    for course in [Made::Behind, Made::Before] {
+        let runs = made_after("made-old", BELIEVES, course, old);
+        for (_, checked) in runs.into_iter().filter(|(run, _)| run.came) {
+            let why = checked.expect_err("a range without a leader was not missed");
+            let still = "stands still with nodes 1, 2 and 3 alive, and 1 of them votes there";
+            assert!(why.starts_with("range ") && why.contains(still), "{why}");
+        }
+    }
+}
+
+/// How many seeds a broken node runs, in every tier.
+const BELIEVES: u64 = 150;
+
+/// Nodes with `bug` have node 3 vote in a range that its lost store may have voted in, on some of the first seeds. The
+/// check of such votes is asked by itself, since another one can speak first where a placeholder gave the vote.
+fn votes_too_early(name: &str, bug: RangeVariant) {
+    let runs = sweep(BELIEVES, |seed| {
+        let report = made_after::run(seed, Made::Early, Some(bug));
+        report.votes_for_no_lost_store()
+    });
+    let wrong: Vec<&String> = runs.iter().filter_map(|is| is.as_ref().err()).collect();
+    println!("{name}: wrong on {} of {} seeds", wrong.len(), runs.len());
+    assert!(!wrong.is_empty(), "no run of {name} was wrong");
+    let lost = "a lost store: server 3 lost its store and then";
+    for why in wrong {
+        assert!(why.starts_with(lost), "{why}");
+    }
+}
+
+/// The word is there, and what lies before it is not applied.
+// D-326
+#[test]
+fn a_replica_with_its_word_alone_shows_nothing_of_a_ranges_age() {
+    votes_too_early("made-word", RangeVariant::WordProvesAtOnce);
+}
+
+/// The replica that gave the span away waits for its word itself.
+// D-326
+#[test]
+fn a_replica_with_a_mark_shows_nothing_of_a_ranges_age() {
+    votes_too_early("made-marked", RangeVariant::MarkedReplicaProves);
 }

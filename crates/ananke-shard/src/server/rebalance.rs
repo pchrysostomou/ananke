@@ -947,6 +947,7 @@ mod tests {
                 address: answers_at(to.0),
                 draining,
                 changes: 2,
+                store: None,
             };
             memory.emptied(&BTreeMap::from([(to, record)]), &view, &answers, at(0))
         };
@@ -1057,6 +1058,7 @@ mod tests {
                 address: answers_at(node),
                 draining: node == 4,
                 changes: 1 + u64::from(node == 4),
+                store: None,
             };
             writes.put(system::node_key(ServerId(node)), record.encode());
         }
@@ -1239,6 +1241,7 @@ mod tests {
                 address: SocketAddr::from(([10, 0, 0, 3], 7_000)),
                 draining: false,
                 changes: 1,
+                store: None,
             };
             let nodes = BTreeMap::from([(ServerId(3), record)]);
             let again = Next::Again {

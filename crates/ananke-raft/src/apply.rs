@@ -137,6 +137,10 @@ pub enum Command {
         /// count, which is refused only where a record was changed since the node was added.
         // D-277
         replaces: Option<u64>,
+        /// The store that the node has, as its count and its number. Range 0 takes it where it has no record of the
+        /// node, and from then on no other one. `None` is a command that says nothing of a store.
+        // D-330
+        store: Option<(u64, u64)>,
     },
     /// Mark a node for draining at its registered address (SHARD.md §7, Q8).
     RemoveNode {
@@ -574,10 +578,26 @@ impl Command {
                 out.put_u64_le(*node);
                 out.put_u64_le(*run);
             }
+            // D-330: 27 is 10 with the count, if there is one, and the store behind it.
             Command::AddNode {
                 node,
                 address,
                 replaces,
+                store: Some((count, store)),
+            } => {
+                out.put_u8(27);
+                out.put_u64_le(*node);
+                put_bytes(&mut out, address);
+                out.put_u8(u8::from(replaces.is_some()));
+                for number in replaces.iter().chain([count, store]) {
+                    out.put_u64_le(*number);
+                }
+            }
+            Command::AddNode {
+                node,
+                address,
+                replaces,
+                store: None,
             }
             | Command::RemoveNode {
                 node,
@@ -808,6 +828,7 @@ impl Command {
                         node,
                         address,
                         replaces,
+                        store: None,
                     }
                 } else {
                     Command::RemoveNode {
@@ -815,6 +836,25 @@ impl Command {
                         address,
                         replaces,
                     }
+                }
+            }
+            // D-330
+            27 => {
+                let node = get_u64(&mut bytes)?;
+                let address = get_bytes(&mut bytes)?;
+                if bytes.is_empty() {
+                    return Err(bad("command torn"));
+                }
+                let replaces = match bytes.get_u8() {
+                    0 => None,
+                    1 => Some(get_u64(&mut bytes)?),
+                    _ => return Err(bad("command torn")),
+                };
+                Command::AddNode {
+                    node,
+                    address,
+                    replaces,
+                    store: Some((get_u64(&mut bytes)?, get_u64(&mut bytes)?)),
                 }
             }
             12 => {
@@ -1067,11 +1107,25 @@ mod tests {
                 node: 4,
                 address: Bytes::from_static(b"127.0.0.1:7014"),
                 replaces: None,
+                store: None,
             },
             Command::AddNode {
                 node: 4,
                 address: Bytes::from_static(b"127.0.0.1:7014"),
                 replaces: Some(0),
+                store: None,
+            },
+            Command::AddNode {
+                node: 4,
+                address: Bytes::from_static(b"0.0.0.4:0"),
+                replaces: None,
+                store: Some((1, 7)),
+            },
+            Command::AddNode {
+                node: 4,
+                address: Bytes::from_static(b"0.0.0.4:0"),
+                replaces: Some(0),
+                store: Some((1, 0x1122_3344_5566_7788)),
             },
             Command::RemoveNode {
                 node: 4,
@@ -1107,6 +1161,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// An `AddNode` that names no store has the tag and the bytes of before, with a count and without one. One that names
+    /// a store has a tag that no older program knows, so none takes it for something else.
+    // D-330
+    #[test]
+    fn an_add_without_a_store_has_the_bytes_of_before() {
+        let add = |replaces, store| {
+            let (node, address) = (4, Bytes::from_static(b"a"));
+            let add = Command::AddNode {
+                node,
+                address,
+                replaces,
+                store,
+            };
+            add.encode()
+        };
+        let node = b"\x04\0\0\0\0\0\0\0\x01\0\0\0a";
+        let three = b"\x03\0\0\0\0\0\0\0";
+        assert_eq!(add(None, None), [&b"\x0a"[..], node].concat());
+        assert_eq!(add(Some(3), None), [&b"\x19"[..], node, three].concat());
+        let store = b"\x01\0\0\0\0\0\0\0\x07\0\0\0\0\0\0\0";
+        let whole = [&b"\x1b"[..], node, b"\x01", three, store].concat();
+        assert_eq!(add(Some(3), Some((1, 7))), whole);
     }
 
     /// Every command of a merge beside its bytes, written out by hand: a tag from 16 to 22 in

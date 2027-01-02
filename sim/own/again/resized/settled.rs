@@ -177,11 +177,11 @@ fn settled_where_it_says_so(records: &[TraceRecord], nodes: &[NodeId]) -> Result
 }
 
 impl Stage {
-    fn goes_down(&mut self, id: u64) {
+    pub(super) fn goes_down(&mut self, id: u64) {
         self.sim.crash(self.nodes[pick(id - 1)]);
     }
 
-    fn comes_back(&mut self, id: u64) {
+    pub(super) fn comes_back(&mut self, id: u64) {
         let node = self.nodes[pick(id - 1)];
         self.sim.restart(node);
         let (env, config) = (self.sim.env(node), self.configs[pick(id - 1)].clone());
@@ -196,8 +196,7 @@ impl Stage {
 
     /// Every step of a run by `course`.
     fn settles(&mut self, course: Course) -> Result<(), Late> {
-        let start = |seen: &Seen| seen.leaders.contains_key(&FIRST_USER_RANGE) && seen.all_vote();
-        self.until("the start", start)?;
+        self.until("the start", Seen::has_begun)?;
         self.sim.run_for(self.timeout * 5);
         self.loses_its_engine(FIRST, "the first loss")?;
         let pause = u32::try_from(self.drawn.below(300)).expect("small");
@@ -328,8 +327,7 @@ fn took(records: &[TraceRecord]) -> Duration {
 impl Stage {
     /// Has node 3 lose its engine, and cuts it off from both others some time after it is settled again.
     fn is_cut_off(&mut self) -> Result<Instant, Late> {
-        let start = |seen: &Seen| seen.leaders.contains_key(&FIRST_USER_RANGE) && seen.all_vote();
-        self.until("the start", start)?;
+        self.until("the start", Seen::has_begun)?;
         self.loses_its_engine(FIRST, "the loss")?;
         self.until_settled("node 3 settles")?;
         let pause = self.drawn.below(2_000);
@@ -523,8 +521,7 @@ pub fn stood_still(seed: u64, rules: Variant) -> Result<Stood, String> {
     let mut stage = staged(seed, super::Course::Split, None, rules, CLIENTS, Some(FEW));
     let answers = Answers::default();
     let mut goes = || -> Result<u64, Late> {
-        let start = |seen: &Seen| seen.leaders.contains_key(&FIRST_USER_RANGE) && seen.all_vote();
-        stage.until("the start", start)?;
+        stage.until("the start", Seen::has_begun)?;
         stage.loses_its_engine(FIRST, "the loss")?;
         stage.until_settled("node 3 settles")?;
         let (two, three) = (stage.nodes[1], stage.nodes[pick(FIRST - 1)]);
@@ -576,8 +573,7 @@ pub fn stood_still(seed: u64, rules: Variant) -> Result<Stood, String> {
 impl Stage {
     /// Has the operator cut the user range until there are `ranges` of them.
     fn is_cut_into(&mut self, ranges: u64) -> Result<(), Late> {
-        let start = |seen: &Seen| seen.leaders.contains_key(&FIRST_USER_RANGE) && seen.all_vote();
-        self.until("the start", start)?;
+        self.until("the start", Seen::has_begun)?;
         for cut in (1..ranges).rev() {
             let key = Bytes::from(format!("k{cut:04}"));
             let made = pick(ranges - cut);

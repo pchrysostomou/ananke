@@ -27,6 +27,10 @@ story of each phase in its [devlog](docs/devlog).
   nodes hear each other only where both have the same list of the three stores: the one with the older list gets the newer
   one first. This is for a node with a new disk, and the command that gives it one is still open (#459, above). All this too
   is there only for a node that has an identity.
+- **The cluster can have on record which disk a node beyond the first three has, and no older release reads that.** So
+  every node has to run this release before the first command that names a disk, and after such a record there is no way
+  back to an older one. A node of an older release skips such a command in its log without an error, and its data then
+  differs from the others'. No command of `ananke-server` names a disk yet (D-330).
 - **A node whose store was given up and filled again votes again.** Where a start finds that something of the store is lost,
   the node gives it up and the others fill it. Up to 0.4.0 such a store never votes again, so from then on each range of a
   cluster of three has no leader or answers no read whenever one of the other two is away
@@ -49,6 +53,15 @@ story of each phase in its [devlog](docs/devlog).
 - **A node refuses a key above 4 KiB and a value above 128 KiB,** with the new answer `SplitRefusal::TooLarge`. That holds for
   each program that runs `ananke_shard::server::run`
   ([#454](https://github.com/pchrysostomou/ananke/issues/454)).
+- **Large entries no longer stop a group: an append is cut by its bytes too.** Up to 0.4.0 a leader cuts an append by the
+  number of its entries alone. 64 large ones can be more than a frame of 16 MiB, and such an append is never sent. A follower
+  that was away gets nothing more then, and where both followers of three lack the entries no write is answered (#454,
+  above). Now an append ends at 1 MiB, or has one entry. What can never travel is refused for good with
+  `SplitRefusal::TooLarge`, before it is in the log: a command above 16 MiB less 1,024 bytes by the server of one group too,
+  and by a node also a split at a key above 4 KiB and a node whose address has more than 512 bytes. A program of your own
+  that names each field of `RaftConfig` or each `Output` needs the new ones: `max_append_bytes`, `max_command` and
+  `Output::TooLarge`. One thing is as before: an entry that an earlier release let into a log, and that fits no frame alone,
+  stops its group until another server leads.
 - **A node with ranges refuses a read while as many of that range wait as its setting `reads_outstanding` allows.** The
   answer is `NotLeader` without a hint: ask again later. Up to 0.4.0 it kept each of them, however many they were, and
   said in its trace that it had failed ([#448](https://github.com/pchrysostomou/ananke/issues/448), D-295). So look at your
