@@ -242,7 +242,7 @@ impl Group {
                         let wants = || format!("server {id} wants a snapshot: {action:?}");
                         self.snapshot.get_or_insert_with(wants);
                     }
-                    Output::ReadDropped { .. } | Output::Rejected { .. } => {}
+                    Output::ReadDropped { .. } | Output::Rejected { .. } | Output::TooLarge => {}
                 }
             }
         }

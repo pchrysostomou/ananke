@@ -11,6 +11,10 @@ use super::{NodeFile, Variant};
 /// How many stores a number has had, and the last of them.
 pub type Place = (u64, u64);
 
+/// The store of a node that is gone for good. No node draws it, and no packet comes from it.
+// D-330
+pub const GONE: u64 = u64::MAX;
+
 /// The nodes as a list has them.
 pub type Places = BTreeMap<u64, Place>;
 

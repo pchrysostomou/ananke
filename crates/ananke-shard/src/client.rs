@@ -52,16 +52,23 @@ pub const MAX_KEY_LEN: usize = 4 << 10;
 /// The most that a write carries beside its key, in bytes: its value, and in a compare-and-set the
 /// value that it expects as well.
 ///
-/// An append has up to 64 entries (`max_batch`) and nothing cuts it by its bytes. A message above
-/// [`MAX_FRAME_LEN`](ananke_env::MAX_FRAME_LEN), 16 MiB, is never sent, so a follower that needs such
-/// an append gets nothing until the log is compacted. With these two bounds the largest append has
-/// 8.3 MiB. With 128 KiB for each value of a compare-and-set it would have more than a frame.
+/// 64 of the largest writes, which is as many as an append has (`max_batch`), are 8.3 MiB and fit into
+/// a frame, [`MAX_FRAME_LEN`](ananke_env::MAX_FRAME_LEN). Nothing hangs on that any more: an append is
+/// cut by its bytes too, and what cannot travel in one of its own gets into no log
+/// ([`RaftConfig::max_append_bytes`](ananke_raft::RaftConfig::max_append_bytes) and
+/// [`max_command`](ananke_raft::RaftConfig::max_command)).
 // D-299
+// D-329: why this bound need not hang on the append any more, and stays.
 pub const MAX_VALUE_LEN: usize = 128 << 10;
 
-/// Whether `command` is a write whose key or value is larger than a node takes. A node refuses it
-/// before it proposes it ([`SplitRefusal::TooLarge`](ananke_raft::apply::SplitRefusal::TooLarge)),
-/// and a client does not send it.
+/// The longest address that a node takes in a record of a node, in bytes. A name has 253 at most. The
+/// address stands in the entry of each change that brings the node in (D-223).
+// D-329
+pub const MAX_ADDRESS_LEN: usize = 512;
+
+/// Whether `command` is a write whose key or value is larger than a node takes, a split at such a key, or
+/// a record of a node with a longer address. A node refuses it before it proposes it
+/// ([`SplitRefusal::TooLarge`](ananke_raft::apply::SplitRefusal::TooLarge)), and a client does not send it.
 // D-299
 #[must_use]
 pub fn is_too_large(command: &Command) -> bool {
@@ -72,6 +79,11 @@ pub fn is_too_large(command: &Command) -> bool {
             (key, expect.as_ref().map_or(0, Bytes::len) + value.len())
         }
         Command::WriteAt { write, .. } => return is_too_large(write),
+        // D-329: the other roads by which a client's bytes get into a log.
+        Command::Split { key, .. } => (key, 0),
+        Command::AddNode { address, .. } | Command::RemoveNode { address, .. } => {
+            return address.len() > MAX_ADDRESS_LEN;
+        }
         _ => return false,
     };
     key.len() > MAX_KEY_LEN || value > MAX_VALUE_LEN
@@ -567,6 +579,8 @@ impl Cache {
 mod tests {
     use ananke_raft::apply::Outcome;
     use ananke_raft::client::{Reply, is_client};
+    use ananke_raft::core::MAX_COMMAND_LEN;
+    use ananke_raft::message::Incarnation;
     use ananke_raft::types::{Entry, Payload};
     use ananke_raft::{Frame, Message};
 
@@ -625,6 +639,16 @@ mod tests {
             generation: u64::MAX,
             write: Box::new(write),
         };
+        let split = |key| Command::Split {
+            key: bytes(key),
+            right: 0,
+        };
+        let add = |address| Command::AddNode {
+            node: 4,
+            address: bytes(address),
+            replaces: None,
+            store: None,
+        };
         let (half, whole) = (MAX_VALUE_LEN / 2, MAX_VALUE_LEN);
         for largest in [
             put(MAX_KEY_LEN, whole),
@@ -643,11 +667,46 @@ mod tests {
             Command::Delete {
                 key: bytes(MAX_KEY_LEN + 1),
             },
+            split(MAX_KEY_LEN + 1),
+            add(MAX_ADDRESS_LEN + 1),
         ] {
             assert!(is_too_large(&larger));
         }
+        assert!(!is_too_large(&split(MAX_KEY_LEN)));
+        assert!(!is_too_large(&add(MAX_ADDRESS_LEN)));
         // Why both values of a compare-and-set count together.
         assert!(!a_full_append_fits(&cas(whole, whole)));
+    }
+
+    /// What the core lets into a log fits into a frame of its own, also where the append names a store and where the
+    /// node goes by a name, which makes its frames shorter.
+    // D-329
+    #[test]
+    fn the_longest_command_fits_a_frame_of_its_own() {
+        let cap = ananke_env::MAX_FRAME_LEN - crate::identity::head::HEAD_LEN;
+        let fits = |len: usize| {
+            let entry = Entry {
+                term: 1,
+                index: 1,
+                payload: Payload::Command(Bytes::from(vec![7; len])),
+            };
+            let message = Message::SettledAppend {
+                store: Incarnation(1),
+                holds: true,
+                term: 1,
+                prev_index: 0,
+                prev_term: 0,
+                entries: vec![entry],
+                commit: 0,
+                sent: 0,
+            };
+            let from = ServerId(1);
+            crate::outbox::Outbox::with_frame_cap(cap)
+                .push(ServerId(2), RangeId(2), &Frame { from, message })
+                .is_ok()
+        };
+        assert!(fits(MAX_COMMAND_LEN), "the longest command");
+        assert!(!fits(cap), "one with no room for what stands around it");
     }
 
     #[test]

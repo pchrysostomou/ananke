@@ -354,6 +354,14 @@ pub enum Variant {
     /// place, as before D-327.
     // D-327
     AllLinesCompared,
+    /// Known-buggy: range 0 compares no store, as before D-330, so it says "done" to each machine that says it is
+    /// the node on record.
+    // D-330
+    StoreNotCompared,
+    /// Known-buggy: range 0 puts the store of an `AddNode` in the place of whatever it has on record, also where the
+    /// record has changed since the command was made.
+    // D-330
+    ReplacesIgnored,
     /// A rebuilt node asks nobody which ranges it lacks, and never knows in how many it is not settled. Everything else
     /// goes by the rules. So a test sees what they do without those questions, which both others hear.
     // D-320

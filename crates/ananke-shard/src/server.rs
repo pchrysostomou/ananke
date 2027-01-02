@@ -57,7 +57,7 @@ use ananke_env::{
 };
 use ananke_raft::apply::{Command, Outcome, SplitRefusal, apply_command, user_key, user_key_of};
 use ananke_raft::client::{Reply, Request, Response};
-use ananke_raft::core::{RaftConfig, Role, SnapshotAction, Variant, Variants};
+use ananke_raft::core::{FRAME_ROOM, RaftConfig, Role, SnapshotAction, Variant, Variants};
 use ananke_raft::format::{Verdict, check_format, record_numbered_format};
 use ananke_raft::message::{Incarnation, NO_STORE};
 use ananke_raft::node::{Start, StartOrder, start_store};
@@ -3951,6 +3951,20 @@ impl<E: Environment> Host for ServerHost<E> {
         })
     }
 
+    // D-329: what can never travel in an append is refused, and the client hears that it is for good.
+    fn too_large(&self, range: RangeId) -> Boxed<'_, io::Result<()>> {
+        Box::pin(async move {
+            let taken = self
+                .replica(range)
+                .and_then(|replica| lock(&replica).refuse(false));
+            if let Some((from, client, seq)) = taken {
+                let reply = Reply::Outcome(Outcome::Refused(SplitRefusal::TooLarge));
+                self.answer_later(range, from, client, seq, reply);
+            }
+            Ok(())
+        })
+    }
+
     fn apply(&self, job: ApplyJob) {
         self.hand_over(job);
     }
@@ -5156,19 +5170,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                 // An entry of a merge (SHARD.md §6), for `change_state`.
                 // D-259
                 let state_entry = applied_command.and_then(merge::state_entry);
-                let registration = match applied_command {
-                    Some(Command::AddNode {
-                        node,
-                        address,
-                        replaces,
-                    }) => Some((ServerId(*node), address, false, *replaces)),
-                    Some(Command::RemoveNode {
-                        node,
-                        address,
-                        replaces,
-                    }) => Some((ServerId(*node), address, true, *replaces)),
-                    _ => None,
-                };
+                let registration = applied_command.and_then(registry::Registration::of);
                 let config = match &entry.payload {
                     Payload::Config(config) if !range.is_system() => Some(config),
                     _ => None,
@@ -5201,7 +5203,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                             return self.fails(error);
                         }
                     }
-                } else if let Some((node, address, draining, replaces)) = registration {
+                } else if let Some(asked) = registration {
                     // The record is read from the state before this entry. A root
                     // snapshot switch and this read/write must see one another in order.
                     let _hold = if late {
@@ -5213,15 +5215,7 @@ impl<E: Environment> Applier for ServerApplier<E> {
                         continue;
                     }
                     let result = if range == ROOT_RANGE {
-                        crate::registry::apply(
-                            &store,
-                            entry.index,
-                            node,
-                            address,
-                            draining,
-                            replaces,
-                        )
-                        .await
+                        registry::apply(&store, entry.index, &asked, self.sock.rules()).await
                     } else {
                         store
                             .apply(entry.index, WriteBatch::new())
@@ -5232,10 +5226,11 @@ impl<E: Environment> Applier for ServerApplier<E> {
                         Ok((effect, value)) => {
                             meta_effect = Some(effect);
                             if effect == ApplyEffect::Took {
-                                let event = if draining {
-                                    TraceEvent::NodeRemoved { node: node.0 }
+                                let node = asked.node.0;
+                                let event = if asked.draining {
+                                    TraceEvent::NodeRemoved { node }
                                 } else {
-                                    TraceEvent::NodeAdded { node: node.0 }
+                                    TraceEvent::NodeAdded { node }
                                 };
                                 self.env.trace(event);
                             }
@@ -6228,6 +6223,8 @@ pub(crate) async fn run_at<E: Environment>(
     let ids: Arc<Mutex<IdBlocks>> = Arc::new(Mutex::new(IdBlocks::new(env.rng().next_u64())));
     let addrs: BTreeMap<ServerId, SocketAddr> = servers.iter().copied().collect();
     let inbox = Arc::new(Inbox::new(inbox_bytes));
+    // D-329: what the core lets into a log fits into a frame, whatever the setting is.
+    let longest_frame = (raft.max_command.saturating_add(FRAME_ROOM)).min(sock.largest());
     let local: Queue<Local> = Queue::new();
 
     // The `net` task: one socket for the whole node. A frame carries messages of
@@ -7178,7 +7175,7 @@ pub(crate) async fn run_at<E: Environment>(
             ranges: range_variants,
         },
         cores,
-        Outbox::with_frame_cap(sock.largest()),
+        Outbox::with_frame_cap(longest_frame),
         host,
     )
     .tracing_rounds(trace_rounds);
@@ -13444,6 +13441,7 @@ mod tests {
                     node: 4,
                     address: Bytes::from_static(b"10.0.0.4:7000"),
                     replaces: Some(1),
+                    store: None,
                 },
             ),
             (
