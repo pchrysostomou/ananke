@@ -795,6 +795,28 @@ impl Sim {
         st.record(Some(node), TraceEvent::DiskDelaySet { node, min, max });
     }
 
+    /// Makes each write that `node` issues from now on to a file whose path `means` names take `least`
+    /// or longer: a disk that cannot keep up with what is written to some of its files, as the tables
+    /// of a store. It holds until the next call for the node, also over a crash, and a `least` of zero
+    /// ends it. Nothing is drawn. A write that is under way keeps the time it has. Recorded as
+    /// `WritesSlowed`.
+    ///
+    /// # Panics
+    ///
+    /// If `node` was not added to this simulation.
+    // D-331: a disk that is slower than the writers.
+    pub fn slow_writes(
+        &mut self,
+        node: NodeId,
+        means: fn(&std::path::Path) -> bool,
+        least: Duration,
+    ) {
+        let mut st = self.shared.lock();
+        assert!(st.nodes.contains_key(&node), "unknown node {node}");
+        st.node_fs(node).slow_writes = (!least.is_zero()).then_some((means, least));
+        st.record(Some(node), TraceEvent::WritesSlowed { node, least });
+    }
+
     /// Gives the network the faults `net` from now on. A message that is under way keeps what it was given
     /// when it was sent.
     ///

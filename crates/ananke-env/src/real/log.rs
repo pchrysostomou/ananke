@@ -43,11 +43,15 @@ pub(super) fn level(event: &TraceEvent) -> Level {
         | TraceEvent::RaftReseeded { .. }
         | TraceEvent::OpenRefused { .. }
         | TraceEvent::EngineQuiesced { .. }
+        // The disk is slower than the writers, and the writers wait (D-331).
+        | TraceEvent::EngineFull { .. }
         | TraceEvent::SstDropped { .. } => Level::WARN,
         // A copy of a whole range came from its leader, since this node was away for long.
         TraceEvent::RaftSnapshot { taken: false, .. }
         // The server answers nobody until its old engine has ended what it was at (D-303).
         | TraceEvent::EngineRetired { .. }
+        | TraceEvent::EngineHasRoom { .. }
+        | TraceEvent::EngineWaitGivenUp { .. }
         // Who the node is, or what it waits for (D-306).
         | TraceEvent::NodeIs { .. }
         | TraceEvent::NodeWaits { .. }
@@ -354,7 +358,25 @@ mod tests {
             len: 16 << 20,
         };
         assert_eq!(level(&never_sent), Level::WARN);
-        let dir = "engine".into();
+        let dir = std::path::PathBuf::from("engine");
+        // D-331: that the writers wait is a warning, and that they go on is not.
+        let (full, memtables) = (dir.clone(), 4);
+        let full = TraceEvent::EngineFull {
+            dir: full,
+            memtables,
+        };
+        assert_eq!(level(&full), Level::WARN);
+        let waited = Duration::from_secs(1);
+        let goes_on = TraceEvent::EngineHasRoom {
+            dir: dir.clone(),
+            waited,
+        };
+        assert_eq!(level(&goes_on), Level::INFO);
+        let given_up = TraceEvent::EngineWaitGivenUp {
+            dir: dir.clone(),
+            waited,
+        };
+        assert_eq!(level(&given_up), Level::INFO);
         assert_eq!(level(&TraceEvent::EngineRetired { dir }), Level::INFO);
         let (ranges, departed) = (Vec::new(), Vec::new());
         let restated = TraceEvent::RangesRestated {

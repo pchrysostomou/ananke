@@ -55858,4 +55858,67 @@ node that is gone for good. The test that was written before it was red there.
 
 ---
 
-_Next entry: D-331. Add one before implementing anything not covered above._
+## D-331 — The engine has a bound on its full memtables, and new work asks for room before it gets a number (`crates/ananke-storage/src/engine.rs`, `room.rs`; the engine's half of ananke#456; beside D-021, D-294 and D-301)
+
+**Decided 2027-01-02.**
+
+**What was missing.** A full memtable goes into a queue, and one flusher makes tables of the queue, oldest first. The
+queue had no bound, and nobody waited for the flusher. Where writes come faster than the disk takes tables the queue
+grows for as long as that lasts, and the log with it: to 76 to 78 full memtables in the test below.
+
+**Decision.** `EngineConfig::full_memtables` says how many full memtables may wait, four by default.
+- *Who brings new work awaits `Engine::room`* and then calls `write`, with nothing awaited between. Meanwhile he goes on
+  polling the writes that he has under way, or has dropped them: a write counts until it has its answer.
+- *There is room* while the full memtables, and those that will be full once everything that has a number has come to
+  its memtable, are fewer than that. Without the second part all who are let in at one moment go past the bound
+  together. So on one thread the queue holds `full_memtables` at most, whatever the size of a write, as long as
+  everybody asks and awaits his write.
+- *It does not hold where writes are given up behind their number.* Such a write counts no more, or its room would never
+  come back, and still comes to a memtable with the next one that is awaited. 200 of them, each of which had asked, made
+  22 full ones where three may wait (run 53297935773).
+- *`write` itself never waits.* It gives a record its number at once, and a record with a number must not wait for one
+  that has none: the log writes them in the order of their numbers.
+- *Those who wait stand in a line.* Only the first looks for room. As he goes on he calls the next, who finds the first
+  one's write counted. One who has just come does not overtake them. The first is called whenever there is less that
+  counts: behind a flush, a write that is done, failed or given up, and the end of the engine.
+- *Nobody waits for an engine that makes no table any more.* One that has failed or is replaced lets everybody on, and
+  once it has ended each write gets the error that it ended with (D-294, D-303). A quiesced one (D-044) takes them as
+  before. A retirement calls at its beginning: its flusher begins nothing from then on, and whoever asked can give it up
+  before its end. Until that end a write is still done, in the store that goes.
+- *What does not ask.* The flusher needs nothing that waits for room (D-023). A checkpoint, an install and a range
+  delete do not ask either, so none of them can wait for a flush that waits for them; an install adds the memtable that
+  is being filled to the queue. Any other write that does not ask goes in on top of the bound, so it has to be small.
+- *Why four.* Level 0 is compacted at four tables, and the flusher makes no table meanwhile, so as many memtables may
+  fill during a round as the next one takes in. That is 16 MiB with the program's memtable of 4, beside the one that is
+  being filled, and 256 with the engine's own of 64. A compaction that is too slow holds up the queue as well.
+- *It can be seen.* `EngineFull` says in the trace that the first one begins to wait, and each has one end, with the
+  time: `EngineHasRoom`, or `EngineWaitGivenUp` where the last one gives it up. That is an event of its own because the
+  engine can be full still, and the other one would say that it is not. The program's log has the first as a warning.
+
+**What is open.** No server asks for room yet, so nothing that a node does is different, and a node's memory still has
+no bound. #456 stays open for that. Three texts come with it: SHARD.md gives a node 64 MiB for its memtables, and with
+the engine's defaults it will be up to five times that; SPEC.md 2.3 reads as if everybody asked; RUNNING.md is silent.
+
+**Turned down.** *A wait inside `write`:* the number is given by then. *A bound in bytes:* a memtable has its size, so
+the number says it. *To call everybody after a flush:* all but a few would lie down again, and one who has just come
+could take the place of one who waits. *To slow the writers down by and by:* that needs a measure of the disk.
+
+**How it is tested.** `Sim::slow_writes` makes the writes to the files that a test means take a given time or longer. In
+`crates/ananke-storage/tests/room.rs` eight writers never pause and each write of a table takes 2 ms, 20 seeds a test.
+- At most three full memtables waited, where three may, and all 320 writes had their answer and were there after a loss
+  of power. 308 to 312 had waited, in one stretch, and it is the same over 500 seeds. `Variant::QueueHasNoBound`, the
+  engine as it was, is the pair on the same seeds.
+- While they wait the power goes, the disk refuses a table or a write of the log, another store takes the place of this
+  one, or a copy, an install and a range delete are made. Nobody waits for ever, and nobody is told what is not so.
+- *Mended since the first form, each with its test:* at a bound of one a memtable that is full to the byte, and writes
+  that counted twice; a wait or a retirement that is given up; a write that has failed and that its caller still has.
+- Planted faults, each red at words written before, beside green controls: twelve in runs 53229720304, 53231610709 and
+  53232101428, and seven in runs 53307222773, 53307244321 and 53308591788. One of the seven passed the first form of the
+  log's test, which is another one for that reason.
+
+**No seed moves.** No run of today asks for room, and what a write counts is drawn from nothing and traced nowhere. The
+digests of the 185 older families are the same, 1,850 runs (run 53308592028).
+
+---
+
+_Next entry: D-332. Add one before implementing anything not covered above._
