@@ -55,7 +55,16 @@ the send is a run the sweep takes, and the variant that sends first is caught.
 
 **Log replication with batching and pipelining (paper §5.3, thesis §10.2).** A leader
 sends up to `max_batch` entries per `AppendEntries` and keeps up to `max_inflight`
-requests outstanding per follower, advancing `next_index` optimistically. A follower's
+requests outstanding per follower, advancing `next_index` optimistically. An append is cut
+by its bytes too (D-329): it ends before the entry that would take it over
+`max_append_bytes`, 1 MiB, counted as `log_bytes` counts them, and has one entry at least. A
+message above `MAX_FRAME_LEN` is never sent, and 64 large entries can be more than that. A
+command that is longer than `max_command` would not fit into an append of its own, so the
+core refuses it before it is in the log, and the client hears `TooLarge`. An entry that a log
+has already, from an earlier version, is sent if it fits a frame. If it does not, its group
+answers nothing until another server leads. A server that makes a message above a frame
+traces `RaftMessageTooLarge`, and the invariants' checker takes that for a violation.
+A follower's
 response carries `match_index = prev_log_index + entries.len()`, moirae's deviation D1,
 and the leader's `match_index` is monotone: a stale or duplicated response can only
 propose a value already passed. On a rejection the leader resets `next_index` for that
@@ -1570,6 +1579,7 @@ no known-buggy variant: its crash test,
 | `HeartbeatAtTheReadsReadingCounts` | §1: a read's time is more than what any append carries that left before the read came (D-297); the variant gives a read that comes while no round is under way what the clock reads, the core as a review found it | linearizability: a read misses a write on 1 000 of 1 000 seeds on one group and on 1 000 on the node, `lease::stood_still_after_a_heartbeat`; the random schedules of the cores (`sim/tests/cores.rs`): a stale read; and a directed schedule in `crates/ananke-raft/tests/lease.rs` | a heartbeat that a tick sends, whose answer is late, a leader whose machine and clock stand still from that moment on, and a read at the reading at which they go on, while its successor has answered a write |
 | `ReadMissesItsOwnRound` | §1: an append carries the time of the latest read (D-297); the variant's carries the clock's reading alone, as from a server that puts its clock over what the core said | the time that a read takes: the round that began for it does not confirm it, and the next heartbeat does, on 1 000 of 1 000 seeds on one group and on 1 000 on the node, `lease::read_by_its_round`. No answer is wrong, so no other check of a server's run names it. In a core alone the check `a confirmed read waits` of `sim/cores.rs` does, on 2 292 of 6 000 random schedules | a read that no lease answers, at a leader to which nothing happens |
 | `CutsAndHasNothingToSend` | §1, copies on demand (D-301): a leader takes a snapshot when a follower needs one; the variant cuts its log by a record and takes none | a follower that was away for longer than the log reaches never comes back: `crates/ananke-raft/tests/copies.rs` on cores, `tests/snapshot.rs` beside it on the server of one group, and `sim/tests/copies.rs` on the node | with `copies_on_demand` off, where nothing differs |
+| `AppendCutByCount` | §1, batching (D-329): an append is cut by its bytes too; the variant cuts it by the number of its entries alone | 64 large entries are more than a frame, and such an append is never sent: a follower that was away gets nothing more, and where both followers of three lack the entries no write is answered (`sim/tests/large.rs`, `crates/ananke-raft/tests/large.rs`) | followers that lack more large entries than one frame holds: a server that was away, or both cut off while clients write |
 | `VoteForAnotherStoreCounts` | §1, names of stores (D-312): a candidate counts only the answer that gives its own store's number back; the variant counts a yes that was said to the store that the node had before | the rule on the message itself, `crates/ananke-raft/tests/names_stores.rs`: a late yes for the store before counts | with `names_stores` off, where nothing differs |
 | `VoteForNoStoreCounts` | the same rule; the variant counts a yes that names no store | the same tests: an answer without a number counts | the same |
 | `WordForAnotherStoreTaken` | §1, names of stores (D-312): a store takes the word that its loss is settled only where the word names it; the variant takes any | the same tests, and the scenario of two losses in `sim/cores/tests.rs`, on each of 1 000 seeds: the store took the word that was for the store before it | the same |

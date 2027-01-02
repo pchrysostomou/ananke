@@ -424,7 +424,7 @@ impl Group {
                 Output::ReadDropped { id: read } => {
                     self.waiting.retain(|waiting| waiting.read != read);
                 }
-                Output::Rejected { .. } => {
+                Output::Rejected { .. } | Output::TooLarge => {
                     self.waiting.retain(|waiting| Some(waiting.read) != asks);
                 }
             }

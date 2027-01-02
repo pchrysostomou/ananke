@@ -1096,6 +1096,20 @@ pub enum TraceEvent {
         /// The reads that wait there, without the one that was refused.
         waiting: u64,
     },
+    /// A server made a Raft message that does not fit into a frame, so it was not sent, and a copy of it never
+    /// will be. Appends are cut to fit and nothing larger gets into a log, so no server should trace this. A
+    /// node with ranges traces the first of a range and a receiver, and a server with one group each.
+    // D-329: an append is cut by its bytes too.
+    RaftMessageTooLarge {
+        /// The server that made it.
+        server: u64,
+        /// The range that it is about.
+        range: u64,
+        /// The server that it is for.
+        to: u64,
+        /// Its length in bytes.
+        len: usize,
+    },
     /// A leader's reads changed sides, at an answer that showed it (RAFT.md §1): it and
     /// the followers able to confirm a read stopped, or started again, to form a majority
     /// of every voter set in force. A follower is able unless its latest AppendEntries

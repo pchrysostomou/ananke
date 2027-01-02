@@ -36,6 +36,8 @@ pub(super) fn level(event: &TraceEvent) -> Level {
         | TraceEvent::RaftQuorumLost { .. }
         // Only the first of a range, by `ReadsRefused`.
         | TraceEvent::RaftReadsFull { .. }
+        // It is never sent, and a node says it once for a range and a receiver (D-329).
+        | TraceEvent::RaftMessageTooLarge { .. }
         | TraceEvent::RaftRefused { .. }
         | TraceEvent::RaftReplicaRefused { .. }
         | TraceEvent::RaftReseeded { .. }
@@ -345,6 +347,13 @@ mod tests {
         let reason = String::new();
         let lost = TraceEvent::RaftRefused { server: 1, reason };
         assert_eq!(level(&lost), Level::WARN);
+        let never_sent = TraceEvent::RaftMessageTooLarge {
+            server: 1,
+            range: 2,
+            to: 3,
+            len: 16 << 20,
+        };
+        assert_eq!(level(&never_sent), Level::WARN);
         let dir = "engine".into();
         assert_eq!(level(&TraceEvent::EngineRetired { dir }), Level::INFO);
         let (ranges, departed) = (Vec::new(), Vec::new());

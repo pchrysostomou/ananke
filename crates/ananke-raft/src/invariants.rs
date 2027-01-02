@@ -465,6 +465,7 @@ struct Verdicts {
     state_machine_safety: Verdict,
     commit_majority: Verdict,
     incoming_voters: Verdict,
+    message_too_large: Verdict,
 }
 
 /// Per term, how far a log reached with entries of that term.
@@ -1327,6 +1328,21 @@ impl Checker {
             self.verdicts.incoming_voters = Some(why);
         }
         self.note_group(traced.event);
+        // D-329: an append is cut to fit, and nothing that cannot travel gets into a log.
+        if let TraceEvent::RaftMessageTooLarge {
+            server,
+            range,
+            to,
+            len,
+        } = traced.event
+        {
+            (self.verdicts.message_too_large).get_or_insert_with(|| {
+                format!(
+                    "every message fits a frame: server {server} made one of {len} bytes for server {to} \
+                     about range {range}"
+                )
+            });
+        }
         if self.verdicts.election_safety.is_none()
             && let Err(why) = self.election_safety(traced.event)
         {
@@ -1398,7 +1414,8 @@ impl Checker {
     ///
     /// See each check.
     pub fn verdict(&self) -> Result<(), String> {
-        let first = self.verdicts().into_iter().flatten().next();
+        let unsent = self.verdicts.message_too_large.as_deref();
+        let first = self.verdicts().into_iter().flatten().chain(unsent).next();
         first.map_or(Ok(()), |why| Err(why.to_owned()))
     }
 

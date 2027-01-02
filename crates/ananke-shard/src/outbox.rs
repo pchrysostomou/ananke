@@ -55,8 +55,8 @@ use crate::range::RangeId;
 /// A peer's queue is what has not left yet, and a flush takes a frame of it every
 /// round (Q41), so a peer more than one frame behind is holding messages Raft will
 /// have retransmitted before they go out. At §4's largest idle frame, 17.3 kB, it is
-/// about 1 900 rounds of headroom; at the 4 MiB entry batches the core can build, it
-/// is eight of them. It is a bound and not a tuning: what a node's queues actually
+/// about 1 900 rounds of headroom; at an append of 1 MiB, the longest that has more
+/// than one entry (D-329), it is 32 of them. It is a bound and not a tuning: what a node's queues actually
 /// reach is the node's stage's to measure, with the drops traced.
 // PROPOSED(D-072): the outbox is bounded per peer, in bytes, dropping the oldest.
 pub const DEFAULT_PEER_BOUND: usize = 2 * MAX_FRAME_LEN;
