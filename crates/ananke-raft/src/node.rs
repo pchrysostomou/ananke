@@ -115,7 +115,7 @@ use ananke_env::{
 };
 use ananke_storage::{Engine, EngineConfig, Remains};
 
-use crate::apply::{Command, Outcome, apply_command, user_key};
+use crate::apply::{Command, Outcome, SplitRefusal, apply_command, user_key};
 use crate::client::{self, Reply, Request, Response};
 use crate::core::{Input, Output, Raft, RaftConfig, Role, SnapshotAction, Variant, Variants};
 use crate::format::{self, FormatChecked, FormatRefused};
@@ -340,8 +340,17 @@ async fn send_message<E: Environment>(
         _ => {}
     }
     if let Some(addr) = addrs.get(&to) {
-        let frame = Frame { from, message };
-        let _ = sock.send(*addr, frame.encode()).await;
+        let bytes = Frame { from, message }.encode();
+        // D-329: the socket refuses it, and nobody would hear of that.
+        if bytes.len() > MAX_FRAME_LEN {
+            env.trace(TraceEvent::RaftMessageTooLarge {
+                server: from.0,
+                range: SINGLE_GROUP,
+                to: to.0,
+                len: bytes.len(),
+            });
+        }
+        let _ = sock.send(*addr, bytes).await;
     }
 }
 
@@ -1477,6 +1486,7 @@ async fn incarnation<E: Environment>(
             });
             let reply = match refused {
                 Some(leader) => Reply::NotLeader { leader },
+                None if outputs.contains(&Output::TooLarge) => TOO_LARGE,
                 None => Reply::Outcome(Outcome::Done),
             };
             let response = Response {
@@ -1488,15 +1498,16 @@ async fn incarnation<E: Environment>(
         }
         if let Some((from, request)) = request {
             let rejected = outputs.iter().find_map(|output| match output {
-                Output::Rejected { leader } => Some(*leader),
+                Output::Rejected { leader } => Some(Reply::NotLeader { leader: *leader }),
+                Output::TooLarge => Some(TOO_LARGE),
                 _ => None,
             });
             match rejected {
-                Some(leader) => {
+                Some(reply) => {
                     let response = Response {
                         client: request.client,
                         seq: request.seq,
-                        reply: Reply::NotLeader { leader },
+                        reply,
                     };
                     let _ = node.sock.send(from, response.encode()).await;
                 }
@@ -2826,6 +2837,10 @@ struct Confirmed {
     decided: Decision,
 }
 
+/// The answer to a command that can never travel in an append.
+// D-329
+const TOO_LARGE: Reply = Reply::Outcome(Outcome::Refused(SplitRefusal::TooLarge));
+
 /// How many proposals a server remembers against duplicates.
 const PROPOSED_REMEMBERED: usize = 4096;
 
@@ -3008,7 +3023,7 @@ impl<E: Environment> Server<E> {
                     }
                 }
                 Output::Apply { through } => self.apply_through(core, through),
-                Output::Rejected { .. } => {}
+                Output::Rejected { .. } | Output::TooLarge => {}
                 // D-279: a tick that is due goes before the next read.
                 Output::ReadReady { id, index, lease } => {
                     let read = Confirmed {

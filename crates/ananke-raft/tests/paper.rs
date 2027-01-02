@@ -160,7 +160,10 @@ impl Cluster {
                     lease,
                 } => self.reads.push((id, *read, *index, *lease)),
                 Output::ReadDropped { id: read } => self.dropped.push((id, *read)),
-                Output::Apply { .. } | Output::Rejected { .. } | Output::Snapshot(_) => {}
+                Output::Apply { .. }
+                | Output::Rejected { .. }
+                | Output::TooLarge
+                | Output::Snapshot(_) => {}
             }
         }
         assert!(

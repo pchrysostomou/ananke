@@ -3942,6 +3942,20 @@ impl<E: Environment> Host for ServerHost<E> {
         })
     }
 
+    // D-329: what can never travel in an append is refused, and the client hears that it is for good.
+    fn too_large(&self, range: RangeId) -> Boxed<'_, io::Result<()>> {
+        Box::pin(async move {
+            let taken = self
+                .replica(range)
+                .and_then(|replica| lock(&replica).refuse(false));
+            if let Some((from, client, seq)) = taken {
+                let reply = Reply::Outcome(Outcome::Refused(SplitRefusal::TooLarge));
+                self.answer_later(range, from, client, seq, reply);
+            }
+            Ok(())
+        })
+    }
+
     fn apply(&self, job: ApplyJob) {
         self.hand_over(job);
     }
