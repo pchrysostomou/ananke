@@ -27,6 +27,10 @@ story of each phase in its [devlog](docs/devlog).
   nodes hear each other only where both have the same list of the three stores: the one with the older list gets the newer
   one first. This is for a node with a new disk, and the command that gives it one is still open (#459, above). All this too
   is there only for a node that has an identity.
+- **The cluster can have on record which disk a node beyond the first three has, and no older release reads that.** So
+  every node has to run this release before the first command that names a disk, and after such a record there is no way
+  back to an older one. A node of an older release skips such a command in its log without an error, and its data then
+  differs from the others'. No command of `ananke-server` names a disk yet (D-330).
 - **A node whose store was given up and filled again votes again.** Where a start finds that something of the store is lost,
   the node gives it up and the others fill it. Up to 0.4.0 such a store never votes again, so from then on each range of a
   cluster of three has no leader or answers no read whenever one of the other two is away
@@ -117,8 +121,7 @@ does not bring it back.
 its data then differs from the others' ([#409](https://github.com/pchrysostomou/ananke/issues/409); D-240, D-259, D-277).
 No 0.3.0 server can join a cluster of this release, so this matters to whoever ran a build from between the two. There,
 every node has to have this release before the first merge is asked for, before the first command that takes a node out
-or takes it back in, and before the first client that names a range's generation in its writes. The same holds before
-the first command that names the disk of a node. An older program cannot read the record that comes of it (D-330).
+or takes it back in, and before the first client that names a range's generation in its writes.
 
 ### What is new
 

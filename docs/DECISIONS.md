@@ -55664,7 +55664,9 @@ the node is to go, and no store, so it told both "done".
 
 **Decided** (`registry.rs`; SHARD.md §2).
 - *The record names the store, and how many the number has had:* `NAME CHANGES store STORE count COUNT`, behind
-  `draining` as before. `AddNode` carries both under a new tag, 27.
+  `draining` as before. `AddNode` carries both under a new tag, 27. This is for the nodes beyond the three: range 0 has
+  a record of each of the three from its first state on, without a store, and refuses each change of it. Their stores
+  are on the list in `NODE`.
 - *One compared write.* A store goes on record where the number has no record at all, with the count 1 and by the node's
   name. The same store hears the record as its answer, so the order can come twice. Another one is refused, also where
   the record names no store. An old copy of an order is refused by the count of the changes, as before (D-277).
@@ -55675,7 +55677,9 @@ the node is to go, and no store, so it told both "done".
   identity names none, and neither does one that never adds a node.
 - *An older program reads no record that names a store.* It skips the entry that brings it, so its data differs, and an
   apply that meets such a record fails. So whoever writes the first one has to ask the three whether they are of this
-  version. `Here` says it: only an older one leaves out the lines beyond the three (D-327). RELEASES.md names the order.
+  version. `Here` says it: no program from before D-327 sends the lines beyond the three, and so no release up to 0.4.0.
+  One that was built from main between D-327 and D-330 sends them too and is not told apart, but no release lies there.
+  RELEASES.md says what has to come first.
 
 **Turned down.**
 - *A command of its own for the store.* Each place that tells an `AddNode` from other commands would need it beside

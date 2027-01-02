@@ -251,14 +251,16 @@ it alike, and its own answers bring nobody a store of theirs.
 Who sends to a name whose line or place it does not have asks the three for it, once a second.
 Two stores under one count are not to be, and the node keeps the first one that it had.
 
-**Which disk a number has** is range 0's to say (D-330). The record of a node can name its store:
-`NAME CHANGES store STORE count COUNT`, behind `draining` where the node is to go. An `AddNode` that
-names a store is one compared write. It goes in where the number has no record at all, with the count
-1 and by the node's name. The same store hears the record as its answer, and any other one is
-refused. Three rules hold for what a record has from then on. None is ever deleted, and no number is
-given twice. The store `ffffffffffffffff` stands for a node that is gone for good: no node draws it,
-and nothing takes its record back. And an `AddNode` that takes `draining` back names the store on
-record: it brings back a node, never a disk.
+**Which disk a number beyond the three has** is range 0's to say (D-330). Each of the three that
+founded the cluster has its store on the list above. Range 0 has a record of each from its first
+state on, which names no store, and it refuses each change of these. The record of any other node
+can name its store: `NAME CHANGES store STORE count COUNT`, behind `draining` where the node is to
+go. An `AddNode` that names a store is one compared write. It goes in where the number has no record
+at all, with the count 1 and by the node's name. The same store hears the record as its answer, and
+any other one is refused. Three rules hold for what a record has from then on. None is ever deleted,
+and no number is given twice. The store `ffffffffffffffff` stands for a node that is gone for good:
+no node draws it, and nothing takes its record back. And an `AddNode` that takes `draining` back
+names the store on record: it brings back a node, never a disk.
 
 No command adds a node yet. Where no store is named, the record and the command are those of before.
 Range 0 takes a real address there too, and no node is reached by one.

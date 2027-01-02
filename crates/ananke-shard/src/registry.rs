@@ -265,9 +265,10 @@ pub struct NodeRecord {
     /// the count that it was made for, so an old copy of one changes nothing any more.
     // D-277
     pub changes: u64,
-    /// The store that has the number, as its count and its number. Only this one counts as the node. None is a
-    /// record from before the stores, or of a cluster whose nodes have none. [`GONE`] has the number of a node
-    /// that will never come back.
+    /// The store that has the number, as its count and its number. Only this one counts as the node. [`GONE`]
+    /// stands here for a node that will never come back. The record of a node that founded the cluster never names
+    /// one: its store is on the list that each node keeps, and range 0 refuses each change of that record. Any other
+    /// record without one comes from an order that named none, as all did before this.
     // D-330
     pub store: Option<Place>,
 }
@@ -415,8 +416,8 @@ impl<'a> Registration<'a> {
             return false;
         }
         match (self.store, held.store) {
-            // One that names no store asks nothing of a node that is there already.
             (_, Some((_, GONE))) => true,
+            // One that names no store asks nothing of a node that is there already.
             (None, Some(_)) => held.draining,
             (mine, on_record) => mine != on_record,
         }
@@ -621,8 +622,8 @@ mod tests {
         }
     }
 
-    /// A record that names the store of its node says its count always. One that names a store in another form is
-    /// no record, and an older program reads none of these at all.
+    /// A record that names the store of its node says its count always, and an older program reads none that names
+    /// one. What the second list has is no record.
     // D-330
     #[test]
     fn a_record_that_names_a_store_says_everything_about_it() {
