@@ -22,6 +22,7 @@ fn config(memtable_bytes: u64) -> EngineConfig {
     EngineConfig {
         dir: "/db".into(),
         memtable_bytes,
+        full_memtables: 4,
         segment_bytes: 4096,
         variant: Variant::Correct,
         wal_variant: wal::Variant::Correct,
