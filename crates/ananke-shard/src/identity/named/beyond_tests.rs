@@ -309,7 +309,12 @@ fn a_question_of_a_node_without_a_line_is_answered_and_asked_back() {
         ..client(CLUSTER)
     };
     one.judge(place(8), &asks, &ask(8), now);
-    assert_eq!(one.questions(at_second(1)), [], "a client");
+    let asked = asked_by(&mut one, at_second(1));
+    assert_eq!(
+        asked,
+        [place(4)],
+        "node 4, which has not answered, and no client"
+    );
 }
 
 /// The head of each packet has the counts of the three that founded, also where a node beyond has a number below theirs.

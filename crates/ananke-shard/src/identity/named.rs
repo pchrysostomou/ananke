@@ -219,9 +219,9 @@ pub struct Book {
     /// Those that were thought to be where another node has answered, with the place and that one.
     elsewhere: Vec<(u64, SocketAddr, u64)>,
     /// Where a packet came from that says of one of the others what cannot follow its last start
-    /// ([`goes_back`]), and when. This node asks there who that is, until an answer comes.
+    /// ([`goes_back`]), with that node, and when. This node asks there who that is, until an answer comes.
     // D-311, ananke#534
-    doubts: BTreeMap<SocketAddr, Instant>,
+    doubts: BTreeMap<SocketAddr, (u64, Instant)>,
     /// Those that have answered so and run on an older copy of their disk, for the log, and the start that it
     /// has said of each.
     older: Vec<Older>,
@@ -625,7 +625,7 @@ impl Book {
     // D-311, D-327
     pub fn questions(&mut self, now: Instant) -> Vec<(SocketAddr, u64)> {
         let lasts = |since: &Instant| now.duration_since(*since) < DOUBTED;
-        self.doubts.retain(|_, since| lasts(since));
+        self.doubts.retain(|_, (_, since)| lasts(since));
         let mut all: BTreeSet<SocketAddr> = self.doubts.keys().copied().collect();
         let at = |id: &u64| [self.places.get(id), self.is.places.get(id)];
         all.extend(self.asks.iter().flat_map(at).flatten());
@@ -716,7 +716,7 @@ impl Book {
             let node = head.node != 0 && self.is.node.standing == Standing::Member;
             let on_file = self.listed(head.node).is_some() || self.joined.contains_key(&head.node);
             if node && (newer || !on_file) && self.doubts.len() < KEPT {
-                self.doubts.entry(at).or_insert(now);
+                self.doubts.entry(at).or_insert((head.node, now));
             }
             return;
         }
@@ -727,7 +727,7 @@ impl Book {
         let back = goes_back(head.run, self.newest(head.node));
         if back && self.is.rules != Variant::LatePacketMovesAt {
             if self.told.get(&head.node) != Some(&head.run) && self.doubts.len() < KEPT {
-                self.doubts.entry(at).or_insert(now);
+                self.doubts.entry(at).or_insert((head.node, now));
             }
             return;
         }
@@ -1008,8 +1008,11 @@ impl Book {
         let open = open.filter(|asked| number == Some(asked.number));
         if let Some(asked) = &open {
             self.asked.remove(&at);
-            // What the answer leaves open gives a doubt of its own.
-            self.doubts.remove(&at);
+            // What the answer leaves open gives a doubt of its own. And where the store on file has answered by a start
+            // that can follow its last one, no doubt about that node is left at another place.
+            let is_it = self.on_file(head) && !goes_back(head.run, self.newest(head.node));
+            self.doubts
+                .retain(|there, (of, _)| *there != at && !(is_it && *of == head.node));
             self.looks_back(at, head, asked);
         }
         let answers = open.is_some();
