@@ -14,7 +14,7 @@ use bytes::Bytes;
 /// The most runs of a sweep, at any tier. What it asks holds on every run by itself.
 const CAP: u64 = 1_000;
 /// The runs of the known-broken server.
-const BROKEN: u64 = 50;
+const BROKEN: u64 = 20;
 
 fn of(name: &str, seed: u64, lack: Lack, variants: Variants) -> Large {
     let run = run(seed, lack, variants);

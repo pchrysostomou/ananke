@@ -52,8 +52,9 @@ pub const CUT: Duration = Duration::from_millis(600);
 /// How long the three servers run before anything happens, and how long the other two have for an election.
 const BEFORE: Duration = Duration::from_secs(5);
 /// After how long a command without an outcome is sent again. It gets a new number then: a copy under the old one hears
-/// nothing more once its entry has applied.
-const AGAIN: Duration = Duration::from_secs(1);
+/// nothing more once its entry has applied. Where more than eight wait it is five times as long, so that the log does
+/// not fill with copies.
+const AGAIN: Duration = Duration::from_millis(200);
 const SLICE: Duration = Duration::from_millis(50);
 
 /// Who lacks the values.
@@ -145,7 +146,7 @@ async fn clients<E: Environment>(
                 };
                 let _ = sock.send(server_addr(target), request.encode()).await;
             }
-            let deadline = env.clock().now() + AGAIN;
+            let deadline = env.clock().now() + AGAIN * if open.len() > 8 { 5 } else { 1 };
             let mut elsewhere = None;
             while !open.is_empty() && elsewhere.is_none() {
                 let recv = pin!(sock.recv());

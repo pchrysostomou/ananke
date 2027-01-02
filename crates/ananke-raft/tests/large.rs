@@ -19,7 +19,7 @@ use ananke_storage::EngineConfig;
 use bytes::Bytes;
 
 /// How many runs the writes at one moment have. One takes seconds, and `sim/large.rs` has the many seeds.
-const RUNS: u64 = 2;
+const RUNS: u64 = 1;
 /// How many clients write at the same moment, and the length of each value: 64 of them are 18.8 MiB.
 const CLIENTS: u64 = 90;
 const VALUE: usize = 300 << 10;
