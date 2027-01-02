@@ -4,9 +4,12 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use ananke_raft::apply::{Command, Outcome, SplitRefusal};
 use ananke_raft::core::{Variant, Variants};
-use ananke_sim::large::{BACK, Lack, Large, run};
+use ananke_shard::client::{MAX_KEY_LEN, MAX_VALUE_LEN};
+use ananke_sim::large::{BACK, FRAME, Lack, Large, asked, run};
 use ananke_sim::{seeds, sweep, verdict};
+use bytes::Bytes;
 
 /// The most runs of a sweep, at any tier. What it asks holds on every run by itself.
 const CAP: u64 = 1_000;
@@ -88,6 +91,59 @@ fn an_append_cut_by_its_entries_alone_is_caught() {
         assert!(
             came_about * 10 >= runs * 9,
             "{lack:?}: {came_about} of {runs}"
+        );
+    }
+}
+
+/// The largest write that a node takes reaches all three and is read back. One byte more is refused with its reason, at
+/// the door. So is a split at a longer key, and by the core a change to more servers than an entry can name.
+#[test]
+fn the_largest_write_reaches_every_node_and_one_byte_more_is_refused() {
+    // From the second range on a key begins with its number, and this one is in the first.
+    let key = |len: usize| Bytes::from([b"k0".to_vec(), vec![b'-'; len - 2]].concat());
+    let put = |len: usize| Command::Put {
+        key: key(MAX_KEY_LEN),
+        value: Bytes::from(vec![b'v'; len]),
+    };
+    let split = Command::Split {
+        key: key(MAX_KEY_LEN + 1),
+        right: 0,
+    };
+    let servers = (FRAME >> 10) as u64;
+    let commands = vec![
+        put(MAX_VALUE_LEN),
+        put(MAX_VALUE_LEN + 1),
+        split,
+        Command::Change {
+            voters: (1..=servers).collect(),
+        },
+        Command::Get {
+            key: key(MAX_KEY_LEN),
+        },
+    ];
+    let too_large = Outcome::Refused(SplitRefusal::TooLarge);
+    let whole = Outcome::Value(Some(Bytes::from(vec![b'v'; MAX_VALUE_LEN])));
+    let expected = [
+        Outcome::Done,
+        too_large.clone(),
+        too_large.clone(),
+        too_large,
+        whole,
+    ];
+    for seed in 0..seeds().min(BROKEN) {
+        let (answers, applied) = asked(seed, commands.clone());
+        let same = answers
+            .iter()
+            .zip(&expected)
+            .position(|(answer, asks)| answer != asks);
+        assert_eq!(
+            (answers.len(), same),
+            (expected.len(), None),
+            "seed {seed}: which answer is another"
+        );
+        assert!(
+            applied[0] > 1 && applied.iter().all(|&at| at == applied[0]),
+            "seed {seed}: {applied:?}"
         );
     }
 }

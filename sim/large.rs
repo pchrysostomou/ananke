@@ -12,7 +12,7 @@
 //! message was made that fits no frame.
 // D-329: an append is cut by its bytes too.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::pin::pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -107,29 +107,28 @@ fn server(id: u64, variants: Variants) -> ServerConfig {
     server
 }
 
-/// Writes the values of `waves`, one wave after the other. All of a wave are sent at once, each from a client of its
-/// own, and sent again until each has its answer.
-async fn writers<E: Environment>(env: E, waves: Vec<Vec<u64>>, waiting: Arc<Mutex<BTreeSet<u64>>>) {
+/// The answers of a run's clients, by client.
+type Answers = Arc<Mutex<BTreeMap<u64, Outcome>>>;
+
+/// Sends the commands of `waves` to the range, one wave after the other. All of a wave are sent at once, each from a
+/// client of its own, and sent again until each has its outcome.
+async fn clients<E: Environment>(env: E, waves: Vec<Vec<(u64, Command)>>, answers: Answers) {
     let Ok(sock) = env.net().bind(client_addr(1)).await else {
         return;
     };
     let sock = Named::plain(env.clone(), sock);
     let mut target = 1;
     for wave in waves {
-        let mut open: BTreeSet<u64> = wave.into_iter().collect();
+        let mut open: BTreeMap<u64, Command> = wave.into_iter().collect();
         while !open.is_empty() {
-            for &client in &open {
-                let command = Command::Put {
-                    key: Bytes::from(format!("k0-{client}")),
-                    value: Bytes::from(vec![b'v'; VALUE]),
-                };
+            for (&client, command) in &open {
                 let request = RangedRequest {
                     generation: FIRST_GENERATION,
                     range: RangeId(FIRST_RANGE),
                     request: Request {
                         client,
                         seq: 1,
-                        command,
+                        command: command.clone(),
                     },
                 };
                 let _ = sock.send(server_addr(target), request.encode()).await;
@@ -148,10 +147,10 @@ async fn writers<E: Environment>(env: E, waves: Vec<Vec<u64>>, waiting: Arc<Mute
                 };
                 let client = answer.response.client;
                 match answer.response.reply {
-                    Reply::Outcome(Outcome::Done) => {
+                    Reply::Outcome(outcome) => {
                         open.remove(&client);
-                        let mut waiting = waiting.lock().unwrap_or_else(PoisonError::into_inner);
-                        waiting.remove(&client);
+                        let mut answers = answers.lock().unwrap_or_else(PoisonError::into_inner);
+                        answers.insert(client, outcome);
                     }
                     Reply::NotLeader { leader } => {
                         elsewhere = leader.map(|leader| leader.0).or(Some(1 + target % SERVERS));
@@ -182,48 +181,91 @@ fn applied(records: &[TraceRecord], server: u64) -> u64 {
     records.iter().filter_map(of).max().unwrap_or(0)
 }
 
-/// One run.
-#[must_use]
-pub fn run(seed: u64, lack: Lack, variants: Variants) -> Large {
+/// Starts server `id` on its node.
+fn spawn(sim: &Sim, node: NodeId, id: u64, variants: Variants) {
+    let env = sim.env(node);
+    let inner = env.clone();
+    env.spawn("node", async move {
+        let _ = ananke_shard::server::run(inner, server(id, variants)).await;
+    });
+}
+
+/// The three servers, [`BEFORE`] after their start, and a node for the clients.
+fn started(seed: u64, variants: Variants) -> (Sim, Vec<NodeId>, NodeId) {
     let mut sim = Sim::with_panic_decoder(config(seed), &ananke_shard::frame::studio);
     let nodes: Vec<NodeId> = (0..SERVERS).map(|_| sim.add_node()).collect();
     let client = sim.add_node();
-    let at = |id: u64| nodes[usize::try_from(id - 1).expect("small")];
-    let spawn = |sim: &Sim, id: u64| {
-        let env = sim.env(at(id));
-        let inner = env.clone();
-        env.spawn("node", async move {
-            let _ = ananke_shard::server::run(inner, server(id, variants)).await;
-        });
-    };
-    for id in 1..=SERVERS {
-        spawn(&sim, id);
+    for (id, &node) in (1..).zip(&nodes) {
+        spawn(&sim, node, id, variants);
     }
     sim.run_for(BEFORE);
-    let all: Vec<u64> = match lack {
-        Lack::One => (1..=WRITES.0).collect(),
-        Lack::Both => (1..=WRITES.1).collect(),
+    (sim, nodes, client)
+}
+
+/// What the range answers to `commands`, one after the other, and how far each server has applied its log then.
+#[must_use]
+pub fn asked(seed: u64, commands: Vec<Command>) -> (Vec<Outcome>, Vec<u64>) {
+    let (mut sim, _, client) = started(seed, Variants::correct());
+    let waves: Vec<_> = (1..).zip(commands).map(|asks| vec![asks]).collect();
+    let (answers, asked) = (Answers::default(), waves.len());
+    let env = sim.env(client);
+    env.spawn("client", clients(env.clone(), waves, answers.clone()));
+    let all = || answers.lock().unwrap_or_else(PoisonError::into_inner).len() == asked;
+    let mut waited = Duration::ZERO;
+    while !all() && waited < BACK {
+        sim.run_for(SLICE);
+        waited += SLICE;
+    }
+    sim.run_for(Duration::from_secs(1));
+    let records = sim.trace();
+    let answers = answers.lock().unwrap_or_else(PoisonError::into_inner);
+    (
+        answers.values().cloned().collect(),
+        (1..=SERVERS).map(|id| applied(&records, id)).collect(),
+    )
+}
+
+/// One run.
+#[must_use]
+pub fn run(seed: u64, lack: Lack, variants: Variants) -> Large {
+    let (mut sim, nodes, client) = started(seed, variants);
+    let at = |id: u64| nodes[usize::try_from(id - 1).expect("small")];
+    let put = |client: u64| {
+        let key = Bytes::from(format!("k0-{client}"));
+        let value = Bytes::from(vec![b'v'; VALUE]);
+        (client, Command::Put { key, value })
     };
-    let waves = match lack {
-        Lack::One => all.chunks(8).map(<[u64]>::to_vec).collect(),
-        Lack::Both => vec![all.clone()],
+    let (writes, at_once) = match lack {
+        Lack::One => (WRITES.0, 8),
+        Lack::Both => (WRITES.1, WRITES.1),
     };
+    let all: Vec<u64> = (1..=writes).collect();
+    let waves = all.chunks(usize::try_from(at_once).expect("small"));
+    let waves = waves
+        .map(|wave| wave.iter().map(|&client| put(client)).collect())
+        .collect();
     if lack == Lack::One {
         sim.crash(at(AWAY));
         sim.run_for(BEFORE);
     }
-    let waiting = Arc::new(Mutex::new(all.into_iter().collect::<BTreeSet<u64>>()));
-    let left = || waiting.lock().unwrap_or_else(PoisonError::into_inner).len();
+    let answers = Answers::default();
+    let left = || {
+        let answers = answers.lock().unwrap_or_else(PoisonError::into_inner);
+        let done = answers
+            .values()
+            .filter(|outcome| **outcome == Outcome::Done);
+        all.len() - done.count()
+    };
     let began = sim.now();
     let env = sim.env(client);
-    env.spawn("client", writers(env.clone(), waves, waiting.clone()));
+    env.spawn("client", clients(env.clone(), waves, answers.clone()));
     while left() > 0 && sim.now().duration_since(began) < BACK {
         sim.run_for(SLICE);
     }
     let written = sim.now();
     if lack == Lack::One {
         sim.restart(at(AWAY));
-        spawn(&sim, AWAY);
+        spawn(&sim, at(AWAY), AWAY, variants);
     }
     let records = sim.trace();
     let committed = (1..=SERVERS).map(|id| applied(&records, id)).max();
