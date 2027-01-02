@@ -579,6 +579,8 @@ impl Cache {
 mod tests {
     use ananke_raft::apply::Outcome;
     use ananke_raft::client::{Reply, is_client};
+    use ananke_raft::core::MAX_COMMAND_LEN;
+    use ananke_raft::message::Incarnation;
     use ananke_raft::types::{Entry, Payload};
     use ananke_raft::{Frame, Message};
 
@@ -673,6 +675,37 @@ mod tests {
         assert!(!is_too_large(&add(MAX_ADDRESS_LEN)));
         // Why both values of a compare-and-set count together.
         assert!(!a_full_append_fits(&cas(whole, whole)));
+    }
+
+    /// What the core lets into a log fits into a frame of its own, also where the append names a store and where the
+    /// node goes by a name, which makes its frames shorter.
+    // D-329
+    #[test]
+    fn the_longest_command_fits_a_frame_of_its_own() {
+        let cap = ananke_env::MAX_FRAME_LEN - crate::identity::head::HEAD_LEN;
+        let fits = |len: usize| {
+            let entry = Entry {
+                term: 1,
+                index: 1,
+                payload: Payload::Command(Bytes::from(vec![7; len])),
+            };
+            let message = Message::SettledAppend {
+                store: Incarnation(1),
+                holds: true,
+                term: 1,
+                prev_index: 0,
+                prev_term: 0,
+                entries: vec![entry],
+                commit: 0,
+                sent: 0,
+            };
+            let from = ServerId(1);
+            crate::outbox::Outbox::with_frame_cap(cap)
+                .push(ServerId(2), RangeId(2), &Frame { from, message })
+                .is_ok()
+        };
+        assert!(fits(MAX_COMMAND_LEN), "the longest command");
+        assert!(!fits(cap), "one with no room for what stands around it");
     }
 
     #[test]
