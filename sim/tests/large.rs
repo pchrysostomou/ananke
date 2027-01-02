@@ -11,7 +11,7 @@ use ananke_sim::large::{BACK, FRAME, Lack, Large, asked, run};
 use ananke_sim::{seeds, sweep, verdict};
 use bytes::Bytes;
 
-/// The most runs of a sweep, at any tier. What it asks holds on every run by itself.
+/// The most runs of a sweep, at any tier, for what they cost: a thousand with both followers behind take 2,200 CPU seconds.
 const CAP: u64 = 1_000;
 /// The runs of the known-broken server.
 const BROKEN: u64 = 20;

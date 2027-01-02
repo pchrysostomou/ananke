@@ -185,7 +185,9 @@ pub trait Host {
         leads: bool,
     ) -> Boxed<'_, io::Result<()>>;
 
-    /// A proposal or a change that `range`'s core refused for good, since it can never travel in an append.
+    /// A proposal or a change that `range`'s core refused for good, since it can never travel in an append. A host that
+    /// does not override this passes it on as [`rejected`](Self::rejected) by a server that leads. Whoever asks again at
+    /// such an answer then does so for ever.
     // D-329
     fn too_large(&self, range: RangeId) -> Boxed<'_, io::Result<()>> {
         self.rejected(range, None, true)

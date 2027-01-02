@@ -55667,16 +55667,21 @@ that there. The server of one group and a host of somebody else have no such bou
 **Decision.**
 - *The cut.* `RaftConfig::max_append_bytes`, 1 MiB. An append ends before the entry that would take it over, and has one
   entry at least. An entry counts its command and 128 bytes, as in D-301. In a frame it has 21 bytes beside its command,
-  so a full append is shorter than it counts.
+  so an append full of commands is shorter than it counts. A configuration counts 128 bytes too and has 3 kB at most,
+  which 64 of them do not make long.
 - *Why 1 MiB.* Eight appends are on their way to a follower at most. That is 8 MiB for a range, half of a frame that
   several ranges share, and a quarter of the 32 MiB that a node queues for one receiver (D-072). By the old rule eight
-  appends of the largest writes were 66 MiB. At 10 Mbit/s one append needs 0.9 s, less than the shortest election
-   timeout of the program.
+  appends of the largest writes were 66 MiB. But what one step of a node makes for a receiver goes in one frame, and the
+  receiver has none of it before the last byte. So on a slow link a follower calls an election meanwhile: at 10 Mbit/s a
+  frame of 7.3 MB took 5.9 s, and 3 to 4 elections were won on each of four seeds. With a frame for each message none
+  was, nor at 100 Mbit/s (ananke#549, [53298738479](https://github.com/pchrysostomou/ananke/actions/runs/53298738479)).
 - *The refusal.* `RaftConfig::max_command`, 16 MiB less 1,024 bytes for what stands around a command in its frame. The
   core refuses a longer one, whether it leads or not, and both servers answer `TooLarge`, which is final. All commands
   of a client and of the node itself come this way. There is no batch and no transaction yet. A change of voters is
-  refused where its joint entry could be too long, with 1,024 bytes for each server. An entry that is in a log already
-  is sent whatever its length is: an earlier version may have taken it.
+  refused where its joint entry could be too long, with 1,024 bytes for each server.
+- *What a log has already.* An earlier version may have taken a longer command. It is sent if it fits a frame. If not,
+  the group answers nothing until another server leads, as before: on 2 of 8 seeds no write was answered in 20 s
+  ([53291416605](https://github.com/pchrysostomou/ananke/actions/runs/53291416605)). Now the trace shows it.
 - *At the door* a node now also refuses a split at a key above 4 KiB, and a record of a node whose address has more than
   512 bytes. That address stands in the joint entry of each change that brings the node in.
 - *Nothing is silent.* A server that makes a message above a frame traces `RaftMessageTooLarge`, a node for the first of
@@ -55700,8 +55705,9 @@ check in each server alone:* a road into the log that somebody forgets would sta
   leader is cut off from both followers for 600 ms: all are answered, and by the leader of before not all, since it
   makes an append that fits no frame for both (this and the cores:
   [53227379993](https://github.com/pchrysostomou/ananke/actions/runs/53227379993)).
-- *Three nodes with frames of 256 KiB* (`sim/large.rs`), and all that counts in bytes as much smaller. On 100 seeds the
-  server that was away had all 80 values at most 2 s after its start, and where both followers lacked them all 200
+- *Three nodes with frames of 256 KiB* (`sim/large.rs`), and all that counts in bytes as much smaller. A tier has 1,000
+  seeds of it at most, for its cost: 2,200 CPU seconds for the one where both followers lack the values. On 100 seeds
+  the server that was away had all 80 values at most 2 s after its start, and where both followers lacked them all 200
   writes were answered within 4.5 s and had by every server 1.1 s later. Both have 6 s. By the leader of before, on each
   of 20 seeds, that server still lacked values after 6 s, and not every write was answered
   ([53233596249](https://github.com/pchrysostomou/ananke/actions/runs/53233596249)). The largest write that a node takes
