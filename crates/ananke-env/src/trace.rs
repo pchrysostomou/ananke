@@ -387,9 +387,19 @@ pub enum TraceEvent {
         /// How many full memtables wait for the flusher.
         memtables: u64,
     },
-    /// The last of those who waited for the engine goes on.
+    /// The last of those who waited for the engine goes on. This or
+    /// [`EngineWaitGivenUp`](Self::EngineWaitGivenUp) is the end of each [`EngineFull`](Self::EngineFull).
     // D-331: the full memtables have a bound.
     EngineHasRoom {
+        /// The store directory.
+        dir: PathBuf,
+        /// For how long somebody has waited without a break.
+        waited: Duration,
+    },
+    /// The last of those who waited for the engine waits no more and did not go on. So nobody waits, and
+    /// whether the engine has room is not said.
+    // D-331: the full memtables have a bound.
+    EngineWaitGivenUp {
         /// The store directory.
         dir: PathBuf,
         /// For how long somebody has waited without a break.

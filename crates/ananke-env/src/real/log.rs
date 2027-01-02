@@ -49,6 +49,7 @@ pub(super) fn level(event: &TraceEvent) -> Level {
         // The server answers nobody until its old engine has ended what it was at (D-303).
         | TraceEvent::EngineRetired { .. }
         | TraceEvent::EngineHasRoom { .. }
+        | TraceEvent::EngineWaitGivenUp { .. }
         // Who the node is, or what it waits for (D-306).
         | TraceEvent::NodeIs { .. }
         | TraceEvent::NodeWaits { .. }
@@ -362,6 +363,11 @@ mod tests {
             waited,
         };
         assert_eq!(level(&goes_on), Level::INFO);
+        let given_up = TraceEvent::EngineWaitGivenUp {
+            dir: dir.clone(),
+            waited,
+        };
+        assert_eq!(level(&given_up), Level::INFO);
         assert_eq!(level(&TraceEvent::EngineRetired { dir }), Level::INFO);
         let (ranges, departed) = (Vec::new(), Vec::new());
         let restated = TraceEvent::RangesRestated {

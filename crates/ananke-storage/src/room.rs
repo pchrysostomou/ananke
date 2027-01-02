@@ -5,9 +5,10 @@
 //! whoever brings new work asks for room before that work gets a number
 //! ([`Engine::room`](crate::Engine::room)). Who finds none stands in this line.
 //!
-//! Only the first in the line looks for room, and the next one looks once the first has gone on. What
-//! the first one writes counts by then. So a table that was written lets in as much as it made room
-//! for, and not everybody at once, and nobody is overtaken.
+//! Only the first in the line looks for room, and the next one looks once the first has gone on, so
+//! nobody is overtaken. On one thread, as a node runs, what the first one writes counts by then. So a
+//! table that was written lets in as much as it made room for, and not everybody at once. On several
+//! threads the next one can look before the first has written, and the bound is not exact.
 
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -24,7 +25,7 @@ struct State {
     /// The place that the next one gets who comes.
     next: u64,
     waiting: VecDeque<(u64, Waker)>,
-    /// Since when nobody has gone on without somebody behind him who waits.
+    /// Since when somebody has waited without a break. Nothing while nobody waits.
     since: Option<Instant>,
 }
 
@@ -97,11 +98,18 @@ impl Line {
         looked
     }
 
-    /// Takes the one at `place` out of the line, who waits no more.
-    pub(crate) fn leave(&self, place: u64) {
-        self.lock().waiting.retain(|(at, _)| *at != place);
+    /// Takes the one at `place` out of the line, who waits no more. Returns the time at which the waiting
+    /// began, if this ends it: nobody stands in the line any more.
+    pub(crate) fn leave(&self, place: u64) -> Option<Instant> {
+        let ended = {
+            let mut line = self.lock();
+            line.waiting.retain(|(at, _)| *at != place);
+            let nobody = line.waiting.is_empty();
+            line.since.take_if(|_| nobody)
+        };
         // He can have been the first, and called to a room that is still there.
         self.wake();
+        ended
     }
 
     /// Has the first in the line look again.
@@ -185,7 +193,41 @@ mod tests {
         let line = Line::default();
         let all = three_wait(&line);
         line.wake();
-        line.leave(all[0].0.expect("a place"));
+        let ended = line.leave(all[0].0.expect("a place"));
         assert_eq!(calls(&all), [1, 1, 0]);
+        assert_eq!(ended, None, "two still wait");
+    }
+
+    /// The waiting is over with the last one, also where he gives it up. So the next one who has to wait
+    /// begins a new one, with a time of its own.
+    #[test]
+    fn the_last_one_who_leaves_ends_the_waiting() {
+        let line = Line::default();
+        let all = three_wait(&line);
+        // Not in the order of coming.
+        let ends = [1, 0, 2].map(|n| line.leave(all[n].0.expect("a place")));
+        let first = Instant::from_nanos(0);
+        assert_eq!(ends, [None, None, Some(first)], "the last one ends it");
+        let (mut place, waker) = (None, Waker::from(Arc::new(Called::default())));
+        let later = || Instant::from_nanos(9);
+        let looked = line.look(&mut place, &waker, || false, later);
+        assert_eq!(looked, Look::Waits(true), "a new waiting has a beginning");
+        let looked = line.look(&mut place, &waker, || true, later);
+        assert_eq!(looked, Look::Goes(Some(Instant::from_nanos(9))));
+    }
+
+    /// Who waits can be asked from another place than before, and is called where he was asked last.
+    #[test]
+    fn who_looks_again_is_called_where_he_looked_last() {
+        let line = Line::default();
+        let both = [(); 2].map(|()| Arc::new(Called::default()));
+        let mut place = None;
+        for called in &both {
+            let waker = Waker::from(called.clone());
+            line.look(&mut place, &waker, || false, || Instant::from_nanos(0));
+        }
+        line.wake();
+        let calls = both.map(|called| called.0.load(Ordering::Relaxed));
+        assert_eq!(calls, [0, 1], "the calls where he looked first and last");
     }
 }

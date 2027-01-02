@@ -1480,6 +1480,10 @@ impl<E: Environment> Engine<E> {
     /// disk that is slower than the writers makes the writers wait, and the memory that the
     /// memtables take stays within its bound.
     ///
+    /// Whoever waits here goes on polling the writes that he has under way, or has dropped them: a
+    /// write counts until it has its answer. One who does neither can wait for room that his own writes
+    /// take, and nobody gives it to him.
+    ///
     /// Who asks is let on in the order of asking, one at a time. An engine that makes no table any
     /// more lets everybody on. Where it has ended, each write gets the error that it ended with; one
     /// that is only quiesced ([`quiesce`](Self::quiesce)) takes the writes as it does without this.
@@ -1490,7 +1494,7 @@ impl<E: Environment> Engine<E> {
     /// below them.
     ///
     /// The first that waits traces `EngineFull`, and the one behind whom nobody waits any more
-    /// `EngineHasRoom`.
+    /// `EngineHasRoom`, or `EngineWaitGivenUp` if he is dropped before there was room.
     // D-331: the full memtables have a bound.
     pub fn room(&self) -> Room<E> {
         Room {
@@ -2380,6 +2384,8 @@ impl<E: Environment> Shared<E> {
     // D-303: the engine that an install replaces.
     async fn retire(&self) {
         self.retired.store(true, Ordering::SeqCst);
+        // D-331: no memtable is flushed from here on, also if whoever asked gives this up while it waits.
+        self.line.wake();
         if self.turnstile.is_held() || !lock(&self.tables).immutable.is_empty() {
             self.env.trace(TraceEvent::EngineRetired {
                 dir: self.config.dir.clone(),
@@ -2389,7 +2395,6 @@ impl<E: Environment> Shared<E> {
         // Not before: a flush asks the log for a sync on its way.
         let replaced = io::Error::other("another store takes the place of this one");
         self.wal.end(&Failure::of(&replaced));
-        self.line.wake();
     }
 
     /// Whether the engine has room for more work ([`Engine::room`]).
@@ -2397,7 +2402,8 @@ impl<E: Environment> Shared<E> {
     /// A memtable is rotated once it holds more than `memtable_bytes`. So of what stands in the active
     /// one and is under way, each that will be rotated takes at least a byte more than that, whatever
     /// the size of each write. The write of the one who goes on now can fill one more. So the queue
-    /// never holds more than `full_memtables` where everybody asks.
+    /// never holds more than `full_memtables` where everybody asks and nobody gives up a write that has
+    /// its number: such a one counts no more and still comes to a memtable.
     ///
     /// Whatever makes this less calls the first in the line: a memtable that leaves the queue, a write
     /// that is under way no more, and the end of the engine.
@@ -3542,6 +3548,15 @@ impl<E: Environment> Write<E> {
     pub fn seq(&self) -> Seq {
         self.append.seq()
     }
+
+    /// Takes what it accounts for off the writes that are under way, and has the first who waits for
+    /// room look again.
+    // D-331
+    fn counts_no_more(&mut self) {
+        let under_way = std::mem::take(&mut self.under_way);
+        self.shared.under_way.fetch_sub(under_way, Ordering::AcqRel);
+        self.shared.line.wake();
+    }
 }
 
 impl<E: Environment> Future for Write<E> {
@@ -3551,30 +3566,28 @@ impl<E: Environment> Future for Write<E> {
         if self.shared.config.variant == Variant::NoWalBeforeMemtable {
             return Poll::Ready(Ok(self.append.seq()));
         }
-        let seq = match Pin::new(&mut self.append).poll(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Ready(Ok(seq)) => seq,
+        let Poll::Ready(answer) = Pin::new(&mut self.append).poll(cx) else {
+            return Poll::Pending;
         };
-        self.shared.apply_through(seq);
+        if let Ok(seq) = &answer {
+            self.shared.apply_through(*seq);
+        }
         // D-331: the memtable counts it from here on. Another write can have brought it there before,
-        // and until now it counted twice.
-        let under_way = std::mem::take(&mut self.under_way);
-        self.shared.under_way.fetch_sub(under_way, Ordering::AcqRel);
-        self.shared.line.wake();
-        Poll::Ready(Ok(seq))
+        // and until now it counted twice. One that has failed comes to none.
+        self.counts_no_more();
+        Poll::Ready(answer)
     }
 }
 
 impl<E: Environment> Drop for Write<E> {
-    /// A write that failed, or that nobody waits for any more, holds nobody back.
+    /// A write that nobody waits for any more holds nobody back: nothing but a later write with an
+    /// answer brings it to the memtable, and that one may be waiting for room. But it is on its way
+    /// still. So the bound does not hold where writes are given up behind their number: the next one that
+    /// is awaited brings all of them to the memtables at one time, however many they fill.
     // D-331
     fn drop(&mut self) {
         if self.under_way > 0 {
-            self.shared
-                .under_way
-                .fetch_sub(self.under_way, Ordering::AcqRel);
-            self.shared.line.wake();
+            self.counts_no_more();
         }
     }
 }
@@ -3620,9 +3633,15 @@ impl<E: Environment> Future for Room<E> {
 }
 
 impl<E: Environment> Drop for Room<E> {
+    /// Who waits no more stands in nobody's way. If he was the last one, the waiting is over.
+    // D-331
     fn drop(&mut self) {
-        if let Some(place) = self.place.take() {
-            self.shared.line.leave(place);
+        let left = self.place.take();
+        if let Some(since) = left.and_then(|place| self.shared.line.leave(place)) {
+            self.shared.env.trace(TraceEvent::EngineWaitGivenUp {
+                dir: self.shared.config.dir.clone(),
+                waited: self.shared.env.clock().now() - since,
+            });
         }
     }
 }

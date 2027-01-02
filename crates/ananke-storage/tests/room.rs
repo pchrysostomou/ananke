@@ -6,13 +6,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Waker};
 use std::time::Duration;
 
 use ananke_env::sim::{Refused, Sim, SimConfig, SimEnv};
-use ananke_env::{Environment, NodeId, TraceEvent};
+use ananke_env::{Clock, Either, Environment, NodeId, TraceEvent, race};
 use ananke_storage::engine::Variant;
-use ananke_storage::{Engine, EngineConfig, Memtable, Value, WriteBatch};
+use ananke_storage::{Engine, EngineConfig, Memtable, Value, Write, WriteBatch};
 use bytes::Bytes;
 
 /// How many full memtables may wait.
@@ -20,6 +22,11 @@ const BOUND: usize = 3;
 const WRITERS: u64 = 8;
 const WRITES: u64 = 40;
 const SEEDS: u64 = 20;
+/// When a run is looked at: at one of twenty moments, however many seeds there are.
+fn moment(seed: u64) -> Duration {
+    Duration::from_millis(5 + 3 * (seed % 20))
+}
+
 /// More than any run here needs.
 const LONG: Duration = Duration::from_secs(20);
 
@@ -132,13 +139,19 @@ fn writing(variant: Variant, seed: u64) -> Writing {
     at_work(config(variant), seed, WRITERS)
 }
 
-fn at_work(config: EngineConfig, seed: u64, writers: u64) -> Writing {
+/// A node whose disk takes two milliseconds for each write of a table.
+fn slow_disk(seed: u64) -> (Sim, NodeId) {
     let mut of_run = SimConfig::new(seed);
     of_run.fs.latency_min = Duration::from_micros(10);
     of_run.fs.latency_max = Duration::from_micros(100);
     let mut sim = Sim::new(of_run);
     let node = sim.add_node();
     sim.slow_writes(node, is_a_table, Duration::from_millis(2));
+    (sim, node)
+}
+
+fn at_work(config: EngineConfig, seed: u64, writers: u64) -> Writing {
+    let (mut sim, node) = slow_disk(seed);
     let env = sim.env(node);
     let opened = until_done(&mut sim, node, "the open", async move {
         let db = Engine::open(env, config).await.unwrap().0;
@@ -310,7 +323,7 @@ fn a_disk_that_is_slower_than_the_writers_makes_them_wait() {
 fn a_write_that_waits_for_room_leaves_nothing_behind_a_loss_of_power() {
     for seed in 0..SEEDS {
         let mut run = writing(Variant::Correct, seed);
-        run.run_to_a_wait(Duration::from_millis(5 + 3 * seed));
+        run.run_to_a_wait(moment(seed));
         {
             let seen = run.seen.lock().unwrap();
             let waited = seen.waits.values().next().is_some();
@@ -333,7 +346,7 @@ fn nobody_waits_for_an_engine_that_has_ended() {
     for (fails, says) in [(true, "the disk refused"), (false, "another store takes")] {
         for seed in 0..SEEDS {
             let mut run = writing(Variant::Correct, seed);
-            run.run_to_a_wait(Duration::from_millis(5 + 3 * seed));
+            run.run_to_a_wait(moment(seed));
             if fails {
                 let disk = run.sim.env(run.node);
                 disk.fs()
@@ -436,7 +449,7 @@ fn a_memtable_that_is_full_to_the_byte_holds_nobody_back() {
 fn a_copy_an_install_and_a_removal_get_through_while_writers_wait() {
     for seed in 0..SEEDS {
         let mut run = writing(Variant::Correct, seed);
-        run.run_to_a_wait(Duration::from_millis(5 + 3 * seed));
+        run.run_to_a_wait(moment(seed));
         let db = run.db.clone();
         let (copied, left) =
             until_done(&mut run.sim, run.node, "the work of the node", async move {
@@ -459,4 +472,155 @@ fn a_copy_an_install_and_a_removal_get_through_while_writers_wait() {
         let all = run.after_a_loss_of_power();
         assert_eq!(all as u64, WRITERS * WRITES, "seed {seed}");
     }
+}
+
+/// A store where one full memtable may wait.
+async fn bound_of_one(env: SimEnv) -> Engine<SimEnv> {
+    let mut store = config(Variant::Correct);
+    store.full_memtables = 1;
+    Engine::open(env, store).await.unwrap().0
+}
+
+/// Such a store with three writes under way that take all the room.
+async fn full(env: SimEnv) -> (Engine<SimEnv>, Vec<Write<SimEnv>>) {
+    let db = bound_of_one(env).await;
+    let large = Bytes::from(vec![b'x'; 1000]);
+    let held = (0..3).map(|n| db.put(key(0, n), large.clone())).collect();
+    assert!(!db.has_room());
+    (db, held)
+}
+
+/// Writes that take the room are given up, and nothing else happens: whoever waits goes on.
+// D-331: the full memtables have a bound.
+#[test]
+fn who_waits_goes_on_once_the_writes_before_him_are_given_up() {
+    let (mut sim, node) = slow_disk(1);
+    let env = sim.env(node);
+    let work = async move {
+        let (db, held) = full(env.clone()).await;
+        let clock = env.clone();
+        env.spawn("holder", async move {
+            clock.clock().sleep(Duration::from_millis(20)).await;
+            drop(held);
+        });
+        db.room().await;
+    };
+    until_done(&mut sim, node, "a wait behind writes given up", work);
+}
+
+/// A write that got its error counts no more, also where its caller still has it.
+// D-331: the full memtables have a bound.
+#[test]
+fn a_write_that_has_failed_takes_no_room() {
+    let (mut sim, node) = slow_disk(1);
+    let env = sim.env(node);
+    let work = async move {
+        let (db, mut held) = full(env.clone()).await;
+        let of_the_log = |path: &Path| !is_a_table(path);
+        env.fs().refuse_next(Refused::Write { kept: 0 }, of_the_log);
+        for write in &mut held {
+            write.await.expect_err("the disk refused it");
+        }
+        db.room().await;
+        drop(held);
+    };
+    until_done(&mut sim, node, "a wait behind writes that failed", work);
+}
+
+/// What the trace says of those who wait: each beginning, and each end with its time.
+fn said(sim: &Sim) -> Vec<(&'static str, Duration)> {
+    let of = |event: &TraceEvent| match event {
+        TraceEvent::EngineFull { .. } => Some(("full", Duration::ZERO)),
+        TraceEvent::EngineHasRoom { waited, .. } => Some(("has room", *waited)),
+        TraceEvent::EngineWaitGivenUp { waited, .. } => Some(("given up", *waited)),
+        _ => None,
+    };
+    sim.trace().iter().filter_map(|r| of(&r.event)).collect()
+}
+
+/// Fills the queue with writes that do not ask, and waits for room for `patience` at most. Returns
+/// what the trace has to say of that.
+async fn a_wait(
+    env: &SimEnv,
+    db: &Engine<SimEnv>,
+    patience: Duration,
+) -> [(&'static str, Duration); 2] {
+    for write in 0..60 {
+        db.put(key(0, write), value(0, write)).await.unwrap();
+    }
+    assert!(!db.has_room());
+    let from = env.clock().now();
+    let (room, time) = (pin!(db.room()), pin!(env.clock().sleep(patience)));
+    let end = match race(env, room, time).await {
+        Either::Left(()) => "has room",
+        Either::Right(()) => "given up",
+    };
+    [("full", Duration::ZERO), (end, env.clock().now() - from)]
+}
+
+/// One waits for a millisecond and gives it up. Ten idle seconds later the next one asks, who has to
+/// wait as well or has room at once. Returns what the trace says, and what it has to say.
+fn two_who_ask(waits_as_well: bool) -> [Vec<(&'static str, Duration)>; 2] {
+    let (mut sim, node) = slow_disk(1);
+    let env = sim.env(node);
+    let told = until_done(&mut sim, node, "the two who ask", async move {
+        let db = bound_of_one(env.clone()).await;
+        let mut told = a_wait(&env, &db, Duration::from_millis(1)).await.to_vec();
+        assert_eq!(told[1].0, "given up");
+        env.clock().sleep(Duration::from_secs(10)).await;
+        if waits_as_well {
+            told.extend(a_wait(&env, &db, LONG).await);
+            assert_eq!(told[3].0, "has room");
+        } else {
+            db.room().await;
+        }
+        told
+    });
+    [said(&sim), told]
+}
+
+/// A wait that is given up is over in the trace, and one who has room at once ends none.
+// D-331: the full memtables have a bound.
+#[test]
+fn who_has_room_at_once_ends_no_wait_in_the_trace() {
+    let [said, told] = two_who_ask(false);
+    assert_eq!(said, told, "one wait, and one who had room at once");
+}
+
+/// A wait behind one that was given up has a beginning of its own in the trace, and its own time.
+// D-331: the full memtables have a bound.
+#[test]
+fn a_wait_behind_one_that_was_given_up_is_told_of_too() {
+    let [said, told] = two_who_ask(true);
+    assert_eq!(said, told, "two waits with ten idle seconds between them");
+}
+
+/// Whoever asks for the retirement gives that up while it waits for its turn. No memtable is flushed
+/// any more by then, so nothing else calls those who wait, and all of them have to go on.
+// D-331: the full memtables have a bound.
+#[test]
+fn a_retirement_that_is_given_up_keeps_nobody_waiting() {
+    let mut without_a_flush = 0;
+    for seed in 0..SEEDS {
+        let mut run = writing(Variant::Correct, seed);
+        run.run_to_a_wait(moment(seed));
+        while run.seen.lock().unwrap().waits.len() < WRITERS as usize {
+            assert_eq!(run.sim.run_steps(1), 1, "seed {seed}: not all of them wait");
+        }
+        let (db, before) = (run.db.clone(), run.sim.trace_len());
+        let gives_up = async move {
+            let mut cx = Context::from_waker(Waker::noop());
+            pin!(db.retire()).poll(&mut cx).is_pending()
+        };
+        if !until_done(&mut run.sim, run.node, "one look at it", gives_up) {
+            continue;
+        }
+        run.run_to_the_end();
+        assert_eq!(run.seen.lock().unwrap().errors, Vec::<String>::new());
+        let since = run.sim.trace_from(before);
+        let flushed = |event: &TraceEvent| matches!(event, TraceEvent::MemtableFlushed { .. });
+        without_a_flush += u64::from(!since.iter().any(|r| flushed(&r.event)));
+    }
+    println!("{without_a_flush} of {SEEDS} without a flush behind the retirement");
+    assert!(without_a_flush > 0, "a flush called them in each run");
 }

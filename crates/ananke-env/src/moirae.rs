@@ -40,7 +40,7 @@
 //! | `InstallCleanupFailed`                   | `log` `ananke.engine.install-cleanup-failed`  |
 //! | `ManifestWritten` / `CurrentSwitched` / `ManifestFallback` | `log` `ananke.manifest.written` / `.switched` / `.fallback` |
 //! | `OpenRefused` / `EngineQuiesced` / `EngineRetired` | `log` `ananke.engine.open-refused` / `.quiesced` / `.retired` |
-//! | `EngineFull` / `EngineHasRoom`           | `log` `ananke.engine.full` / `.has-room`      |
+//! | `EngineFull` / `EngineHasRoom` / `EngineWaitGivenUp` | `log` `ananke.engine.full` / `.has-room` / `.wait-given-up` |
 //! | `OrphanRemoved` / `WalSegmentDeleted`    | `log` `ananke.fs.orphan-removed` / `ananke.wal.segment-deleted` |
 //! | `RaftTerm` / `RaftVote` / `RaftLeader` / `RaftAppend` / `RaftTruncate` / `RaftCommit` / `RaftApply` | `log` `ananke.raft.term` / `.vote` / `.leader` / `.append` / `.truncate` / `.commit` / `.apply` |
 //! | `NodeIs` / `NodeWritten` | `log` `ananke.node.is` / `.written` |
@@ -824,8 +824,12 @@ fn convert(
                 ("memtables", int(*memtables)),
             ])),
         ),
-        TraceEvent::EngineHasRoom { dir, waited } => log(
-            "ananke.engine.has-room",
+        TraceEvent::EngineHasRoom { dir, waited }
+        | TraceEvent::EngineWaitGivenUp { dir, waited } => log(
+            match event {
+                TraceEvent::EngineHasRoom { .. } => "ananke.engine.has-room",
+                _ => "ananke.engine.wait-given-up",
+            },
             Some(Json::obj(vec![
                 ("path", Json::str(&dir.display().to_string())),
                 (
