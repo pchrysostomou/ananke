@@ -688,7 +688,10 @@ fn one_that_was_stopped_for_seven_seconds_loses_nothing() {
     let _ = stops.0.wait();
     let mut said = String::new();
     lines.read_to_string(&mut said).expect("a text");
-    eprintln!("{said}not handed on={not_handed_on:?}, answered={answered:?}");
+    // Its own lines alone: the others say once more that a test has passed.
+    let own = |line: &&str| line.contains('=');
+    let said = said.lines().filter(own).collect::<Vec<_>>().join("\n");
+    eprintln!("{said}\nnot handed on={not_handed_on:?}, answered={answered:?}");
     assert!(said.contains("was stopped for="), "{said}");
     assert!(
         said.contains("ended=true, missing={}"),
