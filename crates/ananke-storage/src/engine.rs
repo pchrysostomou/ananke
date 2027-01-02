@@ -1481,7 +1481,8 @@ impl<E: Environment> Engine<E> {
     /// memtables take stays within its bound.
     ///
     /// Who asks is let on in the order of asking, one at a time. An engine that makes no table any
-    /// more lets everybody on: its writes get the error that it ended with.
+    /// more lets everybody on. Where it has ended, each write gets the error that it ended with; one
+    /// that is only quiesced ([`quiesce`](Self::quiesce)) takes the writes as it does without this.
     ///
     /// It is for new work alone. What has to be written so that the flusher gets on, or so that a
     /// node keeps its word to others, does not ask, and is small. Two kinds of it are not small and

@@ -348,7 +348,20 @@ mod tests {
         let reason = String::new();
         let lost = TraceEvent::RaftRefused { server: 1, reason };
         assert_eq!(level(&lost), Level::WARN);
-        let dir = "engine".into();
+        let dir = std::path::PathBuf::from("engine");
+        // D-331: that the writers wait is a warning, and that they go on is not.
+        let (full, memtables) = (dir.clone(), 4);
+        let full = TraceEvent::EngineFull {
+            dir: full,
+            memtables,
+        };
+        assert_eq!(level(&full), Level::WARN);
+        let waited = Duration::from_secs(1);
+        let goes_on = TraceEvent::EngineHasRoom {
+            dir: dir.clone(),
+            waited,
+        };
+        assert_eq!(level(&goes_on), Level::INFO);
         assert_eq!(level(&TraceEvent::EngineRetired { dir }), Level::INFO);
         let (ranges, departed) = (Vec::new(), Vec::new());
         let restated = TraceEvent::RangesRestated {
