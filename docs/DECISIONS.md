@@ -55707,8 +55707,8 @@ end of any. No node that was cut off gave a value. That this is asked came later
 (53310045750). No fault of the product was found.
 
 **In CI** it takes some two minutes in each of the two jobs that have `outside.rs`, the 20-seed gate and the tests of
-the workspace. They took 52 and 43 of 90 before (53288940860). Nothing but tests has changed, so no seed moves. Hours of
-load at night are the second part.
+the workspace. They took 52 and 43 of 90 before (53288940860). No code but that of tests has changed, so no seed moves.
+Hours of load at night are the second part.
 
 **Turned down.** *To teach the wire of D-328 to end a connection and to be late.* That is less code, but in a published
 crate and for one test. So a closed wire is made anew at its address, which ends the third node's connections to the
