@@ -132,9 +132,14 @@ async fn node(env: RealEnv, path: &Path, file: NodeFile) -> Ended {
         say(Level::WARN, text);
     }
     let (id, listen, data) = (settings.id.0, settings.listen, settings.data.display());
+    let address = settings.address();
+    let known = match address == listen {
+        true => String::new(),
+        false => format!(" (the others reach it at {address})"),
+    };
     say(
         Level::INFO,
-        &format!("node {id} starts on {listen} with the data directory {data}"),
+        &format!("node {id} starts on {listen}{known} with the data directory {data}"),
     );
     let nodes = settings.cluster.nodes.iter();
     env.net()
@@ -153,9 +158,12 @@ async fn node(env: RealEnv, path: &Path, file: NodeFile) -> Ended {
     };
     // One socket for the whole run: the node hears its operator and the others there while it waits, and its
     // server goes on with it.
-    let sock = match server::bind(&env, listen).await {
+    let sock = match env.net().bind_known(listen, address).await {
         Ok(sock) => Named::node(env.clone(), sock, who.clone()),
-        Err(error) => return (exit_of(&error), error.to_string()),
+        Err(error) => {
+            let error = NoAddress::at(listen, error);
+            return (exit_of(&error), error.to_string());
+        }
     };
     let first = who.first_state(&config);
     let disk = Disk::new(env.clone(), config.engine.clone(), first, Variant::Correct);

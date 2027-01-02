@@ -14,7 +14,7 @@ use std::pin::pin;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use ananke_env::{Clock, Either, Environment, FileSystem, OpenOptions, RealEnv, race};
+use ananke_env::{Clock, Either, Environment, FileSystem, NO_ADDRESS, OpenOptions, RealEnv, race};
 use ananke_server::echo::{self, Echo, Journal, SharedStats, Stats};
 use clap::{Args, Parser, Subcommand};
 
@@ -41,8 +41,9 @@ enum Command {
         /// The file of the first of the three nodes
         #[arg(long)]
         config: PathBuf,
-        /// The address that the node answers to. The node has to reach it.
-        #[arg(long, default_value = "127.0.0.1:0")]
+        /// An address of this machine to listen on for the answer. The node has to reach it. Without it nobody has
+        /// to reach this machine: the answer comes on the connection that the command has made to the node.
+        #[arg(long, default_value_t = NO_ADDRESS, hide_default_value = true)]
         bind: SocketAddr,
         /// Give up the cluster of this number, since the disk of its first node is gone for good. This
         /// command says when it needs that.
@@ -60,8 +61,9 @@ enum Command {
         /// The file of that node
         #[arg(long)]
         config: PathBuf,
-        /// The address that the node answers to. The node has to reach it.
-        #[arg(long, default_value = "127.0.0.1:0")]
+        /// An address of this machine to listen on for the answer. The node has to reach it. Without it nobody has
+        /// to reach this machine: the answer comes on the connection that the command has made to the node.
+        #[arg(long, default_value_t = NO_ADDRESS, hide_default_value = true)]
         bind: SocketAddr,
         #[arg(long, help = ananke_server::replace::DISK_IS_GONE)]
         disk_is_gone: bool,

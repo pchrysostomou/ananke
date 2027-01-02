@@ -22,6 +22,8 @@ tracing.workspace = true
 
 [dev-dependencies]
 ananke-client = { path = "../ananke-client" }
+# `tests/wires.rs` puts the nodes on wires (D-328).
+ananke-env = { path = "../ananke-env", features = ["wire"] }
 # `tests/outside.rs` judges the answers of real nodes with the checker of the simulator (D-325). Cargo takes this
 # circle, since nothing but the tests needs it.
 ananke-sim = { path = "../../sim" }

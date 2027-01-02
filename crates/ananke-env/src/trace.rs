@@ -457,6 +457,17 @@ pub enum TraceEvent {
         /// Its address.
         addr: SocketAddr,
     },
+    /// The connection to a node of the cluster has broken. The real transport makes another once it has something to
+    /// send, and says this once a minute at most for each node. Never in the simulator.
+    // D-328
+    PeerConnectionBroken {
+        /// The node at the other end.
+        node: u64,
+        /// Its address.
+        addr: SocketAddr,
+        /// Why.
+        error: String,
+    },
     /// The engine's flusher task stopped on an I/O error. The engine takes no write
     /// from here on, and the server on it ends with that error (D-294). In the
     /// simulator a correct engine has one only where a run refuses it a call to the
