@@ -21,8 +21,9 @@ mod model;
 /// whether the range's placeholder there may vote.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Past {
-    /// A re-seed built the engine that the node runs on. The engine that it lost may have held a
-    /// replica of the range, or a promise, and the vote in it is forgotten (D-035).
+    /// A re-seed built the engine that the node runs on, and nothing shows that the range was made
+    /// after that loss (D-326). The engine that it lost may have held a replica of the range, or a
+    /// promise, and the vote in it is forgotten (D-035).
     pub rebuilt: bool,
     /// The node has a mark of the range: it held a replica, was out of the range and deleted it.
     /// What that replica had acknowledged is gone, so its vote would no longer stand for it
