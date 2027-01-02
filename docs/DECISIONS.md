@@ -55578,10 +55578,11 @@ copy of a disk that held its first answer back was not named. Now it asks each s
 address is for the node last heard there. No packet of a node goes to one now. The same five cases ask by names. An
 older node reads a new `Here` as its own, and a new one reads its `Here` (a unit test).
 
-**Open.** No command adds a node yet. Range 0 still takes a real address for a new node, and nobody reaches that one.
-Until `add` writes a record by comparison, two machines that both say that they are node 4 can each be heard by another
-node. Where nodes 4 and 5 have both moved while the three were away, they do not find each other. That everyone has a
-new store of node 4 before it runs is the work of `replace 4`.
+**Open.** No command adds a node yet. By reading: while a `replace 3` has reached node 2 and node 1 is down, nodes 2 and
+4 do not hear each other until node 1 is back, as node 4 has only one voice for the new list. Range 0 still takes a real
+address for a new node, and nobody reaches that one. Until `add` writes a record by comparison, two machines that both
+say that they are node 4 can each be heard by another node. Where nodes 4 and 5 have both moved while the three were
+away, they do not find each other. That everyone has a new store of node 4 before it runs is the work of `replace 4`.
 
 ---
 
