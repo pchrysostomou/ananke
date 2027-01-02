@@ -55654,4 +55654,66 @@ a frame that goes and one that comes (reckoned, not run).
 
 ---
 
-_Next entry: D-329. Add one before implementing anything not covered above._
+## D-333 — The network between three real nodes is cut in each CI run, and the checker judges their answers (`crates/ananke-server/tests/cuts.rs`; goes on from D-325)
+
+**Decided 2027-01-02** as the first part of step 16 of the program that runs real nodes (D-292). **What was missing:**
+`tests/outside.rs` kills and stops three real nodes, and cuts no network. So a leader that asks nobody before it answers
+a read stayed green there, in three runs (D-325).
+
+**What is done**
+- *The wires.* Each node listens elsewhere than at its address in `[cluster.nodes]`. There stands a wire of the test
+  (`ananke_env::Wire`, D-328), which hears from the first words of a connection who dials. A node sends on the
+  connection that it has dialled, so each direction between two nodes has a wire of its own. The clients dial the nodes
+  where they listen, so a leader that is cut off is still asked.
+- *Ways to be cut.* A silent wire takes everything, and nothing goes on. A closed one ends each connection at once, and
+  each new one after its first words. On a slow one each message comes 50 ms to 1.5 s later.
+- *Ten courses,* each once in a plan. A seed draws their order, their times, and silent or closed where nothing is said
+  here. The leader is cut from both others: silent for 11 to 13 s, closed for 2.5 to 5 s, for 1.5 to 3 s, and closed
+  three to five times for 0.2 to 1.9 s. For 3 to 6 s each: another node is cut from both others; the leader is from one,
+  and the third reaches both; nobody hears the leader; it hears nobody; a node is killed while the leader is cut off;
+  the leader's wires are slow.
+- The load and the judge are those of D-325, and stand in `tests/support/load.rs` now. `ANANKE_OUTSIDE_SEED` repeats a
+  plan.
+
+**What is asked,** besides what D-325 asks at the end
+- Each key's answers fit one order, and something was lost, closed or late in each course.
+- A node that reaches no other, or hears none, does no write and gives no value for what it is asked during the cut.
+  Each takes a word from another node, since this program has the lease of a leader switched off. The test asks it by
+  hand for both all the time. While another node is killed as well, nobody does a write.
+- A cut that leaves two nodes together has a write answered within 10.5 s: 2 s until the old leader gives up (two looks
+  at who has answered, `election_timeout_ms` apart), two elections of 2 s at most, and 4.5 s of a client, which are 3 s
+  for the operation that it had begun and 0.5 s for each of three nodes that it asks who leads.
+- Within 11.1 s of the end of a cut each node says whom it follows: 5.1 s until a try on a silent wire is given up, a
+  pause of 2 s at most, and two elections. Within 15.6 s a write is answered, which adds the 4.5 s of a client.
+- Then the lead goes over each wire that was cut, within a minute for each node as in D-325. No setting bounds how long
+  a node takes to be brought up to date.
+
+**Shown red,** each beside green runs of the right program
+- *A leader asks nobody before it answers a read.* Cut off, it gives values for up to 2 s, and each of four runs is red
+  at that (53310045750). The order of a key's answers breaks only if the next leader has done a write before that: in
+  four runs of six. So the form of the test that asked for the order alone was red in run 53303925558 and green in
+  53307260507.
+- *A leader takes its own copy for a majority.* The first form was green with it (53303925558): only clients wrote to
+  the node that was cut off, and the one that knows no other node had no write done there. Why has no log. Since the
+  test writes by hand, 112 writes are done by a node that reaches nobody, and 111 keys fit no order (53306339638).
+- *A try on a silent wire is a node's last one:* who was cut off never comes back (53303925558 and 53307260507).
+- *In run 53306339638:* elections after 25 s, at both bounds for a write; a pause of 30 s after each try, at the nodes
+  that do not say whom they follow; wires that cut nothing; a task of the test that panics; and a node that ends by
+  itself just before the test kills it. It looks for that now.
+
+**The right program** was green twenty times in each profile (53307260507): 400 courses and 5.6 million operations, with
+229 on a key at most. The first write came 4.3 s at most after a cut that leaves two nodes together, and 1.7 s after the
+end of any. No node that was cut off gave a value. That this is asked came later, and is green once in each profile
+(53310045750). No fault of the product was found.
+
+**In CI** it takes some two minutes in each of the two jobs that have `outside.rs`, the 20-seed gate and the tests of
+the workspace. They took 52 and 43 of 90 before (53288940860). Nothing but tests has changed, so no seed moves. Hours of
+load at night are the second part.
+
+**Turned down.** *To teach the wire of D-328 to end a connection and to be late.* That is less code, but in a published
+crate and for one test. So a closed wire is made anew at its address, which ends the third node's connections to the
+same node too, and a slow one leads to a task that hands each message on later.
+
+---
+
+_Next entry: D-334. Add one before implementing anything not covered above._
