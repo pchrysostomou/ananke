@@ -12,7 +12,7 @@ use std::time::Duration;
 use ananke_env::sim::{Refused, Sim, SimConfig, SimEnv};
 use ananke_env::{Environment, NodeId, TraceEvent};
 use ananke_storage::engine::Variant;
-use ananke_storage::{Engine, EngineConfig, WriteBatch};
+use ananke_storage::{Engine, EngineConfig, Memtable, Value, WriteBatch};
 use bytes::Bytes;
 
 /// How many full memtables may wait.
@@ -98,6 +98,7 @@ struct Writing {
     node: NodeId,
     db: Arc<Engine<SimEnv>>,
     seen: Arc<Mutex<Seen>>,
+    writers: u64,
 }
 
 type Out<T> = Arc<Mutex<Option<T>>>;
@@ -128,6 +129,10 @@ const OTHERS: std::ops::Range<&[u8]> = b"a"..b"b";
 
 /// Eight writers at work on a store whose tables are slow to write.
 fn writing(variant: Variant, seed: u64) -> Writing {
+    at_work(config(variant), seed, WRITERS)
+}
+
+fn at_work(config: EngineConfig, seed: u64, writers: u64) -> Writing {
     let mut of_run = SimConfig::new(seed);
     of_run.fs.latency_min = Duration::from_micros(10);
     of_run.fs.latency_max = Duration::from_micros(100);
@@ -136,7 +141,7 @@ fn writing(variant: Variant, seed: u64) -> Writing {
     sim.slow_writes(node, is_a_table, Duration::from_millis(2));
     let env = sim.env(node);
     let opened = until_done(&mut sim, node, "the open", async move {
-        let db = Engine::open(env, config(variant)).await.unwrap().0;
+        let db = Engine::open(env, config).await.unwrap().0;
         for other in 0..10 {
             let other = Bytes::from(format!("a{other}"));
             db.put(other.clone(), other).await.unwrap();
@@ -144,7 +149,7 @@ fn writing(variant: Variant, seed: u64) -> Writing {
         db
     });
     let (db, seen) = (Arc::new(opened), Arc::new(Mutex::new(Seen::default())));
-    for writer in 0..WRITERS {
+    for writer in 0..writers {
         let work = write_on(db.clone(), writer, seen.clone());
         sim.env(node).spawn("writer", work);
     }
@@ -153,6 +158,7 @@ fn writing(variant: Variant, seed: u64) -> Writing {
         node,
         db,
         seen,
+        writers,
     }
 }
 
@@ -160,7 +166,8 @@ impl Writing {
     /// Goes on until no writer is at work any more.
     fn to_the_end(&mut self) {
         let end = self.sim.now() + LONG;
-        let at_work = |seen: &Seen| WRITERS as usize - seen.through - seen.errors.len();
+        let writers = self.writers as usize;
+        let at_work = |seen: &Seen| writers - seen.through - seen.errors.len();
         while at_work(&self.seen.lock().unwrap()) > 0 && self.sim.now() < end {
             self.sim.run_for(Duration::from_millis(1));
         }
@@ -363,6 +370,62 @@ fn a_write_that_nobody_awaits_holds_nobody_back() {
         db.get(&key(0, WRITES - 1)).await.unwrap()
     });
     assert_eq!(read, Some(value(0, WRITES - 1)));
+}
+
+/// Where one full memtable may wait, every call to those who wait counts. Three writers fill no
+/// memtable at one time, so none is flushed that would call them. The first one whose write is done
+/// has often brought those of the others to the memtable with his own: they count twice then, until
+/// their writers hear of them.
+// D-331: the full memtables have a bound.
+#[test]
+fn a_bound_of_one_holds_nobody_back_for_good() {
+    for seed in 0..SEEDS {
+        let mut store = config(Variant::Correct);
+        store.full_memtables = 1;
+        let mut run = at_work(store, seed, 3);
+        run.to_the_end();
+        let most = run.most();
+        assert_eq!(most, 1, "seed {seed}: as many full memtables waited");
+        assert_eq!(
+            run.after_a_loss_of_power() as u64,
+            3 * WRITES,
+            "seed {seed}"
+        );
+    }
+}
+
+/// A memtable that is full to the byte is not rotated before the next write, which has to come for
+/// that.
+// D-331: the full memtables have a bound.
+#[test]
+fn a_memtable_that_is_full_to_the_byte_holds_nobody_back() {
+    let mut sim = Sim::new(SimConfig::new(1));
+    let node = sim.add_node();
+    let one = Memtable::new(1);
+    one.apply(1, key(0, 0), Value::Live(value(0, 0)));
+    let mut store = config(Variant::Correct);
+    (store.full_memtables, store.memtable_bytes) = (1, 4 * one.bytes());
+    let env = sim.env(node);
+    let writes = async move {
+        let (db, _) = Engine::open(env, store).await.unwrap();
+        for write in 0..WRITES {
+            db.room().await;
+            db.put(key(0, write), value(0, write)).await.unwrap();
+        }
+    };
+    until_done(
+        &mut sim,
+        node,
+        "the filling of memtables to the byte",
+        writes,
+    );
+    // Each is rotated by the write behind the one that filled it.
+    let rotated = |record: &ananke_env::sim::TraceRecord| match record.event {
+        TraceEvent::MemtableRotated { entries, .. } => Some(entries),
+        _ => None,
+    };
+    let rotated: Vec<u64> = sim.trace().iter().filter_map(rotated).collect();
+    assert_eq!(rotated, vec![5; WRITES as usize / 5]);
 }
 
 /// What the engine does for itself and for a node gets through while writers wait: a copy of a span, an

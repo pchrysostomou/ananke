@@ -2393,10 +2393,13 @@ impl<E: Environment> Shared<E> {
 
     /// Whether the engine has room for more work ([`Engine::room`]).
     ///
-    /// A memtable is rotated once it holds more than `memtable_bytes`, so what is under way fills no
-    /// more of them than it has room for in whole ones, whatever the size of each write. The write
-    /// of the one who goes on now can fill one more. So the queue never holds more than
-    /// `full_memtables` of those who ask.
+    /// A memtable is rotated once it holds more than `memtable_bytes`. So of what stands in the active
+    /// one and is under way, each that will be rotated takes at least a byte more than that, whatever
+    /// the size of each write. The write of the one who goes on now can fill one more. So the queue
+    /// never holds more than `full_memtables` where everybody asks.
+    ///
+    /// Whatever makes this less calls the first in the line: a memtable that leaves the queue, a write
+    /// that is under way no more, and the end of the engine.
     // D-331
     fn has_room(&self) -> bool {
         let unbounded = matches!(
@@ -2409,7 +2412,8 @@ impl<E: Environment> Shared<E> {
         }
         let tables = lock(&self.tables);
         let to_come = tables.active.bytes() + self.under_way.load(Ordering::Acquire);
-        let to_come = to_come / self.config.memtable_bytes.max(1);
+        // One that is full to the byte is not rotated yet.
+        let to_come = to_come.saturating_sub(1) / self.config.memtable_bytes.max(1);
         tables.immutable.len() as u64 + to_come < self.config.full_memtables.max(1) as u64
     }
 
@@ -3552,9 +3556,11 @@ impl<E: Environment> Future for Write<E> {
             Poll::Ready(Ok(seq)) => seq,
         };
         self.shared.apply_through(seq);
-        // D-331: the memtable counts it from here on.
+        // D-331: the memtable counts it from here on. Another write can have brought it there before,
+        // and until now it counted twice.
         let under_way = std::mem::take(&mut self.under_way);
         self.shared.under_way.fetch_sub(under_way, Ordering::AcqRel);
+        self.shared.line.wake();
         Poll::Ready(Ok(seq))
     }
 }
