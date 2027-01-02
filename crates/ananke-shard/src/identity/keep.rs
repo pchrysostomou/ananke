@@ -29,13 +29,16 @@ pub(super) async fn keep<E: Environment>(env: &E, named: &Named<E>, disk: &Disk<
             (node, End::Replaced(count))
         } else {
             let failed = match named.unwritten() {
-                Some((last, next)) => match disk.write(Some(&last), &next).await {
-                    Ok(()) => {
-                        named.wrote(next);
-                        None
+                Some((last, next)) => {
+                    let (last, kept) = (named.kept(&last), named.kept(&next));
+                    match disk.write(Some(&last), &kept).await {
+                        Ok(()) => {
+                            named.wrote(next);
+                            None
+                        }
+                        Err(why) => Some((next.node, End::from(why))),
                     }
-                    Err(why) => Some((next.node, End::from(why))),
-                },
+                }
                 None => None,
             };
             let Some(failed) = failed else {

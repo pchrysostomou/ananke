@@ -30,7 +30,65 @@ fn here() -> Here {
         founding: 0x1a2b_3c4d,
         unsettled: Some(4),
         list: [listed(1), listed(2), listed(3)],
+        beyond: Some(vec![
+            Beyond {
+                listed: listed(4),
+                at: Some(SocketAddr::from(([10, 0, 0, 4], 7101))),
+            },
+            Beyond {
+                listed: listed(5),
+                at: None,
+            },
+        ]),
     }
+}
+
+/// What a version of before D-327 reads of a `Here`, each number at its place: the question, the state, what it reads and
+/// whether it has given up, the digest and the ranges, and then node, count, store and time of each of the three.
+// D-327
+type Before = (u64, [u8; 3], [u32; 2], Vec<[u64; 4]>);
+
+fn read_before(body: &[u8]) -> Option<Before> {
+    let body = body.get(..85)?;
+    let long = |at: usize| u64::from_le_bytes(body[at..at + 8].try_into().expect("eight"));
+    let four = |at: usize| u32::from_le_bytes(body[at..at + 4].try_into().expect("four"));
+    let two = |at: usize| u16::from_le_bytes([body[at], body[at + 1]]);
+    let listed = |at| {
+        [
+            long(at),
+            two(at + 8).into(),
+            long(at + 10),
+            four(at + 18).into(),
+        ]
+    };
+    let state = [body[8], body[9], body[10]];
+    let list = [19, 41, 63].map(listed).to_vec();
+    Some((long(0), state, [four(11), four(15)], list))
+}
+
+/// A node of before reads the list of a new one as it reads its own, whatever lines stand behind it. And a new one reads
+/// that of a node of before, and sees that it says nothing of the nodes beyond the three.
+// D-327
+#[test]
+fn a_here_is_read_by_the_version_before_and_the_other_way_round() {
+    let before = Here {
+        beyond: None,
+        ..here()
+    };
+    let none = Here {
+        beyond: Some(Vec::new()),
+        ..here()
+    };
+    let never = u64::from(NONE);
+    let list = vec![[1, 1, 71, 1500], [2, 1, 72, never], [3, 1, 73, 1500]];
+    let whole = Some((0x0102_0304_0506_0708, [1, 1, 1], [0x1a2b_3c4d, 4], list));
+    for new in [here(), none.clone(), before.clone()] {
+        assert_eq!(read_before(&new.encode()), whole, "{new:?}");
+    }
+    assert_eq!(before.encode().len(), 85, "as long as before");
+    assert_eq!(Here::decode(&before.encode()), Some(before));
+    assert_eq!(none.encode().len(), 87, "two bytes say that there is none");
+    assert_eq!(Here::decode(&none.encode()), Some(none));
 }
 
 /// The bytes are fixed: a node of another version reads them.
@@ -126,11 +184,12 @@ fn no_packet_without_a_head_begins_like_one() {
 #[test]
 fn a_body_is_read_with_bytes_behind_it_and_not_cut() {
     let whole = here().encode();
-    assert_eq!(whole.len(), HERE_LEN);
+    // Two lines of 22 bytes, each with the length of its address, and one address.
+    assert_eq!(whole.len(), HERE_LEN + 2 + 2 * 23 + "10.0.0.4:7101".len());
     let longer = [&whole[..], b"later"].concat();
     assert_eq!(Here::decode(&whole), Some(here()));
     assert_eq!(Here::decode(&longer), Some(here()), "bytes behind it");
-    for at in 0..HERE_LEN {
+    for at in (0..whole.len()).filter(|at| *at != HERE_LEN) {
         assert_eq!(Here::decode(&whole[..at]), None, "cut at byte {at}");
     }
     let unknown = Here {

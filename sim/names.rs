@@ -12,6 +12,7 @@
 //! - [`rebuilt`]: a node whose store was built anew hears its leader in packets that name that store.
 // D-308, D-311, D-312
 
+pub mod beyond;
 pub mod replacing;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,10 +28,12 @@ use ananke_raft::core::Variants;
 use ananke_raft::invariants::election_safety;
 use ananke_raft::message::Message;
 use ananke_raft::store::mark_store_lost;
+use ananke_raft::types::ServerId;
 use ananke_shard::client::CollectionRead;
 use ananke_shard::generation_dir;
 use ananke_shard::identity::Variant;
 use ananke_shard::identity::head::{Head, Kind, Read};
+use ananke_shard::identity::named::name;
 use ananke_shard::server::ServerConfig;
 use ananke_shard::variant::NodeVariants;
 use ananke_storage::{Engine, EngineConfig};
@@ -296,8 +299,10 @@ pub fn to_the_end(seed: u64, rules: Variant) -> Ended {
     cluster.named = true;
     let done = Reply::Outcome(Outcome::Done);
     for id in [4, 5] {
-        let answer = cluster.call(ROOT_RANGE, fixture::add(id, server_addr(id)));
-        let record = Outcome::Value(Some(server_addr(id).to_string().into()));
+        // D-327: range 0 holds the name of every node.
+        let at = name(ServerId(id));
+        let answer = cluster.call(ROOT_RANGE, fixture::add(id, at));
+        let record = Outcome::Value(Some(at.to_string().into()));
         assert_eq!(answer, Reply::Outcome(record), "seed {seed}: node {id}");
     }
     cluster.write_first_range(&Bytes::from_static(b"k0"), 8);
