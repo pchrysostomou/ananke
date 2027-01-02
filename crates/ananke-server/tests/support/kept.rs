@@ -90,7 +90,12 @@ impl Node {
 impl Cluster {
     /// `first` stands at the top of each node's file. A person founds the cluster, with one command.
     pub fn new(first: &str) -> Self {
-        let (mut nodes, ground) = three(first);
+        let (nodes, ground) = three(first);
+        Self::of(nodes, ground)
+    }
+
+    /// The same of `nodes`, which have their files and do not run.
+    pub fn of(mut nodes: Vec<Node>, ground: Ground) -> Self {
         for node in &mut nodes {
             node.running = Some(start(&node.dir));
         }

@@ -227,7 +227,7 @@ impl Cluster {
 pub struct Settings {
     /// The number of this node.
     pub id: ServerId,
-    /// The address that it listens on. The others reach it by the same one.
+    /// The address that it listens on. The others reach it by [`Settings::address`].
     pub listen: SocketAddr,
     /// The directory that holds all that the node keeps. The engine has one of its own in it, since a node
     /// makes other directories beside its engine's: a new engine for a damaged one, and the marks of ranges
@@ -267,6 +267,16 @@ impl Settings {
         }
     }
 
+    /// The address by which the others know the node: the one that the cluster has for it, and where it listens if
+    /// the cluster has none.
+    // D-328
+    #[must_use]
+    pub fn address(&self) -> SocketAddr {
+        let mut nodes = self.cluster.nodes.iter();
+        let named = nodes.find(|(id, _)| *id == self.id);
+        named.map_or(self.listen, |(_, address)| *address)
+    }
+
     /// The directory of the node's engine.
     #[must_use]
     pub fn engine_dir(&self) -> PathBuf {
@@ -286,16 +296,15 @@ impl Settings {
                 reason: not_a_node(self.id.0),
             });
         }
-        // Its peers send to the address that the cluster names, and answer to the one that it binds. While
-        // the network cannot tell the two apart, they are one.
-        if let Some((_, named)) = nodes.iter().find(|(id, _)| *id == self.id)
-            && *named != self.listen
-        {
+        // It may listen on another address than the one that the others know it by, but not on theirs: that is the
+        // file of another node.
+        let listens = |(id, at): &&(ServerId, SocketAddr)| *id != self.id && *at == self.listen;
+        if let Some((other, _)) = nodes.iter().find(listens) {
             return Err(Refused {
                 key: "listen",
                 reason: format!(
-                    "{} is not the address that cluster.nodes has for node {}, {named}",
-                    self.listen, self.id.0
+                    "{} is the address that cluster.nodes has for node {}, and this is node {}",
+                    self.listen, other.0, self.id.0
                 ),
             });
         }
@@ -326,7 +335,7 @@ impl Settings {
         // Every field is named here, so a new one of the server's stops the build until it has a value.
         Ok(ServerConfig {
             id: self.id,
-            listen: self.listen,
+            listen: self.address(),
             servers: nodes,
             // One range over all keys. An operator's splits make the others.
             ranges: vec![Range {

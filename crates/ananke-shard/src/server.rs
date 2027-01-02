@@ -182,7 +182,8 @@ impl Range {
 pub struct ServerConfig {
     /// This node.
     pub id: ServerId,
-    /// The address it binds.
+    /// The address it binds, and that the others know it by. One that is given its socket may listen elsewhere
+    /// (D-328).
     pub listen: SocketAddr,
     /// Fixed peer addresses, including the bootstrap voters. A peer first added
     /// by an operator can be reached through its record in range 0.
@@ -519,6 +520,14 @@ impl std::fmt::Display for NoAddress {
 
 impl std::error::Error for NoAddress {}
 
+impl NoAddress {
+    /// The error of a node that cannot listen on `listen` because of `error`.
+    #[must_use]
+    pub fn at(listen: SocketAddr, error: io::Error) -> io::Error {
+        io::Error::new(error.kind(), Self { listen, error })
+    }
+}
+
 /// The socket of a node that listens on `listen`.
 ///
 /// # Errors
@@ -530,7 +539,7 @@ pub async fn bind<E: Environment>(
     listen: SocketAddr,
 ) -> io::Result<<E::Net as Network>::Socket> {
     let bound = env.net().bind(listen).await;
-    bound.map_err(|error| io::Error::new(error.kind(), NoAddress { listen, error }))
+    bound.map_err(|error| NoAddress::at(listen, error))
 }
 
 /// Range 1's state at index 0 (SHARD.md §1, §2): a record per user range keyed by its

@@ -262,7 +262,13 @@ impl Client {
 
 /// A person who types `replace` for `node` at its machine for as long as `types` says so, until the machine says that
 /// it is a member.
-async fn person(env: SimEnv, from: SocketAddr, to: SocketAddr, node: u64, types: Arc<AtomicBool>) {
+pub(super) async fn person(
+    env: SimEnv,
+    from: SocketAddr,
+    to: SocketAddr,
+    node: u64,
+    types: Arc<AtomicBool>,
+) {
     let sock = env.net().bind(from).await.expect("a socket");
     let sock = Named::client(env.clone(), sock);
     let order = Replaces { node, gone: false }.encode();
@@ -291,7 +297,7 @@ fn comes(sim: &mut Sim, mark: usize, is: impl Fn(&TraceRecord) -> bool) -> Optio
     (0..6).find_map(|_| since(sim, mark, Duration::from_millis(50), &is))
 }
 
-fn has_its_place(of: u64) -> impl Fn(&TraceRecord) -> bool {
+pub(super) fn has_its_place(of: u64) -> impl Fn(&TraceRecord) -> bool {
     move |record| matches!(record.event, TraceEvent::NodeWritten { node, state: "member", .. } if node == of)
 }
 

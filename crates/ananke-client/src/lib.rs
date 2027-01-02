@@ -75,7 +75,9 @@ pub enum Variant {
 /// What a client is made of.
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
-    /// The address that it binds. A node answers to it, so the nodes have to reach it.
+    /// The address that it binds. A node answers to it, so the nodes have to reach it. On a real network
+    /// [`NO_ADDRESS`](ananke_env::NO_ADDRESS) is what a client needs: it listens nowhere, and the nodes answer
+    /// on the connections that it has made to them, so nobody has to reach it.
     pub bind: SocketAddr,
     /// The nodes that it can ask, each with the address that it listens on.
     pub servers: Vec<(ServerId, SocketAddr)>,

@@ -16,13 +16,19 @@
 
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 use bytes::Bytes;
 
 /// The largest frame a socket will send or accept, in bytes. Phase 2 snapshot chunking
 /// reads this; it is the one place the cap is defined.
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+
+/// What a socket binds that nobody has to find: no address. The real network lets it listen nowhere. It only dials, and
+/// is answered on the connections that it has made, so a client can stand behind a router. The simulator has no
+/// connections, and a client there binds an address of its own.
+// D-328
+pub const NO_ADDRESS: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
 
 /// Creates sockets.
 pub trait Network: Send + Sync + 'static {
@@ -36,7 +42,8 @@ pub trait Network: Send + Sync + 'static {
 
 /// A bound endpoint that sends and receives datagrams.
 pub trait Socket: Send + Sync + 'static {
-    /// The address this socket is bound to; what receivers see as `from`.
+    /// The address this socket is known by; what receivers see as `from`. With [`NO_ADDRESS`] they see a name that
+    /// is good for an answer as long as the connection lasts.
     fn local_addr(&self) -> SocketAddr;
 
     /// Enqueues `msg` for delivery to `to` and returns at once.
