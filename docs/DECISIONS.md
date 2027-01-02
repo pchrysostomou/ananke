@@ -55576,8 +55576,10 @@ three was known.
 copy of a disk that held its first answer back was not named. Now it asks each second until an answer comes, or for ten.
 
 **What goes with the rule.** The test `a_real_address_is_the_last_other_node_that_was_heard_there` held that a real
-address is for the node last heard there. No packet of a node goes to one now. The same five cases ask by names. An
-older node reads a new `Here` as its own, and a new one reads its `Here` (a unit test).
+address is for the node last heard there. No packet of a node goes to one now. The same five cases ask by names. The
+operator in `sim/disks.rs` gave range 0 an address for node 4, and no range came to that node (1,000 of 1,000 seeds, run
+53228175926). It gives the name now where the nodes know who they are. An older node reads a new `Here` as its own, and a
+new one reads its `Here` (a unit test).
 
 **Open.** No command adds a node yet. By reading: while a `replace 3` has reached node 2 and node 1 is down, nodes 2 and
 4 do not hear each other until node 1 is back, as node 4 has only one voice for the new list. Range 0 still takes a real
